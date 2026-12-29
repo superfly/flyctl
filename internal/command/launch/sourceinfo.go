@@ -19,15 +19,25 @@ import (
 )
 
 func determineSourceInfo(ctx context.Context, appConfig *appconfig.Config, copyConfig bool, workingDir string) (*scanner.SourceInfo, *appconfig.Build, error) {
+	return determineSourceInfoWithPort(ctx, appConfig, copyConfig, workingDir, appConfig.InternalPort())
+}
+
+func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Config, copyConfig bool, workingDir string, existingPort int) (*scanner.SourceInfo, *appconfig.Build, error) {
 	io := iostreams.FromContext(ctx)
 	build := &appconfig.Build{}
 	srcInfo := &scanner.SourceInfo{}
 	var err error
 
 	scannerConfig := &scanner.ScannerConfig{
-		ExistingPort: appConfig.InternalPort(),
+		ExistingPort: existingPort,
+		HasStatics:   len(appConfig.Statics) > 0,
 		Mode:         "launch",
 		Colorize:     io.ColorScheme(),
+	}
+	if flag.IsSpecified(ctx, "internal-port") {
+		if port := flag.GetInt(ctx, "internal-port"); port > 0 {
+			scannerConfig.ExistingPort = port
+		}
 	}
 	// Detect if --copy-config and --now flags are set. If so, limited set of
 	// fly.toml file updates. Helpful for deploying PRs when the project is
@@ -53,6 +63,21 @@ func determineSourceInfo(ctx context.Context, appConfig *appconfig.Config, copyC
 			dockerfile = resp.Filename
 		}
 		fmt.Fprintln(io.Out, "Using dockerfile", dockerfile)
+		// Keep build options that do not select a competing build strategy.
+		if existing := appConfig.Build; existing != nil {
+			*build = *existing
+			build.Builder = ""
+			build.Buildpacks = nil
+			build.Image = ""
+			build.Settings = nil
+			build.Builtin = ""
+		}
+		if flag.IsSpecified(ctx, "ignorefile") {
+			build.Ignorefile = ""
+		}
+		if flag.IsSpecified(ctx, "build-target") {
+			build.DockerBuildTarget = ""
+		}
 		build.Dockerfile = dockerfile
 
 		srcInfo, err = scanner.ScanDockerfile(dockerfile, scannerConfig)
@@ -137,6 +162,10 @@ func determineSourceInfo(ctx context.Context, appConfig *appconfig.Config, copyC
 			Builder:    srcInfo.Builder,
 			Buildpacks: srcInfo.Buildpacks,
 		}
+	} else if appConfig.Build != nil {
+		// [build.args] alone doesn't select a strategy, so a copied config
+		// can reach either the Dockerfile scanner or a framework scanner.
+		build.Args = appConfig.Build.Args
 	}
 
 	return srcInfo, build, nil

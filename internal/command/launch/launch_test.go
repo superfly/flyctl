@@ -9,10 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	genq "github.com/Khan/genqlient/graphql"
 
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -39,7 +42,7 @@ import (
 // stop before the deploy, with fly.toml written so `fly deploy` works once
 // the failure is fixed.
 func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
-	launch := func(t *testing.T, args ...string) (out, errOut *bytes.Buffer, dir string, err error) {
+	launch := func(t *testing.T, workspace bool, args ...string) (out, errOut *bytes.Buffer, dir string, err error) {
 		t.Helper()
 		regionsErr := errors.New("regions unavailable")
 
@@ -59,6 +62,13 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 		})
 
 		dir = t.TempDir()
+		info := &scanner.SourceInfo{SkipDeploy: true}
+		if workspace {
+			info.DeployFromWorkspaceRoot = true
+			info.DeployDocs = "Run 'fly deploy' from the workspace root with --config and --dockerfile pointing to this app's files."
+			dir = filepath.Join(dir, "my $app & %app%")
+			require.NoError(t, os.Mkdir(dir, 0o755))
+		}
 		state := &launchState{
 			workingDir: dir,
 			configPath: filepath.Join(dir, "fly.toml"),
@@ -70,7 +80,7 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 				appConfig: appconfig.NewConfig(),
 				// With SkipDeploy, reaching the deploy step prints
 				// "Your app is ready!" instead of deploying.
-				sourceInfo: &scanner.SourceInfo{SkipDeploy: true},
+				sourceInfo: info,
 			},
 			cache: map[string]any{},
 		}
@@ -79,7 +89,7 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 	}
 
 	t.Run("stops with recovery steps", func(t *testing.T) {
-		out, errOut, dir, err := launch(t)
+		out, errOut, dir, err := launch(t, false)
 
 		assert.ErrorContains(t, err, "regions unavailable")
 		assert.ErrorContains(t, err, "app my-app was created")
@@ -100,8 +110,18 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 		assert.FileExists(t, filepath.Join(dir, "fly.toml"))
 	})
 
+	t.Run("workspace recovery uses the workspace root", func(t *testing.T) {
+		_, _, dir, err := launch(t, true)
+
+		require.ErrorContains(t, err, "fly redis create")
+		assert.ErrorContains(t, err, "from the workspace root")
+		assert.ErrorContains(t, err, "--dockerfile")
+		assert.ErrorContains(t, err, "\nSet `--config` to "+filepath.Join(dir, "fly.toml"))
+		assert.NotContains(t, err.Error(), "--config "+dir)
+	})
+
 	t.Run("a later failure keeps the provisioning error", func(t *testing.T) {
-		_, _, _, err := launch(t, "--secret", "no-equals-sign")
+		_, _, _, err := launch(t, false, "--secret", "no-equals-sign")
 
 		assert.ErrorContains(t, err, "invalid secret format")
 		assert.ErrorContains(t, err, "regions unavailable")
@@ -241,48 +261,122 @@ func TestLaunchWithoutManagedPostgresCluster(t *testing.T) {
 	assert.False(t, state.willCreateManagedPostgresCluster(""))
 }
 
-func TestIsComputeValid(t *testing.T) {
-	tests := []struct {
-		name     string
-		compute  *appconfig.Compute
-		expected bool
-	}{
-		{
-			name:     "nil compute",
-			compute:  nil,
-			expected: false,
-		},
-		{
-			name: "compute with nil MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: nil,
-			},
-			expected: false,
-		},
-		{
-			name: "valid compute with MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: &fly.MachineGuest{
-					CPUKind:  "shared",
-					CPUs:     1,
-					MemoryMB: 256,
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "valid compute with empty MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: &fly.MachineGuest{},
-			},
-			expected: true,
-		},
-	}
+func TestUpdateConfigSuspendAfterPlanEdits(t *testing.T) {
+	flags := New().Flags()
+	require.NoError(t, flags.Parse([]string{"--auto-stop", "suspend"}))
+	ctx := flagctx.NewContext(context.Background(), flags)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isComputeValid(tt.compute)
-			assert.Equal(t, tt.expected, result)
+	for _, tc := range []struct {
+		name   string
+		worker *appconfig.Compute
+		want   fly.MachineAutostop
+	}{
+		{"resized app", nil, fly.MachineAutostopSuspend},
+		{"large worker", &appconfig.Compute{Size: "performance-2x"}, fly.MachineAutostopStop},
+		{"memory_mb wins", &appconfig.Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{CPUs: 2, MemoryMB: 4096}}, fly.MachineAutostopStop},
+		{"GPU with memory override", &appconfig.Compute{Size: "a100-40gb", Memory: "1gb"}, fly.MachineAutostopStop},
+		{"invalid memory", &appconfig.Compute{Memory: "invalid"}, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The manifest resized the app from 4GB to 1GB.
+			app := &appconfig.Compute{Memory: "4gb", MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2}}
+			cfg := appconfig.NewConfig()
+			if tc.worker != nil {
+				cfg.Processes = map[string]string{"app": "run-app", "worker": "run-worker"}
+				app.Processes = []string{"app"}
+				tc.worker.Processes = []string{"worker"}
+			}
+			state := &launchState{
+				LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+					HttpServicePort: 8080,
+					MemoryMB:        1024,
+					Compute:         []*appconfig.Compute{app, tc.worker},
+				}},
+				planBuildCache: planBuildCache{appConfig: cfg},
+			}
+			state.updateConfig(ctx)
+			assert.Equal(t, "1gb", app.Memory)
+			assert.Equal(t, new(tc.want), cfg.HTTPService.AutoStopMachines)
+		})
+	}
+}
+
+func TestWebUIConfirmsManifestMemoryWithoutCompute(t *testing.T) {
+	ctx := flagctx.NewContext(t.Context(), New().Flags())
+	for _, tc := range []struct {
+		name   string
+		web    *appconfig.Compute
+		reply  string
+		wantMB int
+	}{
+		{"confirm memory", &appconfig.Compute{Memory: "2gb"}, "2048", 2048},
+		{"confirm memory_mb", &appconfig.Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{MemoryMB: 2048}}, "2048", 2048},
+		{"resize back", &appconfig.Compute{Memory: "2gb"}, "1024", 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := appconfig.NewConfig()
+			cfg.Processes = map[string]string{"web": "serve", "worker": "work"}
+			tc.web.Processes = []string{"web"}
+			cfg.Compute = []*appconfig.Compute{
+				{Processes: []string{"worker"}, MachineGuest: &fly.MachineGuest{CPUs: 1}},
+				tc.web,
+			}
+			state := &launchState{
+				originalCompute: &appconfig.Compute{Memory: "1gb"},
+				LaunchManifest:  LaunchManifest{Plan: &plan.LaunchPlan{MemoryMB: 1024, Compute: cfg.Compute}},
+				planBuildCache:  planBuildCache{appConfig: cfg},
+			}
+			require.NoError(t, state.prepareWebUIMemory())
+			require.Equal(t, 2048, state.Plan.MemoryMB)
+			require.NoError(t, state.applyWebUIPlan(ctx, map[string]any{
+				"vm_memory": tc.reply, "vm_cpus": 1, "vm_cpu_kind": "shared",
+			}))
+			require.NoError(t, state.updateComputeFromDeprecatedGuestFields(ctx))
+			state.updateConfig(ctx)
+			web, err := cfg.ToMachineConfig("web", nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMB, web.Guest.MemoryMB)
+			worker, err := cfg.ToMachineConfig("worker", nil)
+			require.NoError(t, err)
+			assert.Equal(t, 1024, worker.Guest.MemoryMB)
+		})
+	}
+}
+
+func TestWebUIMemoryAfterManifestEdit(t *testing.T) {
+	flags := New().Flags()
+	require.NoError(t, flags.Parse([]string{"--auto-stop", "suspend"}))
+	ctx := flagctx.NewContext(t.Context(), flags)
+
+	for _, tc := range []struct {
+		name, memory string
+		wantMB       int
+		wantAutoStop fly.MachineAutostop
+	}{
+		{"confirm manifest edit", "1024", 1536, fly.MachineAutostopSuspend},
+		{"resize to suspend limit", "2048", 2048, fly.MachineAutostopSuspend},
+		{"resize above suspend limit", "4096", 4096, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The user edited the VM in the manifest before opening the UI.
+			cfg := appconfig.NewConfig()
+			cfg.Compute = []*appconfig.Compute{{Memory: "1536mb"}}
+			state := &launchState{
+				originalCompute: &appconfig.Compute{Memory: "1gb"},
+				LaunchManifest:  LaunchManifest{Plan: &plan.LaunchPlan{MemoryMB: 1024, Compute: cfg.Compute}},
+				planBuildCache:  planBuildCache{appConfig: cfg},
+			}
+			require.NoError(t, state.applyWebUIPlan(ctx, map[string]any{
+				"compute":           cfg.Compute,
+				"vm_memory":         tc.memory,
+				"http_service_port": 8080,
+			}))
+			state.updateConfig(ctx)
+			machine, err := cfg.ToMachineConfig("", nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMB, machine.Guest.MemoryMB)
+			require.NotNil(t, cfg.HTTPService)
+			assert.Equal(t, new(tc.wantAutoStop), cfg.HTTPService.AutoStopMachines)
 		})
 	}
 }
@@ -323,6 +417,14 @@ func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
 		assert.Zero(t, got.MemoryMB)
 	})
 
+	t.Run("unchanged plan keeps both memory keys", func(t *testing.T) {
+		compute := &appconfig.Compute{Memory: "2gb", MachineGuest: &fly.MachineGuest{MemoryMB: 1024}}
+		state := newState(compute, 1024)
+		state.updateConfig(context.Background())
+		assert.Equal(t, "2gb", compute.Memory)
+		assert.Equal(t, 1024, compute.MemoryMB)
+	})
+
 	t.Run("an explicit memory_mb is kept", func(t *testing.T) {
 		compute := &appconfig.Compute{MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 2048}}
 		state := newState(compute, 1024)
@@ -332,6 +434,36 @@ func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
 		got := state.appConfig.Compute[0]
 		assert.Equal(t, 2048, got.MemoryMB)
 		assert.Empty(t, got.Memory)
+	})
+
+	for _, tc := range []struct {
+		name, size, memory string
+		planMB             int
+		want               string
+	}{
+		{"edited memory", "shared-cpu-1x", "512mb", 1024, "1gb"},
+		{"edit back to preset", "shared-cpu-1x", "512mb", 256, "256mb"},
+		{"equivalent memory", "shared-cpu-1x", "1024mb", 1024, "1024mb"},
+		{"unknown size has no preset defaults", "unknown", "", 1024, "1gb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compute := &appconfig.Compute{
+				Size:         tc.size,
+				Memory:       tc.memory,
+				MachineGuest: &fly.MachineGuest{KernelArgs: []string{"quiet"}},
+			}
+			state := newState(compute, tc.planMB)
+			state.updateConfig(context.Background())
+			assert.Equal(t, tc.want, compute.Memory)
+			assert.Zero(t, compute.MemoryMB)
+		})
+	}
+
+	t.Run("edited memory on a size-only block", func(t *testing.T) {
+		compute := &appconfig.Compute{Size: "shared-cpu-1x"}
+		state := newState(compute, 1024)
+		state.updateConfig(context.Background())
+		assert.Equal(t, "1gb", compute.Memory)
 	})
 }
 
@@ -456,15 +588,19 @@ func TestDeployHintKeepsPathsOutOfTheCommand(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "my $app")
 
 	assert.Equal(t, "`fly deploy` in "+dir, deployHint(dir, filepath.Join(dir, "fly.toml")))
-	assert.Equal(t, "`fly deploy` in "+dir+" with -c staging.toml", deployHint(dir, filepath.Join(dir, "staging.toml")))
+	assert.Equal(t, "`fly deploy` in "+dir+"\nSet `--config` to staging.toml", deployHint(dir, filepath.Join(dir, "staging.toml")))
+	special := "test $app & %app%.toml"
+	assert.Equal(t, "`fly deploy` in "+dir+"\nSet `--config` to "+special, deployHint(dir, filepath.Join(dir, special)))
 	// The source directory is the build context, wherever the config lives.
-	assert.Equal(t, "`fly deploy` in "+dir+" with -c "+filepath.Join("deploy", "staging.toml"), deployHint(dir, filepath.Join(dir, "deploy", "staging.toml")))
+	assert.Equal(t, "`fly deploy` in "+dir+"\nSet `--config` to "+filepath.Join("deploy", "staging.toml"), deployHint(dir, filepath.Join(dir, "deploy", "staging.toml")))
 }
 
 // A cluster that exists but failed to attach may already have the app's
 // database and default user: retrying needs --yes and a new user.
 func TestPostgresAttachRetry(t *testing.T) {
-	retry := postgresAttachRetry("my-app-db", "my-app")
+	retry := postgresAttachRetry("my-app-db", "my-app", false)
+	assert.Contains(t, retry, "--superuser=false")
+	assert.Contains(t, postgresAttachRetry("my-app-db", "my-app", true), "--superuser=true")
 
 	assert.Contains(t, retry, "fly postgres attach --app my-app my-app-db")
 	assert.Contains(t, retry, "--yes")
@@ -473,6 +609,7 @@ func TestPostgresAttachRetry(t *testing.T) {
 	err := attachFailed(errors.New("secrets unavailable"), retry)
 	assert.ErrorIs(t, err, errPostgresAttach)
 	assert.ErrorContains(t, err, retry)
+	assert.ErrorContains(t, err, "if DATABASE_URL is unset and there is no attachment")
 }
 
 // Launching onto an existing Managed Postgres cluster sets the URL `fly mpg
@@ -500,6 +637,7 @@ func TestAttachExistingManagedPostgres(t *testing.T) {
 
 		ios, _, _, _ := iostreams.Test()
 		ctx := iostreams.NewContext(context.Background(), ios)
+		ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: 20 * time.Millisecond, Interval: time.Millisecond})
 		ctx = state.WithConfigDirectory(ctx, dir)
 		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 		ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
@@ -578,6 +716,82 @@ func TestAttachExistingManagedPostgres(t *testing.T) {
 		secrets, err := attach(t, flapsClient, v1, v2)
 
 		assert.ErrorContains(t, err, "connection URI is empty")
+		assert.Nil(t, secrets)
+	})
+
+	t.Run("v2 cluster waking from a pause", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("postgresql://fly-user:secret@direct.cluster-id.flympg.net/fly-db", "")
+		awake := v2.GetClusterByIdFunc
+		calls := 0
+		v2.GetClusterByIdFunc = func(ctx context.Context, id string) (mpgv2.GetClusterResponse, error) {
+			calls++
+			if calls == 1 {
+				return mpgv2.GetClusterResponse{
+					Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+				}, nil
+			}
+
+			return awake(ctx, id)
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		require.NoError(t, err)
+		require.Contains(t, secrets, "DATABASE_URL")
+		assert.Equal(t, 2, calls)
+	})
+
+	// The wait for a waking cluster is its own retry, so the lookup isn't repeated.
+	t.Run("v2 cluster that stays paused", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("", "")
+		calls := 0
+		v2.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+			calls++
+
+			return mpgv2.GetClusterResponse{
+				Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusPaused},
+			}, nil
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		assert.ErrorIs(t, err, mpgv2.ErrClusterPaused)
+		assert.NotContains(t, err.Error(), "All attempts fail")
+		assert.Equal(t, 1, calls)
+		assert.Nil(t, secrets)
+	})
+
+	t.Run("v2 cluster still waking after the wait", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("", "")
+		v2.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+			return mpgv2.GetClusterResponse{
+				Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+			}, nil
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		assert.ErrorIs(t, err, mpgv2.ErrClusterWaking)
+		assert.NotContains(t, err.Error(), "All attempts fail")
+		assert.Nil(t, secrets)
+	})
+
+	// The lookup that finds the cluster names its organization, so a cluster
+	// of another one is refused before its credentials are read.
+	t.Run("v2 cluster of another organization", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("postgresql://fly-user:secret@direct.cluster-id.flympg.net/fly-db", "")
+		flapsClient.GetManagedPostgresClusterFunc = func(_ context.Context, id string) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: id, Organization: flaps.ManagedPostgresOrganization{Slug: "other-org"}}, nil
+		}
+		calls := 0
+		awake := v2.GetClusterByIdFunc
+		v2.GetClusterByIdFunc = func(ctx context.Context, id string) (mpgv2.GetClusterResponse, error) {
+			calls++
+
+			return awake(ctx, id)
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		assert.ErrorContains(t, err, "They must be in the same organization")
+		assert.NotContains(t, err.Error(), "failed retrieving cluster")
+		assert.Equal(t, 0, calls)
 		assert.Nil(t, secrets)
 	})
 
@@ -803,4 +1017,48 @@ func TestTigrisExtensionParamsWithoutSourceInfo(t *testing.T) {
 	overrides := map[string]map[string]string{"tigris": {"BUCKET_NAME": "AWS_BUCKET"}}
 	state.sourceInfo = &scanner.SourceInfo{OverrideExtensionSecretKeyNames: overrides}
 	assert.Equal(t, overrides, state.tigrisExtensionParams(nil).OverrideExtensionSecretKeyNames)
+}
+
+// With nobody to ask, the launch creates the cluster anyway, as scripts rely
+// on, but it says what that costs and how to skip it.
+func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		yes  bool
+		db   string
+		hint bool
+	}{
+		{hint: true},
+		{yes: true, hint: true},
+		{db: "true", hint: true},
+		// Asked for by name: no point saying how to avoid it.
+		{db: "mpg"},
+	} {
+		ios, _, _, errOut := iostreams.Test()
+		ctx := iostreams.NewContext(context.Background(), ios)
+
+		flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+		flagSet.Bool("yes", tc.yes, "")
+		flagSet.String("db", tc.db, "")
+		ctx = flagctx.NewContext(ctx, flagSet)
+
+		state := &launchState{
+			LaunchManifest: LaunchManifest{
+				Plan: &plan.LaunchPlan{
+					AppName:    "my-app",
+					RegionCode: "iad",
+					Postgres: plan.PostgresPlan{
+						ManagedPostgres: &plan.ManagedPostgresPlan{Plan: "basic"},
+					},
+				},
+			},
+		}
+
+		require.NoError(t, state.confirmManagedPostgresCreation(ctx, "my-app", ""))
+		assert.NotNil(t, state.Plan.Postgres.ManagedPostgres, "the cluster is still created")
+		assert.Contains(t, errOut.String(), "($38/mo)")
+		assert.Equal(t, tc.hint, strings.Contains(errOut.String(), "--no-db"), "%+v: %s", tc, errOut.String())
+		if tc.hint {
+			assert.Contains(t, errOut.String(), "--db=upg for Unmanaged Postgres instead")
+		}
+	}
 }

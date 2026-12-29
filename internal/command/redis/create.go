@@ -100,7 +100,7 @@ database is ready, its connection URL is printed.`
 		},
 		flag.String{
 			Name:        "plan",
-			Description: "The plan for your Redis database (default: pay-as-you-go)",
+			Description: "The plan for your Redis database (see 'fly redis plans'; default: Pay-as-you-go)",
 		},
 		flag.Bool{
 			Name:        "no-replicas",
@@ -380,7 +380,7 @@ func DeterminePlan(ctx context.Context, planName string) (*gql.ListAddOnPlansAdd
 			return nil, fmt.Errorf("plan %q is no longer available for new databases. Please choose a current plan", planName)
 		}
 		for _, plan := range allPlans.AddOnPlans.Nodes {
-			if plan.DisplayName == planName || plan.Id == planName {
+			if strings.EqualFold(plan.DisplayName, planName) || plan.Id == planName {
 				return &plan, nil
 			}
 		}

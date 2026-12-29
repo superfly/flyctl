@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
@@ -53,6 +54,9 @@ func TestAttachmentOrgScope(t *testing.T) {
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				GetAppFunc: func(context.Context, string) (*flaps.App, error) {
 					return &flaps.App{Organization: flaps.AppOrganizationInfo{Slug: "owner", InternalNumericID: 7}}, nil
+				},
+				ListAppSecretsFunc: func(context.Context, string, *uint64, bool) ([]fly.AppSecret, error) {
+					return nil, nil
 				},
 				GetManagedPostgresClusterFunc: func(reqCtx context.Context, id string) (flaps.ManagedPostgresCluster, error) {
 					// An explicit ID may belong to another org. Preserve the original lookup context.

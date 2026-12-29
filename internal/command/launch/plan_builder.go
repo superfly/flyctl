@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -34,8 +35,10 @@ import (
 	"github.com/superfly/flyctl/scanner"
 )
 
+// Field names are also trace values. Keep user-supplied values in base.
 type recoverableInUiError struct {
-	base error
+	field string
+	base  error
 }
 
 func (e recoverableInUiError) String() string {
@@ -74,6 +77,7 @@ type planBuildCache struct {
 	// true means we've checked the app name, but not necessarily that it's okay. only that an error, if present, has been flagged already.
 	// used to skip double-validating in stateFromManifest
 	appNameValidated bool
+	tentativeAppName bool // a directory name that may need a deploy prompt on conflict
 	warnedNoCcHa     bool // true => We have already warned that deploying ha is impossible for an org with no payment method
 	billingChecked   bool // true => buildManifest ran checkBillingStatus; manifests loaded with --from-manifest haven't been checked
 }
@@ -198,7 +202,11 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		return nil, nil, err
 	}
 
-	appName, appNameExplanation, err := determineAppName(ctx, parentConfig, appConfig, configPath)
+	// If project commands run before creation, a deploy prompt on conflict
+	// would come too late. Standalone plans also need the normal wait.
+	fastCheck := plan.GetPlanStep(ctx) == "" && !noCreateApp(ctx) && !flag.GetBool(ctx, "manifest") &&
+		(srcInfo == nil || (srcInfo.PreLaunchCallback == nil && len(srcInfo.PreLaunchCommands) == 0))
+	appName, appNameExplanation, err := determineAppName(ctx, parentConfig, appConfig, configPath, fastCheck)
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
 			return nil, nil, err
@@ -216,14 +224,16 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	//       understand the "compute" field. We want to move towards supporting the
 	//       full compute definition at some point.
 	appConfig.Compute = compute
-	fakeDefaultMachine, err := appConfig.ToMachineConfig(appConfig.DefaultProcessName(), nil)
+	fakeDefaultMachine, err := appConfig.PreviewMachineConfig(ctx, appConfig.DefaultProcessName())
 	if err != nil {
 		return nil, nil, err
 	}
 	guest := fakeDefaultMachine.Guest
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	regionCode, regionExplanation, err := determineRegion(ctx, appConfig, org, guest, flapsClient)
+	// If the plan already needs the UI, resolve the problems together.
+	// The organization or compute used for placement may be a placeholder.
+	canOfferAlternative := len(recoverableErrors.errors) == 0
+	regionCode, regionExplanation, err := determineRegion(ctx, appConfig, org, guest, canOfferAlternative)
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
 			// Return a partial manifest so that metrics events
@@ -278,6 +288,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		appConfig:        appConfig,
 		sourceInfo:       srcInfo,
 		appNameValidated: true, // validated in determineAppName
+		tentativeAppName: fastCheck && appNameExplanation == appNameDerivedFromDir && !flag.GetYes(ctx),
 		warnedNoCcHa:     false,
 		billingChecked:   billingChecked,
 	}
@@ -285,40 +296,17 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	buildCache.validateHighAvailability(ctx, lp, org.Billable)
 
 	if srcInfo != nil {
-		mpgEnabled, err := managedPostgresEnabled()
-		if err != nil {
-			return nil, nil, err
-		}
-
 		lp.ScannerFamily = srcInfo.Family
+	}
+
+	// Postgres is planned outside the srcInfo check: --db must be honored
+	// even when the scanner found nothing to launch.
+	if err := planPostgres(ctx, lp, planSource, srcInfo, regionCode); err != nil {
+		return nil, nil, err
+	}
+
+	if srcInfo != nil {
 		const scannerSource = "determined from app source"
-		if !flag.GetBool(ctx, "no-db") {
-			switch srcInfo.DatabaseDesired {
-			case scanner.DatabaseKindPostgres:
-				lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
-				if err != nil {
-					return nil, nil, err
-				}
-				planSource.postgresSource = scannerSource
-
-				followManagedPostgresRegion(lp, planSource, regionCode)
-			case scanner.DatabaseKindMySQL:
-				// TODO
-			case scanner.DatabaseKindSqlite:
-				// TODO
-			}
-		}
-		// Force Postgres provisioning if --db flag is set
-		dbFlag := flag.GetString(ctx, "db")
-		if dbFlag != "" {
-			lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
-			if err != nil {
-				return nil, nil, err
-			}
-			planSource.postgresSource = "forced by --db flag"
-
-			followManagedPostgresRegion(lp, planSource, regionCode)
-		}
 		if !flag.GetBool(ctx, "no-redis") && srcInfo.RedisDesired {
 			lp.Redis = plan.DefaultRedis(lp)
 			planSource.redisSource = scannerSource
@@ -343,26 +331,69 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	}, buildCache, nil
 }
 
-// Check to see if they own the named app, and if so, prompt them to try deploying instead.
-// Returns a whether or not the app is known to be taken.
-// false doesn't necessarily mean available, just not visible to the user, while true means the app name is definitively taken.
-// free is true only when the lookup came back 404, which means nobody holds the name, so callers need not ask again.
-// Returns an error only if the prompt library encounters an error. (this should never occur)
+// planPostgres adds Postgres to the plan when the scanner wants it or the
+// --db flag forces it. The flag is checked even when srcInfo is nil (the
+// scanner found no runtime and no Dockerfile), so `fly launch --db=mpg` in
+// a blank directory still plans a database instead of silently dropping
+// the request.
+func planPostgres(ctx context.Context, lp *plan.LaunchPlan, planSource *launchPlanSource, srcInfo *scanner.SourceInfo, regionCode string) error {
+	rawDB := flag.GetString(ctx, "db")
+	dbFlag, dbFlagOK := plan.NormalizeDBFlag(rawDB)
+	if !dbFlagOK {
+		return fmt.Errorf("invalid value %q for --db flag", rawDB)
+	}
+
+	// Only an omitted value leaves the choice to the scanner. An explicit
+	// false, no or 0 normalizes to "" but opts out just like --no-db.
+	scannerWantsPostgres := rawDB == "" && srcInfo != nil && !flag.GetBool(ctx, "no-db") &&
+		srcInfo.DatabaseDesired == scanner.DatabaseKindPostgres
+	if dbFlag == "" && !scannerWantsPostgres {
+		return nil
+	}
+
+	// The feature flag only chooses the default provider.
+	var mpgEnabled bool
+	var err error
+	if dbFlag == "" || dbFlag == "true" {
+		mpgEnabled, err = managedPostgresEnabled()
+		if err != nil {
+			return err
+		}
+	}
+
+	lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
+	if err != nil {
+		return err
+	}
+
+	if dbFlag != "" {
+		planSource.postgresSource = "forced by --db flag"
+	} else {
+		planSource.postgresSource = "determined from app source"
+	}
+
+	followManagedPostgresRegion(lp, planSource, regionCode)
+
+	return nil
+}
+
+// A visible app warrants a deploy prompt. A 404 lets the caller skip a
+// duplicate availability check, but creation can still report a conflict.
 func nudgeTowardsDeploy(ctx context.Context, appName string) (taken bool, free bool, err error) {
-
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	io := iostreams.FromContext(ctx)
-
 	if flag.GetYes(ctx) {
 		return false, false, nil
 	}
 
-	if _, err := flapsClient.GetApp(ctx, appName); err != nil {
+	if _, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName); err != nil {
 		// The user can't see the app. Let them proceed.
 		return false, errors.Is(err, flaps.ErrFlapsNotFound), nil
 	}
 
-	// The user can see the app. Prompt them to deploy.
+	return true, false, confirmNewApp(ctx, appName)
+}
+
+func confirmNewApp(ctx context.Context, appName string) error {
+	io := iostreams.FromContext(ctx)
 	colorize := io.ColorScheme()
 	fmt.Fprintln(io.Out)
 	fmt.Fprintf(io.Out, "%s\n", colorize.Yellow(fmt.Sprintf("App '%s' already exists. You can deploy to it using %s.", appName, colorize.Purple("`fly deploy`"))))
@@ -378,15 +409,15 @@ func nudgeTowardsDeploy(ctx context.Context, appName string) (taken bool, free b
 		// Plan steps (the deployer) run without a terminal and keep getting a
 		// generated name. Anyone else would silently get a second app.
 		if plan.GetPlanStep(ctx) != "" {
-			return true, false, nil
+			return nil
 		}
 
-		return true, false, prompt.NonInteractiveError(fmt.Sprintf("app %s already exists; to deploy to it, run 'fly deploy'. To launch a new app instead, pass --name with a new name or --generate-name", appName))
+		return prompt.NonInteractiveError(fmt.Sprintf("app %s already exists; to deploy to it, run 'fly deploy'. To launch a new app instead, pass --name with a new name or --generate-name", appName))
 	default:
-		return true, false, err
+		return err
 	}
 
-	return true, false, nil
+	return nil
 }
 
 func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *planBuildCache, recoverableErrors *recoverableErrorBuilder) (*launchState, error) {
@@ -407,8 +438,25 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
-	// If we potentially are deploying, launch a remote builder to prepare for deployment.
-	if !flag.GetBool(ctx, "no-deploy") {
+	workingDir, err := filepath.Abs(flag.GetString(ctx, "path"))
+	if err != nil {
+		return nil, err
+	}
+	planStep := plan.GetPlanStep(ctx)
+	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
+	dest, err := launchConfigDestination(ctx, workingDir)
+	if err != nil {
+		return nil, err
+	}
+	if dest != nil {
+		// Use the same resolved file for validation, deploy and its -c hint.
+		configPath = dest.path
+	}
+
+	// A tentative directory name can still redirect the user to deploy.
+	// Let deploy provision the builder on demand for those launches.
+	tentative := optionalCache != nil && optionalCache.tentativeAppName
+	if !tentative && !flag.GetBool(ctx, "no-deploy") {
 		// TODO: determine if eager remote builder is still required here
 		go imgsrc.EagerlyEnsureRemoteBuilder(ctx, org, flag.GetRecreateBuilder(ctx))
 	}
@@ -457,7 +505,7 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 			}
 		}
 		if taken {
-			err := recoverableErrors.tryRecover(recoverableInUiError{appNameTakenErr(m.Plan.AppName)})
+			err := recoverableErrors.tryRecover(recoverableInUiError{"app_name", appNameTakenErr(m.Plan.AppName)})
 			if err != nil {
 				return nil, err
 			}
@@ -465,23 +513,25 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
-	workingDir := flag.GetString(ctx, "path")
-	if absDir, err := filepath.Abs(workingDir); err == nil {
-		workingDir = absDir
-	}
-	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
-
-	planStep := plan.GetPlanStep(ctx)
 	if planStep == "" || planStep == "create" {
 		fmt.Fprintln(io.Out, "Creating app in", workingDir)
 	}
 
 	var srcInfo *scanner.SourceInfo
-
-	if optionalCache != nil {
-		srcInfo = optionalCache.sourceInfo
+	shouldRescan := m.Plan.ScannerFamily != "" && (planStep == "" || planStep == "generate")
+	if !shouldRescan || (optionalCache != nil && optionalCache.sourceInfo != nil) {
+		if optionalCache != nil {
+			srcInfo = optionalCache.sourceInfo
+		}
 	} else {
-		srcInfo, appConfig.Build, err = determineSourceInfo(ctx, appConfig, copiedConfig, workingDir)
+		// A manifest loaded from disk retains its saved app config, but not the
+		// scanner result or its approved launch-time callbacks. Rescan the source
+		// for a full resume or generate step, where scanner work can run.
+		existingPort := m.Plan.HttpServicePort
+		if existingPort == 0 {
+			existingPort = appConfig.InternalPort()
+		}
+		srcInfo, appConfig.Build, err = determineSourceInfoWithPort(ctx, appConfig, copiedConfig, workingDir, existingPort)
 		if err != nil {
 			return nil, err
 		}
@@ -498,9 +548,16 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
+	var originalCompute *appconfig.Compute
+	if m.Config != nil {
+		originalCompute = m.Config.ComputeForGroup("")
+	}
+
 	return &launchState{
-		workingDir: workingDir,
-		configPath: configPath,
+		originalCompute: originalCompute,
+		workingDir:      workingDir,
+		configPath:      configPath,
+		configDest:      dest,
 		LaunchManifest: LaunchManifest{
 			m.Plan,
 			m.PlanSource,
@@ -508,9 +565,10 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		},
 		env: envVars,
 		planBuildCache: planBuildCache{
-			appConfig:    appConfig,
-			sourceInfo:   srcInfo,
-			warnedNoCcHa: warnedNoCcHa,
+			tentativeAppName: tentative,
+			appConfig:        appConfig,
+			sourceInfo:       srcInfo,
+			warnedNoCcHa:     warnedNoCcHa,
 		},
 		cache: map[string]any{},
 	}, nil
@@ -611,7 +669,7 @@ func validateAppName(appName string) error {
 const appNameDerivedFromDir = "derived from your directory name"
 
 // determineAppName determines the app name from the config file or directory name
-func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appConfig *appconfig.Config, configPath string) (string, string, error) {
+func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appConfig *appconfig.Config, configPath string, fastCheck bool) (string, string, error) {
 	delimiter := "-"
 	findUniqueAppName := func(prefix string) (string, bool) {
 		// Remove any existing haikus so we don't keep adding to the end.
@@ -686,12 +744,15 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 	taken := appName == ""
 
 	planStep := plan.GetPlanStep(ctx)
+	// A chosen name has no automatic fallback on a creation conflict.
+	if fastCheck && (cause == appNameDerivedFromDir || taken) {
+		ctx = flaps.WithAppNameCheck(ctx)
+	}
 	if planStep != "" && planStep != "propose" && planStep != "create" {
 		// We're not proposing a plan or creating an app, so we don't need to validate the app name.
 		taken = false
 	} else {
-		// free means nudgeTowardsDeploy's lookup already found the name unused; asking
-		// again is the same request, and each 404 costs flaps several seconds.
+		// Skip a duplicate availability check after a 404 from the deploy nudge.
 		var free bool
 		if !taken && !noCreateApp(ctx) {
 			var err error
@@ -699,7 +760,7 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 			// they *probably* want to deploy to that app instead.
 			taken, free, err = nudgeTowardsDeploy(ctx, appName)
 			if err != nil {
-				return "", recoverableSpecifyInUi, recoverableInUiError{fmt.Errorf("failed to validate app name: %w", err)}
+				return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", fmt.Errorf("failed to validate app name: %w", err)}
 			}
 		}
 
@@ -714,14 +775,14 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 		cause = "generated"
 
 		if !found {
-			return "", recoverableSpecifyInUi, recoverableInUiError{flyerr.GenericErr{
+			return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", flyerr.GenericErr{
 				Err:     "unable to determine app name",
 				Suggest: "You can specify the app name with the --name flag",
 			}}
 		}
 	}
 	if err := validateAppName(appName); err != nil {
-		return "", recoverableSpecifyInUi, recoverableInUiError{err}
+		return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", err}
 	}
 
 	return appName, cause, nil
@@ -807,30 +868,30 @@ func determineOrg(ctx context.Context, config *appconfig.Config) (*uiex.Organiza
 			return nil, "", errors.New("no personal organization found")
 		}
 
-		return &personal, recoverableSpecifyInUi, recoverableInUiError{fmt.Errorf("organization '%s' not found", orgRequested)}
+		return &personal, recoverableSpecifyInUi, recoverableInUiError{"organization", fmt.Errorf("organization '%s' not found", orgRequested)}
 	}
 
 	return &org, "specified on the command line", nil
 }
 
-// Map of  deprecated region codes and their consolidated replacements
+// Aliases for retired regions point directly to their consolidated destinations.
 var deprecatedRegionReplacements = map[string]string{
-	"atl": "dfw",
-	"den": "dfw",
-	"mia": "dfw",
-	"gdl": "dfw",
-	"qro": "dfw",
-	"bos": "ewr",
-	"phx": "lax",
+	"atl": "iad",
+	"den": "iad",
+	"mia": "iad",
+	"gdl": "iad",
+	"qro": "iad",
+	"bos": "iad",
+	"phx": "sjc",
 	"sea": "sjc",
-	"yul": "yyz",
-	"waw": "ams",
-	"mad": "cdg",
+	"yul": "iad",
+	"waw": "fra",
+	"mad": "fra",
 	"otp": "fra",
-	"bog": "gru",
-	"gig": "gru",
-	"scl": "gru",
-	"eze": "gru",
+	"bog": "sjc",
+	"gig": "sjc",
+	"scl": "sjc",
+	"eze": "sjc",
 	"hkg": "sin",
 	"bom": "sin",
 }
@@ -856,6 +917,20 @@ func normalizeLoadedManifest(ctx context.Context, m *LaunchManifest) {
 
 	if m.Plan == nil {
 		return
+	}
+
+	// Generation can override a saved plan without running buildManifest.
+	if plan.GetPlanStep(ctx) == "generate" {
+		if org := flag.GetOrg(ctx); org != "" {
+			m.Plan.OrgSlug = org
+		}
+		if app := flag.GetApp(ctx); app != "" && flag.IsSpecified(ctx, "app") {
+			m.Plan.AppName = app
+			m.PlanSource.appNameSource = "--app"
+		}
+		if region := flag.GetRegion(ctx); region != "" && flag.IsSpecified(ctx, "region") {
+			m.Plan.RegionCode = region
+		}
 	}
 
 	primaryMoved := false
@@ -909,7 +984,7 @@ func followManagedPostgresRegion(lp *plan.LaunchPlan, planSource *launchPlanSour
 //  1. the region specified on the command line, if specified
 //  2. the primary_region field of the config, if one exists
 //  3. the best available region (by passing "any" to placements)
-func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Organization, guest *fly.MachineGuest, flapsClient flapsutil.FlapsClient) (string, string, error) {
+func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Organization, guest *fly.MachineGuest, canOfferAlternative bool) (string, string, error) {
 	regionCode := flag.GetRegion(ctx)
 	explanation := "specified on the command line"
 
@@ -950,25 +1025,148 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, org.InternalNumericID)
-	placements, err := flapsClient.GetPlacements(ctx, &flaps.GetPlacementsRequest{
+	req := flaps.GetPlacementsRequest{
 		ComputeRequirements: guest,
 		Region:              regionCode,
 		Count:               count,
 		Org:                 org.Slug,
-	})
+	}
+	flapsClient := flapsutil.ClientFromContext(ctx)
+	placements, err := flapsClient.GetPlacements(ctx, &req)
 	if err != nil {
-		return regionCode, recoverableSpecifyInUi, recoverableInUiError{
-			fmt.Errorf("failed to determine region: %w", nameRegion(err)),
+		var alt fly.Region
+		if canOfferAlternative {
+			alt = placementAlternative(ctx, flapsClient, req, org.PaidPlan, err)
 		}
+		if ctx.Err() != nil {
+			return regionCode, "", ctx.Err()
+		}
+		err = fmt.Errorf("failed to determine region: %w", nameRegion(err))
+		if alt.Code == "" {
+			return regionCode, recoverableSpecifyInUi, recoverableInUiError{"region", err}
+		}
+
+		label := alt.Code
+		if alt.Name != "" {
+			label = fmt.Sprintf("%s (%s)", alt.Name, alt.Code)
+		}
+		// A first deploy would override the region launch writes to fly.toml.
+		primary := flag.NormalizeRegionList(flag.GetString(ctx, "primary-region"))
+		canDeploy := !noCreateApp(ctx) && (flag.GetBool(ctx, "now") || !flag.GetBool(ctx, "no-deploy"))
+		switch {
+		case canDeploy && primary != "" && primary != alt.Code:
+			return regionCode, "", flyerr.WithSuggestion(err, fmt.Sprintf("To launch in %s, remove --primary-region and rerun with --region %s.", label, alt.Code))
+		case !launchUiAvailable(ctx):
+			err = flyerr.WithSuggestion(err, fmt.Sprintf("To launch in %s, rerun with --region %s.", label, alt.Code))
+		default:
+			ok, promptErr := prompt.Confirmf(ctx, "Region %s is deprecated. Launch in %s instead?", regionCode, label)
+			if promptErr != nil && !prompt.IsNonInteractive(promptErr) {
+				return regionCode, "", promptErr
+			}
+			if promptErr == nil && ok {
+				return alt.Code, fmt.Sprintf("chosen instead of deprecated region %s", regionCode), nil
+			}
+		}
+
+		return regionCode, recoverableSpecifyInUi, recoverableInUiError{"region", err}
 	}
 
 	if len(placements) == 0 {
 		err := errors.New("no regions with capacity for the requested configuration")
 
-		return regionCode, recoverableSpecifyInUi, recoverableInUiError{nameRegion(err)}
+		return regionCode, recoverableSpecifyInUi, recoverableInUiError{"region", nameRegion(err)}
 	}
 
 	return placements[0].Region, explanation, nil
+}
+
+var regionCodePattern = regexp.MustCompile("^[a-z]{3}$")
+
+// Placements accepts lists and aliases too. Its refusal doesn't name the
+// rejected region, so only offer a switch for a single concrete region.
+func singlePlacementRegion(code string) bool {
+	return code != "any" && code != "usa" && regionCodePattern.MatchString(code)
+}
+
+var deprecatedPlacement = regexp.MustCompile("^the requested region is deprecated for placement\\. " +
+	"See `fly platform regions` for alternatives(?: or choose ([a-z]{3}) explicitly)?$")
+
+var legacyDeprecatedPlacement = regexp.MustCompile("^Region ([a-z]{3}) is deprecated and cannot have new resources provisioned\\. " +
+	"(?:Please consider using an alternate region such as ([a-z]{3})|Please use an alternative region \\(see `fly platform regions`\\)\\.)$")
+
+// The status identifies a placement refusal, but the optional suggestion
+// is only in the message. Only use the legacy wording without a status.
+func placementRetryRegion(requested string, err error) string {
+	// A refusal joined with another failure must not hide that failure.
+	var fe *flaps.FlapsError
+	for ; err != nil; err = errors.Unwrap(err) {
+		if e, ok := err.(*flaps.FlapsError); ok {
+			fe = e
+			break
+		}
+	}
+	if fe == nil || fe.ResponseStatusCode != http.StatusBadRequest || !singlePlacementRegion(requested) {
+		return ""
+	}
+	var alternate string
+	switch code := fe.StatusCode(); {
+	case code != nil && *code == "deprecated_region":
+		match := deprecatedPlacement.FindStringSubmatch(fe.Error())
+		if match == nil {
+			return ""
+		}
+		alternate = match[1]
+	case len(fe.ResponseBody) == 0 || (code != nil && *code == ""):
+		match := legacyDeprecatedPlacement.FindStringSubmatch(fe.Error())
+		if match == nil || match[1] != requested {
+			return ""
+		}
+		alternate = match[2]
+	default:
+		return ""
+	}
+	if alternate == "" {
+		return "any"
+	}
+	if alternate == requested || !singlePlacementRegion(alternate) {
+		return ""
+	}
+
+	return alternate
+}
+
+// Check the suggested region (or ask placements to pick one) with the same
+// organization, compute and Machine count. If we can't verify it, keep the
+// original error and the usual option to fix the plan in the Launch UI.
+func placementAlternative(ctx context.Context, client flapsutil.FlapsClient, req flaps.GetPlacementsRequest, paid bool, err error) fly.Region {
+	requested := req.Region
+	req.Region = placementRetryRegion(requested, err)
+	if req.Region == "" {
+		return fly.Region{}
+	}
+	placements, err := client.GetPlacements(ctx, &req)
+	if err != nil || len(placements) == 0 {
+		return fly.Region{}
+	}
+	p := placements[0]
+	if p.Count < int(req.Count) || (req.Region != "any" && p.Region != req.Region) {
+		return fly.Region{}
+	}
+	if _, retired := deprecatedRegionReplacements[p.Region]; retired || !singlePlacementRegion(p.Region) || p.Region == requested {
+		return fly.Region{}
+	}
+
+	data, err := client.GetRegions(ctx)
+	if err != nil {
+		return fly.Region{}
+	}
+	for _, r := range data.Regions {
+		if r.Code == p.Region && !r.Deprecated && (!r.RequiresPaidPlan || paid) {
+			return r
+		}
+	}
+
+	return fly.Region{}
 }
 
 // resolveManifestRegion turns the region of a manifest loaded from a file, or
@@ -979,7 +1177,7 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 // become the nearest region; a retired one becomes its replacement, or the
 // closest region still open to new apps.
 func resolveManifestRegion(ctx context.Context, p *plan.LaunchPlan) error {
-	code := strings.ToLower(strings.TrimSpace(p.RegionCode))
+	code := flag.NormalizeRegion(p.RegionCode)
 	if replacement, ok := deprecatedRegionReplacements[code]; ok {
 		p.RegionCode = replacement
 		return nil
@@ -1102,7 +1300,7 @@ func determineCompute(ctx context.Context, config *appconfig.Config, srcInfo *sc
 
 	guest, err := flag.GetMachineGuest(ctx, helpers.Clone(def))
 	if err != nil {
-		return []*appconfig.Compute{guestToCompute(def)}, recoverableSpecifyInUi, recoverableInUiError{err}
+		return []*appconfig.Compute{guestToCompute(def)}, recoverableSpecifyInUi, recoverableInUiError{"compute", err}
 	}
 
 	if def.CPUs != guest.CPUs || def.CPUKind != guest.CPUKind || def.MemoryMB != guest.MemoryMB {

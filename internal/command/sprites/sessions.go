@@ -71,6 +71,11 @@ func runConsole(ctx context.Context, s *session) error {
 }
 
 func openConsole(ctx context.Context, sprite *sprites.Sprite, portForward bool) error {
+	// Sharing the terminfo entry may be what starts the sprite, so the wait
+	// counts from before it.
+	connected := noticeSlowStart(iostreams.FromContext(ctx), sprite.Name())
+	defer connected()
+
 	var env []string
 
 	for _, key := range shellEnv {
@@ -86,6 +91,7 @@ func openConsole(ctx context.Context, sprite *sprites.Sprite, portForward bool) 
 		env:         env,
 		tty:         true,
 		portForward: portForward,
+		connected:   connected,
 	})
 }
 
@@ -141,7 +147,7 @@ func runSessionsList(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		if sessions == nil {
 			sessions = []*sprites.Session{}
 		}
@@ -265,7 +271,7 @@ It does not ask for confirmation; --yes is accepted so scripts can pass it.
 	cmd.Args = cobra.ExactArgs(1)
 
 	flag.Add(cmd,
-		flag.Yes(),
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.String{
 			Name:        "signal",
@@ -284,13 +290,8 @@ It does not ask for confirmation; --yes is accepted so scripts can pass it.
 
 func runSessionsKill(ctx context.Context, s *session) error {
 	ios := iostreams.FromContext(ctx)
-	jsonOut := flag.GetBool(ctx, "json")
-
-	// With --json, progress goes to stderr and the result to stdout.
-	progress := ios.Out
-	if jsonOut {
-		progress = ios.ErrOut
-	}
+	jsonOut := jsonOutput(ctx)
+	progress := progressOut(ctx)
 
 	name, err := s.spriteName(ctx, "")
 	if err != nil {

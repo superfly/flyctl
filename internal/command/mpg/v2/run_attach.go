@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
+	uiexmpg "github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -34,6 +35,34 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	legacyClient := mpgv2.ClientFromContext(ctx)
+
+	variableName := flag.GetString(ctx, "variable-name")
+	if variableName == "" {
+		variableName = "DATABASE_URL"
+	}
+
+	// Check if the app already has the secret variable set, before any wait
+	// or prompt.
+	secrets, err := appsecrets.List(ctx, flapsClient, appName)
+	if err != nil {
+		return fmt.Errorf("failed retrieving secrets for app %s: %w", appName, err)
+	}
+
+	for _, secret := range secrets {
+		if secret.Name == variableName {
+			return secretAlreadySetError(appName, variableName)
+		}
+	}
+
+	// Get cluster details and credentials. The public Machines API cluster show does
+	// not expose credentials, so we always use the legacy client for the connection
+	// URI and default DB name. This preserves the existing behavior.
+	// A cluster paused for being idle wakes on this lookup, so wait for it
+	// here: the user and database lookups below need it running too.
+	clusterResp, err := mpgv2.GetAwakeClusterById(ctx, legacyClient, clusterID, io.Out)
+	if err != nil {
+		return fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
+	}
 
 	// Username selection: flag > prompt (if interactive) > empty (use default credentials)
 	username := flag.GetString(ctx, "username")
@@ -91,7 +120,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 			fmt.Fprintf(io.Out, "Creating user %s with role %s...\n", userInput, role)
 
-			user, err := createUserPublicFirst(ctx, flapsClient, legacyClient, clusterID, userInput, role)
+			user, err := createUserPublicFirst(ctx, flapsClient, legacyClient, clusterID, userInput, role, nil)
 			if err != nil {
 				return fmt.Errorf("failed to create user: %w", err)
 			}
@@ -153,14 +182,6 @@ func RunAttach(ctx context.Context, clusterID string) error {
 		}
 	}
 
-	// Get cluster details and credentials. The public Machines API cluster show does
-	// not expose credentials, so we always use the legacy client for the connection
-	// URI and default DB name. This preserves the existing behavior.
-	clusterResp, err := legacyClient.GetClusterById(ctx, clusterID)
-	if err != nil {
-		return fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
-	}
-
 	baseUri := clusterResp.Credentials.AppURI()
 	if baseUri == "" {
 		return fmt.Errorf("connection URI is empty; cannot attach without valid credentials")
@@ -203,28 +224,20 @@ func RunAttach(ctx context.Context, clusterID string) error {
 		return fmt.Errorf("failed to build connection URI: %w", err)
 	}
 
-	variableName := flag.GetString(ctx, "variable-name")
-	if variableName == "" {
-		variableName = "DATABASE_URL"
-	}
-
-	// Check if the app already has the secret variable set
-	secrets, err := appsecrets.List(ctx, flapsClient, appName)
-	if err != nil {
-		return fmt.Errorf("failed retrieving secrets for app %s: %w", appName, err)
-	}
-
-	for _, secret := range secrets {
-		if secret.Name == variableName {
-			return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
-		}
-	}
-
 	// Write the secret.
-	s := map[string]string{}
-	s[variableName] = connectionUri
-
-	if err := tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error { return appsecrets.Update(ctx, flapsClient, appName, s, nil) }); err != nil {
+	// Create the secret without overwriting one set since the check above.
+	err = tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error {
+		return appsecrets.Create(ctx, flapsClient, appName, variableName, connectionUri)
+	})
+	var saveErr *appsecrets.VersionSaveError
+	switch {
+	case errors.Is(err, appsecrets.ErrSecretExists):
+		return secretAlreadySetError(appName, variableName)
+	case errors.As(err, &saveErr):
+		// The secret is set: finish the attachment rather than leave a
+		// secret that blocks running attach again.
+		fmt.Fprintf(io.ErrOut, "Warning: %s was set, but saving the app's secrets version locally failed, so a deploy may not see it until you run 'fly secrets sync': %v\n", variableName, err)
+	case err != nil:
 		return err
 	}
 
@@ -241,7 +254,11 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	}
 
 	fmt.Fprintf(io.Out, "\nPostgres cluster %s is being attached to %s\n", clusterID, appName)
-	fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", appName, variableName, connectionUri)
+	if flag.GetBool(ctx, "hide-connection-string") {
+		fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s\n", appName, variableName)
+	} else {
+		fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", appName, variableName, connectionUri)
+	}
 
 	return nil
 }
@@ -292,30 +309,47 @@ func noDatabasesError(user *mpgv2.User) error {
 
 // createUserPublicFirst tries the public Machines API for user creation and
 // falls back to the legacy MPGv2 client on a classified 404.
-func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClient, legacyClient mpgv2.ClientV2, clusterID, username, role string) (mpgv2.User, error) {
+func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClient, legacyClient mpgv2.ClientV2, clusterID, username, role string, databases []string) (mpgv2.User, error) {
 	req := flaps.CreateManagedPostgresUserRequest{
-		Username: username,
-		Role:     role,
+		Username:  username,
+		Role:      role,
+		Databases: databases,
 	}
 
-	created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
+	created, err := uiexmpg.RetryCreateV2User(ctx, func(ctx context.Context) (flaps.ManagedPostgresUser, error) {
+		created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
+
+		return created, uiexmpg.PublicCreateUserError(clusterID, err)
+	})
+	// postgresv2 is only a fallback for users with every database: a server
+	// that drops the list there would create an unlimited user.
+	if errors.Is(err, flaps.ErrFlapsNotFound) && databases != nil {
+		return mpgv2.User{}, flyerr.WithSuggestion(
+			fmt.Errorf("limiting a user to databases isn't available yet: %w", err),
+			"Leave out --database to give the user every database, or try again later.",
+		)
+	}
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
-		input := mpgv2.CreateUserWithRoleInput{
-			Username: username,
-			Role:     role,
-		}
-		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, input)
+		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput{Username: username, Role: role})
 		if legacyErr != nil {
 			return mpgv2.User{}, legacyErr
 		}
 
-		return mpgv2.User{Name: response.Data.Name, Role: response.Data.Role}, nil
+		return response.Data, nil
 	}
 	if err != nil {
 		return mpgv2.User{}, err
 	}
+	// The public API (ui-ex Flaps.ManagedPostgresController.create_user)
+	// always sends {"data": {"username", "role"}} on success, so an empty
+	// username is an error body sent with a 2xx, which flaps decodes into an
+	// empty user. Don't report that as success: attach would fall back to the
+	// cluster's default credentials.
+	if created.Username == "" {
+		return mpgv2.User{}, uiexmpg.NoUserError(clusterID, 0, nil)
+	}
 
-	return mpgv2.User{Name: created.Username, Role: string(created.Role)}, nil
+	return publicUserToLegacy(created), nil
 }
 
 // userCredentials is the internal shape used to carry user credentials through
@@ -386,6 +420,12 @@ func createDatabasePublicFirst(ctx context.Context, flapsClient flapsutil.FlapsC
 func buildConnectionUri(baseUri, user, password, db string) (string, error) {
 	parsedURI, err := url.Parse(baseUri)
 	if err != nil {
+		// The parse error quotes the URI, and with it the cluster's password.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return "", urlErr.Err
+		}
+
 		return "", err
 	}
 	parsedURI.User = url.UserPassword(user, password)
@@ -412,4 +452,8 @@ func createAttachmentPublicFirst(ctx context.Context, flapsClient flapsutil.Flap
 	}
 
 	return nil
+}
+
+func secretAlreadySetError(appName, variableName string) error {
+	return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
 }

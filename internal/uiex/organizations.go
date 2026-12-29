@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/tracing"
 )
 
 type Organization struct {
@@ -28,13 +30,17 @@ type Organization struct {
 type BillingStatus string
 
 const (
-	BillingStatusCurrent        BillingStatus = "CURRENT"
-	BillingStatusDelinquent     BillingStatus = "DELINQUENT"
-	BillingStatusPastDue        BillingStatus = "PAST_DUE"
-	BillingStatusSourceRequired BillingStatus = "SOURCE_REQUIRED"
-	BillingStatusSuspended      BillingStatus = "SUSPENDED"
-	BillingStatusTrialActive    BillingStatus = "TRIAL_ACTIVE"
-	BillingStatusTrialEnded     BillingStatus = "TRIAL_ENDED"
+	BillingStatusBillingSuspended        BillingStatus = "BILLING_SUSPENDED"
+	BillingStatusCreditsExhausted        BillingStatus = "CREDITS_EXHAUSTED"
+	BillingStatusCurrent                 BillingStatus = "CURRENT"
+	BillingStatusDelinquent              BillingStatus = "DELINQUENT"
+	BillingStatusPastDue                 BillingStatus = "PAST_DUE"
+	BillingStatusPrepaidCreditsExhausted BillingStatus = "PREPAID_CREDITS_EXHAUSTED"
+	BillingStatusSourceRequired          BillingStatus = "SOURCE_REQUIRED"
+	BillingStatusSpendLimitReached       BillingStatus = "SPEND_LIMIT_REACHED"
+	BillingStatusSuspended               BillingStatus = "SUSPENDED"
+	BillingStatusTrialActive             BillingStatus = "TRIAL_ACTIVE"
+	BillingStatusTrialEnded              BillingStatus = "TRIAL_ENDED"
 )
 
 func (c *Client) ListOrganizations(ctx context.Context, admin bool) ([]Organization, error) {
@@ -78,7 +84,7 @@ func (c *Client) ListOrganizations(ctx context.Context, admin bool) ([]Organizat
 	}
 }
 
-func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organization, error) {
+func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (result *Organization, retErr error) {
 	var err error
 
 	var response struct {
@@ -86,8 +92,9 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 	}
 
 	cfg := config.FromContext(ctx)
-	url := fmt.Sprintf("%s/api/v1/organizations/%s", c.baseUrl, orgSlug)
+	url := fmt.Sprintf("%s/api/v1/organizations/%s", c.baseUrl, neturl.PathEscape(orgSlug))
 
+	ctx, lookup := tracing.StartLookup(ctx)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -96,21 +103,45 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
 	req.Header.Add("Content-Type", "application/json")
 
+	decision, phase := "no_initial_eof", "request"
+	defer func() { lookup.Finish(ctx, "organization", decision, phase, retErr) }()
 	res, err := c.httpClient.Do(req)
-	if ctx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-		res, err = c.httpClient.Do(req.Clone(ctx))
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		decision = "context_done"
+		if ctx.Err() == nil {
+			decision = "attempted"
+			res, err = c.httpClient.Do(req.Clone(ctx))
+		}
 	}
 
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
+	phase = "body"
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
+	if ctx.Err() == nil && (res.StatusCode == http.StatusBadGateway ||
+		res.StatusCode == http.StatusServiceUnavailable ||
+		res.StatusCode == http.StatusGatewayTimeout) {
+		res.Body.Close()
+		phase = "request"
+		res, err = c.httpClient.Do(req.Clone(ctx))
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		phase = "body"
+		body, err = io.ReadAll(res.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response body: %w", err)
+		}
+	}
 
+	phase = "response"
 	switch res.StatusCode {
 	case http.StatusOK:
 		if err = json.Unmarshal(body, &response); err != nil {
@@ -119,8 +150,26 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 
 		return &response.Organization, nil
 	default:
-		return nil, fmt.Errorf("failed to get organization %s (status %d): %s", orgSlug, res.StatusCode, string(body))
+		return nil, &organizationStatusError{
+			msg:    fmt.Sprintf("failed to get organization %s (status %d): %s", orgSlug, res.StatusCode, string(body)),
+			status: res.StatusCode,
+		}
 	}
+}
+
+// ErrOrganizationNotFound matches, with errors.Is, a GetOrganization error for
+// an organization the API doesn't know or won't show this user (HTTP 404).
+var ErrOrganizationNotFound = errors.New("organization not found")
+
+type organizationStatusError struct {
+	msg    string
+	status int
+}
+
+func (e *organizationStatusError) Error() string { return e.msg }
+
+func (e *organizationStatusError) Is(target error) bool {
+	return target == ErrOrganizationNotFound && e.status == http.StatusNotFound
 }
 
 // GetID returns the organization's GraphQL global ID. Together with GetSlug it

@@ -92,6 +92,14 @@ func SetAppName(name string) {
 	}
 }
 
+// AppName returns the app name recorded by SetAppName, or "" if none was.
+func AppName() string {
+	mu.Lock()
+	defer mu.Unlock()
+
+	return appName
+}
+
 func RecordCommandContext(ctx context.Context) {
 	mu.Lock()
 	defer mu.Unlock()

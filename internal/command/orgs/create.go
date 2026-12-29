@@ -23,7 +23,7 @@ slug. Invite members afterwards with ` + "`fly orgs invite`" + `.
 
 With no name, you're prompted for one in a terminal; without a terminal,
 the name is required. On accounts where new organizations start on the
-Pay As You Go plan, you're also asked to confirm unless you pass a name.
+Developer plan, you're also asked to confirm unless you pass a name.
 Add a payment method in the dashboard before deploying to the new
 organization.`
 		short = "Create an organization"
@@ -60,7 +60,7 @@ func runCreate(ctx context.Context) error {
 	var name = flag.FirstArg(ctx)
 
 	if user.EnablePaidHobby {
-		fmt.Fprintf(io.Out, "New organizations start on the Pay As You Go plan.\n\n")
+		fmt.Fprintf(io.Out, "New organizations start on the Developer plan.\n\n")
 
 		if name == "" {
 			confirmed, err := prompt.Confirm(ctx, "Do you still want to create the organization?")

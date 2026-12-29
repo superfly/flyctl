@@ -274,7 +274,12 @@ func runWireguardCreate(ctx context.Context) error {
 		defer w.Close() // skipcq: GO-S2307
 	}
 
-	state, err := wireguard.Create(apiClient, org.ID, org.Slug, region, name, network, "static")
+	createPeer := wireguard.Create
+	if !flag.GetBool(ctx, "preshared-key") {
+		createPeer = wireguard.CreateWithoutPresharedKey
+	}
+
+	state, err := createPeer(apiClient, org.ID, org.Slug, region, name, network, "static")
 	if err != nil {
 		if shouldClose {
 			// The file was created empty for this peer; remove it so a retry
@@ -289,7 +294,7 @@ func runWireguardCreate(ctx context.Context) error {
 
 	data := &state.Peer
 
-	generateWgConf(data, state.LocalPrivate, w)
+	generateWgConf(data, state.LocalPrivate, state.PresharedKey, w)
 
 	if shouldClose {
 		filename := w.(*os.File).Name()

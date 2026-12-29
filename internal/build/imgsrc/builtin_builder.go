@@ -1,10 +1,10 @@
 package imgsrc
 
 import (
+	"context"
 	"fmt"
 
-	"context"
-
+	dockerclient "github.com/moby/moby/client"
 	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/internal/build/imgsrc/builtins"
 	"github.com/superfly/flyctl/internal/cmdfmt"
@@ -97,7 +97,8 @@ func (*builtinBuilder) Run(ctx context.Context, dockerFactory *dockerClientFacto
 	build.ImageBuildStart()
 	var imageID string
 
-	serverInfo, err := docker.Info(ctx)
+	result, err := docker.Info(ctx, dockerclient.InfoOptions{})
+	serverInfo := result.Info
 	if err != nil {
 		terminal.Debug("error fetching docker server info:", err)
 	} else {
@@ -131,11 +132,13 @@ func (*builtinBuilder) Run(ctx context.Context, dockerFactory *dockerClientFacto
 	build.BuildFinish()
 	cmdfmt.PrintDone(streams.ErrOut, "Building image done")
 
+	pushedImage := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
 		build.PushStart()
 		cmdfmt.PrintBegin(streams.ErrOut, "Pushing image to fly")
 
-		if err := pushToFly(ctx, docker, streams, opts.Tag); err != nil {
+		pushedImage, _, err = pushDeploymentImage(ctx, docker, streams, opts, imageID)
+		if err != nil {
 			build.PushFinish()
 
 			return nil, "", err
@@ -145,15 +148,14 @@ func (*builtinBuilder) Run(ctx context.Context, dockerFactory *dockerClientFacto
 		cmdfmt.PrintDone(streams.ErrOut, "Pushing image done")
 	}
 
-	img, _, err := docker.ImageInspectWithRaw(ctx, imageID)
+	img, err := docker.ImageInspect(ctx, imageID)
 	if err != nil {
 		return nil, "", errors.Wrap(err, "count not find built image")
 	}
 	fmt.Println(img)
 
-	return &DeploymentImage{
-		ID:   img.ID,
-		Tag:  opts.Tag,
-		Size: img.Size,
-	}, "", nil
+	pushedImage.ID = img.ID
+	pushedImage.Size = img.Size
+
+	return &pushedImage, "", nil
 }

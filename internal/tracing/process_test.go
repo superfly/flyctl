@@ -9,6 +9,33 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// Ensure the parent and state come from the same source even inside a traced shell.
+func TestExtractProcessContextFallback(t *testing.T) {
+	t.Setenv("TRACEPARENT", "00-12345678901234567890123456789012-1234567890123456-01")
+	t.Setenv("TRACESTATE", "outer=value")
+	t.Setenv(traceparentEnv, "")
+	t.Setenv(tracestateEnv, "stale=value")
+
+	ctx, ok := ExtractProcessContext(t.Context())
+	sc := trace.SpanContextFromContext(ctx)
+	if !ok || !sc.IsRemote() || sc.SpanID().String() != "1234567890123456" || sc.TraceState().String() != "outer=value" {
+		t.Fatalf("wrong fallback context: %v", sc)
+	}
+
+	t.Setenv(traceparentEnv, "00-abcdefabcdefabcdefabcdefabcdefab-abcdefabcdefabcd-01")
+	t.Setenv(tracestateEnv, "")
+	ctx, ok = ExtractProcessContext(t.Context())
+	sc = trace.SpanContextFromContext(ctx)
+	if !ok || sc.SpanID().String() != "abcdefabcdefabcd" || sc.TraceState().Len() != 0 {
+		t.Fatalf("wrong flyctl context: %v", sc)
+	}
+
+	t.Setenv(traceparentEnv, "malformed")
+	if _, ok := ExtractProcessContext(t.Context()); ok {
+		t.Fatal("malformed explicit parent should not fall back to the shell trace")
+	}
+}
+
 func TestExtractProcessContextParentsSiblingSpans(t *testing.T) {
 	t.Setenv(traceparentEnv, "00-12345678901234567890123456789012-1234567890123456-01")
 	t.Setenv(tracestateEnv, "fly=value")

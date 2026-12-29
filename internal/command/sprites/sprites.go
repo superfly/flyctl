@@ -20,9 +20,11 @@ A sprite has its own filesystem, URL, services and network policy. It pauses
 when idle and resumes on demand, and its filesystem can be checkpointed and
 restored.
 
-Commands act on the sprite named with --sprite, or the one set for the current
-directory with 'fly sprites use'. They use your Fly.io login; set SPRITE_TOKEN
-to use a Sprites API token instead.
+Use --sprite <name> (-s) to target a sprite, or set a default for the current
+directory with 'fly sprites use'. On 'fly ssh console', 'fly proxy' and
+'fly logs', -s means --select and opens a Machine picker.
+
+Commands use your Fly.io login. Set SPRITE_TOKEN to use a Sprites API token instead.
 `
 	)
 
@@ -33,19 +35,34 @@ to use a Sprites API token instead.
 		newCreate(),
 		newList(),
 		newInfo(),
+		newStart(),
+		newStop(),
+		newSuspend(),
+		newKeepAwake(),
 		newUse(),
 		newDestroy(),
 		newConfig(),
 		newURL(),
 		newCheckpoint(),
 		newRestore(),
+		newFork(),
 		newExec(),
 		newConsole(),
 		newAttach(),
 		newSessions(),
+		newLogs(),
+		newServices(),
 		newFile(),
 		newProxy(),
+		newNetworkPolicy(),
+		newAutomations(),
+		newGrants(),
+		newConnectors(),
 		newAPI(),
+		newUsage(),
+		newLabels(),
+		newSpendLimit(),
+		newSSHKeys(),
 	)
 
 	return cmd

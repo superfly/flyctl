@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,6 +29,17 @@ import (
 // exitEventReadTimeout bounds each Machine GET while waiting for an exit event,
 // so one stalled read leaves time for another poll.
 var exitEventReadTimeout = 30 * time.Second
+
+const (
+	// LeaseRequestTimeout bounds a single background refresh or lease release.
+	LeaseRequestTimeout = 10 * time.Second
+
+	// First delay before retrying a failed background refresh.
+	leaseRefreshRetryDelay = 250 * time.Millisecond
+)
+
+// How long a release waits for an in-flight refresh before canceling it.
+var leaseRefreshGracePeriod = 3 * time.Second
 
 type WaitOptions struct {
 	allowInfinite bool
@@ -57,14 +70,17 @@ func WithVersion(version string) WaitOption {
 type LeasableMachine interface {
 	Machine() *fly.Machine
 	HasLease() bool
+	OwnsLease(nonce string) bool
 	AcquireLease(context.Context, time.Duration) error
 	RefreshLease(context.Context, time.Duration) error
+	VerifyLease(context.Context) (int64, error)
 	ReleaseLease(context.Context) error
 	StartBackgroundLeaseRefresh(context.Context, time.Duration, time.Duration)
 	Update(context.Context, fly.LaunchMachineInput) error
 	Start(context.Context) error
 	Stop(context.Context, string) error
 	Destroy(context.Context, bool) error
+	MarkDestroyed()
 	Cordon(context.Context) error
 	WaitForState(context.Context, string, time.Duration, ...WaitOption) error
 	WaitForSmokeChecksToPass(context.Context) error
@@ -83,28 +99,46 @@ type leasableMachine struct {
 	colorize               *iostreams.ColorScheme
 	appName                string
 	machine                *fly.Machine
+	machineID              string // Update replaces machine while the background refresher is running.
 	leaseRefreshCancelFunc context.CancelFunc
-	destroyed              bool
+	destroyed              atomic.Bool // Read by the background lease refresher during teardown.
 	showLogs               bool
+	retryDelay             func(time.Duration) time.Duration
 
-	// mu protects leaseNonce. A leasableMachine shouldn't be shared between
-	// goroutines, but StartBackgroundLeaseRefresh breaks the rule.
-	mu         sync.Mutex
-	leaseNonce string
+	// Serialize refresh and release so a late refresh can't recreate a cleared lease.
+	mu             sync.Mutex
+	leaseNonce     string
+	leaseExpiresAt time.Time
+}
+
+func (lm *leasableMachine) nextRetryDelay(b *backoff.Backoff) time.Duration {
+	delay := b.Duration()
+	if lm.retryDelay != nil {
+		return lm.retryDelay(delay)
+	}
+
+	return delay
 }
 
 // NewLeasableMachine creates a wrapper for the given machine.
 // A lease must be held before calling this function.
 func NewLeasableMachine(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, appName string, machine *fly.Machine, showLogs bool) LeasableMachine {
 	// TODO: make sure the other functions handle showLogs correctly
+	return NewLeasableMachineWithExpiry(flapsClient, io, appName, machine, showLogs, time.Time{})
+}
+
+// NewLeasableMachineWithExpiry keeps the grant expiry or a conservative launch deadline.
+func NewLeasableMachineWithExpiry(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, appName string, machine *fly.Machine, showLogs bool, expiresAt time.Time) LeasableMachine {
 	return &leasableMachine{
-		flapsClient: flapsClient,
-		io:          io,
-		colorize:    io.ColorScheme(),
-		appName:     appName,
-		machine:     machine,
-		leaseNonce:  machine.LeaseNonce,
-		showLogs:    showLogs,
+		flapsClient:    flapsClient,
+		io:             io,
+		colorize:       io.ColorScheme(),
+		appName:        appName,
+		machine:        machine,
+		machineID:      machine.ID,
+		leaseNonce:     machine.LeaseNonce,
+		leaseExpiresAt: expiresAt,
+		showLogs:       showLogs,
 	}
 }
 
@@ -150,9 +184,20 @@ func (lm *leasableMachine) Destroy(ctx context.Context, kill bool) error {
 	if err != nil {
 		return err
 	}
-	lm.destroyed = true
+	lm.MarkDestroyed()
 
 	return nil
+}
+
+// MarkDestroyed records a successful deletion even when the caller had to
+// destroy the Machine without its lease.
+func (lm *leasableMachine) MarkDestroyed() {
+	lm.destroyed.Store(true)
+	// An in-flight refresh holds mu until its request returns. Stop it now
+	// so ReleaseLease can take mu even if the response never arrives.
+	if lm.leaseRefreshCancelFunc != nil {
+		lm.leaseRefreshCancelFunc()
+	}
 }
 
 func (lm *leasableMachine) Cordon(ctx context.Context) error {
@@ -259,11 +304,7 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 		waitOpts = append(waitOpts, flaps.WithWaitVersion(options.version))
 	}
 	for {
-		// The API long-polls for at most a minute. Allow time for the response,
-		// then retry a stalled read within the caller's original wait budget.
-		readCtx, cancelRead := context.WithTimeout(waitCtx, 70*time.Second)
-		err := lm.flapsClient.Wait(readCtx, lm.appName, lm.Machine().ID, waitOpts...)
-		cancelRead()
+		err := waitForStateOnce(waitCtx, lm.flapsClient, lm.appName, lm.Machine().ID, waitOpts...)
 		notFoundResponse := isNotFoundErr(err)
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
@@ -281,7 +322,7 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 		case notFoundResponse && options.justCreated:
 			// Machine not found but we just created it - retry with backoff (it may not be visible yet)
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -292,7 +333,7 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 		case err != nil:
 			// Otherwise retry with backoff
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -308,25 +349,31 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 	}
 }
 
-func (lm *leasableMachine) isConstantlyRestarting(machine *fly.Machine) bool {
-	var ev *fly.MachineEvent
-
-	for _, mev := range machine.Events {
-		if mev.Type == "exit" {
-			ev = mev
-
-			break
-		}
+func checkSmokeExit(machine *fly.Machine) error {
+	// Both event lookups assume every entry is present.
+	if slices.Contains(machine.Events, nil) {
+		return errors.New("incomplete machine event during smoke checks")
 	}
-
+	ev := machine.GetLatestEventOfType("exit")
 	if ev == nil {
-		return false
+		return nil
+	}
+	req := ev.Request
+	if req == nil {
+		return errors.New("incomplete exit event during smoke checks")
+	}
+	exit := req.ExitEvent
+	if exit == nil && req.MonitorEvent != nil {
+		exit = req.MonitorEvent.ExitEvent
+	}
+	if exit == nil {
+		return errors.New("incomplete exit event during smoke checks")
+	}
+	if !exit.RequestedStop && exit.Restarting && req.RestartCount > 1 && exit.ExitCode != 0 {
+		return flyerr.Expected(errors.New("the app appears to be crashing"))
 	}
 
-	return !ev.Request.ExitEvent.RequestedStop &&
-		ev.Request.ExitEvent.Restarting &&
-		ev.Request.RestartCount > 1 &&
-		ev.Request.ExitEvent.ExitCode != 0
+	return nil
 }
 
 func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
@@ -347,17 +394,31 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 		statuslogger.Logf(ctx, "Checking that %s is up and running", lm.colorize.Bold(lm.FormattedMachineId()))
 	}
 
+	target := lm.Machine()
+	version := updateVersion(target)
+	started := func(m *fly.Machine) bool {
+		return m != nil && m.ID == target.ID && version != "" && updateVersion(m) == version &&
+			m.State == fly.MachineStateStarted && m.HostStatus == fly.HostStatusOk
+	}
+	deadline, _ := waitCtx.Deadline()
+	observed, finalRead := false, false
 	var notFoundErr error
 	for {
-		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, lm.Machine().ID)
-		if err == nil {
-			notFoundErr = nil
-		}
-
+		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
 		switch {
+		case finalRead:
+			if err != nil {
+				return fmt.Errorf("rechecking machine %s during smoke checks: %w", target.ID, err)
+			}
+			if waitCtx.Err() != nil {
+				return waitCtx.Err()
+			}
+			if !started(machine) || time.Until(deadline) <= 0 {
+				return fmt.Errorf("could not confirm machine %s at version %s after lookup failure: %w", target.ID, version, notFoundErr)
+			}
 		case errors.Is(waitCtx.Err(), context.Canceled):
 			tracing.RecordCancellation(waitCtx, span)
-			return err
+			return waitCtx.Err()
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
 			if notFoundErr != nil {
 				tracing.RecordErrorEvent(waitCtx, span, notFoundErr)
@@ -371,8 +432,16 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			// possible for the machine to not be found yet; especially if we're
 			// checking across regions.
 			notFoundErr = err
+			delay := lm.nextRetryDelay(b)
+			// If backoff would exhaust the smoke check, use the remaining
+			// time for one read of the version we just saw running.
+			if observed && isMachineLookupMiss(err) && time.Until(deadline) <= delay {
+				finalRead = true
+				continue
+			}
+			observed = false
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(delay):
 			case <-waitCtx.Done():
 			}
 
@@ -383,7 +452,7 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			// polling by design. Sleep and try again until the wait context
 			// expires.
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -394,24 +463,28 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
 		}
 
-		startedAt, startedAtErr := machine.MostRecentStartTimeAfterLaunch()
-		uptime := 0 * time.Second
-		if startedAtErr == nil {
-			uptime = time.Since(startedAt)
-		}
-		switch {
-		case uptime > 10*time.Second && !lm.isConstantlyRestarting(machine):
-			return nil
-		case lm.isConstantlyRestarting(machine):
-			err := flyerr.Expected(errors.New("the app appears to be crashing"))
+		notFoundErr = nil
+		observed = started(machine)
+		if err := checkSmokeExit(machine); err != nil {
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
 			return err
-		default:
-			select {
-			case <-time.After(b.Duration()):
-			case <-waitCtx.Done():
+		}
+		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > 10*time.Second {
+			return nil
+		}
+		if finalRead {
+			// Preserve the observation window without drawing a shorter delay.
+			<-waitCtx.Done()
+			if errors.Is(waitCtx.Err(), context.Canceled) {
+				return waitCtx.Err()
 			}
+
+			return nil
+		}
+		select {
+		case <-time.After(lm.nextRetryDelay(b)):
+		case <-waitCtx.Done():
 		}
 	}
 }
@@ -421,13 +494,14 @@ func isNotFoundErr(err error) bool {
 	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound
 }
 
-func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeout time.Duration) error {
+func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeout time.Duration) (waitErr error) {
 	// Count configured checks from the machine config, not the runtime status field.
 	// Machine.Checks (runtime status) is empty for freshly-launched machines and
 	// would cause us to skip health checking entirely if used as the gate.
 	// Use GetConfig() to safely handle a nil Config field.
+	target := lm.Machine()
 	configuredChecks := 0
-	if cfg := lm.Machine().GetConfig(); cfg != nil {
+	if cfg := target.GetConfig(); cfg != nil {
 		configuredChecks = len(cfg.Checks)
 		for _, svc := range cfg.Services {
 			configuredChecks += len(svc.Checks)
@@ -435,6 +509,8 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	}
 	ctx, span := tracing.GetTracer().Start(ctx, "wait_for_healthchecks", trace.WithAttributes(attribute.Int("num_checks", configuredChecks), attribute.Int64("timeout_ms", timeout.Milliseconds())))
 	defer span.End()
+	diagnostics := healthPollDiagnostics{}
+	defer func() { diagnostics.record(ctx, span, waitErr, configuredChecks) }()
 	if configuredChecks == 0 {
 		return nil
 	}
@@ -448,23 +524,53 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	}
 
 	printedFirst := false
+	version := updateVersion(target)
+	canRecheck := version != ""
+	var observedThrough int64
+	unhealthy := make(map[string]bool)
 	for {
-		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, lm.Machine().ID)
+		active := waitCtx.Err() == nil
+		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+		// A read after a canceled backoff never had a live request budget.
+		if cause := waitCtx.Err(); cause != nil && errors.Is(err, cause) {
+			diagnostics.interrupted = active
+		} else {
+			diagnostics.observeRead(err)
+		}
+		var apiErr *flaps.FlapsError
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
+			diagnostics.waitContextStopped = true
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 			return waitCtx.Err()
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
+			diagnostics.waitContextStopped = true
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
-			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", lm.Machine().ID, waitCtx.Err())
+			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", target.ID, waitCtx.Err())
+		case canRecheck && errors.As(err, &apiErr) &&
+			apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found":
+			// A Flaps replica can miss a Machine that already started. Allow
+			// one more health poll for the same version within this wait.
+			canRecheck = false
+			diagnostics.transientErrors++
+			select {
+			case <-time.After(lm.nextRetryDelay(b)):
+				continue
+			case <-waitCtx.Done():
+				diagnostics.waitContextStopped = true
+				tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
+
+				return fmt.Errorf("waiting for health checks on machine %s (%v): %w", target.ID, apiErr, waitCtx.Err())
+			}
 		case err != nil && (errors.Is(err, syscall.EADDRNOTAVAIL) || flapsutil.IsTransientFlapsError(err)):
+			diagnostics.transientErrors++
 			// A transient Get during health polling is common (flaps' 408 when
 			// its call to flyd times out, brief 5xx blips). Sleep and try
 			// again — the outer waitCtx will cap total time.
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -472,19 +578,48 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		case err != nil:
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
-			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
+			return fmt.Errorf("error getting machine %s from api: %w", target.ID, err)
+		}
+		currentVersion := updateVersion(updateMachine)
+		starting := updateMachine.State == "starting"
+		if updateMachine.ID != target.ID || (version != "" && currentVersion != version) ||
+			(updateMachine.State != fly.MachineStateStarted && !starting) {
+			diagnostics.targetChanged = true
+			stopped := inspectStoppedHealth(target, updateMachine)
+			span.SetAttributes(stopped.attributes()...)
+			err := fmt.Errorf("cannot verify health of machine %s at version %q: got machine %s at version %q in state %q",
+				target.ID, version, updateMachine.ID, currentVersion, updateMachine.State)
+			tracing.RecordErrorEvent(waitCtx, span, err)
+
+			return flyerr.WithSuggestion(err, stopped.suggestion(lm.appName, target, updateMachine, observedThrough))
 		}
 		checkStatus := updateMachine.AllHealthChecks()
-		// Require at least one check result from the platform AND all checks passing.
-		// AllPassing() is vacuously true when Total == 0 (no results yet), so we
-		// must guard against that or we'd exit immediately on a freshly-started machine.
-		if checkStatus.Total == 0 || !checkStatus.AllPassing() {
-			if lm.showLogs && (!printedFirst || lm.io.IsInteractive()) {
+		// A partial response can omit a failing check. Wait until that check
+		// reports a pass, even if the other checks are already passing.
+		for _, check := range updateMachine.Checks {
+			if check.Status != fly.Passing {
+				unhealthy[check.Name] = true
+			} else if !starting {
+				delete(unhealthy, check.Name)
+			}
+		}
+		diagnostics.observed = true
+		diagnostics.total, diagnostics.passing = checkStatus.Total, checkStatus.Passing
+		diagnostics.starting, diagnostics.pending = starting, len(unhealthy)
+		if starting || checkStatus.Total == 0 || !checkStatus.AllPassing() || len(unhealthy) > 0 {
+			// A later poll can return an older snapshot of the same version.
+			for _, event := range updateMachine.Events {
+				if event != nil {
+					observedThrough = max(observedThrough, event.Timestamp)
+				}
+			}
+			// A partial or starting response can look fully green while we still need to wait.
+			if lm.showLogs && !checkStatus.AllPassing() && (!printedFirst || lm.io.IsInteractive()) {
 				lm.logHealthCheckStatus(ctx, checkStatus)
 				printedFirst = true
 			}
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -522,7 +657,7 @@ func (lm *leasableMachine) WaitForEventType(ctx context.Context, eventType strin
 			// Poll loop — transient Get errors are expected and should never
 			// abort the wait. Sleep and try again.
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -536,7 +671,7 @@ func (lm *leasableMachine) WaitForEventType(ctx context.Context, eventType strin
 			return exitEvent, nil
 		} else {
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 		}
@@ -567,7 +702,7 @@ func (lm *leasableMachine) WaitForEventTypeAfterType(ctx context.Context, eventT
 			return nil, fmt.Errorf("timeout waiting for %s event after %s for machine %s: %w", eventType1, eventType2, lm.Machine().ID, waitCtx.Err())
 		case err != nil && (readTimedOut || flapsutil.IsTransientFlapsError(err)):
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -580,7 +715,7 @@ func (lm *leasableMachine) WaitForEventTypeAfterType(ctx context.Context, eventT
 			return exitEvent, nil
 		} else {
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 		}
@@ -595,8 +730,14 @@ func (lm *leasableMachine) HasLease() bool {
 	return lm.leaseNonce != ""
 }
 
+// OwnsLease compares a live lease without adopting its nonce. Background
+// refresh only reads the nonce between acquisition and release.
+func (lm *leasableMachine) OwnsLease(nonce string) bool {
+	return nonce != "" && lm.leaseNonce == nonce
+}
+
 func (lm *leasableMachine) IsDestroyed() bool {
-	return lm.destroyed
+	return lm.destroyed.Load()
 }
 
 func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Duration) error {
@@ -615,28 +756,55 @@ func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Durat
 		return fmt.Errorf("missing data from lease response for machine %s, assuming not successful", lm.machine.ID)
 	}
 	terminal.Debugf("got lease on machine %s: %v\n", lm.machine.ID, lease)
+	lm.mu.Lock()
 	lm.leaseNonce = lease.Data.Nonce
+	lm.leaseExpiresAt = time.Unix(lease.Data.ExpiresAt, 0)
+	lm.mu.Unlock()
 
 	return nil
+}
+
+// VerifyLease checks that this wrapper still holds the lease on the same
+// Machine version and returns the observed expiry in Unix seconds.
+func (lm *leasableMachine) VerifyLease(ctx context.Context) (int64, error) {
+	lease, err := lm.flapsClient.FindLease(ctx, lm.appName, lm.machine.ID)
+	if err != nil {
+		return 0, fmt.Errorf("could not verify lease on machine %s: %w", lm.machine.ID, err)
+	}
+
+	// Like Stop and Destroy, this runs before ReleaseLease. Background
+	// refreshes never change the nonce and may be blocked on network I/O.
+	if lm.IsDestroyed() || lm.leaseNonce == "" || lm.machine.Version == "" ||
+		lease == nil || lease.Status != "success" || lease.Data == nil ||
+		lease.Data.Nonce != lm.leaseNonce || lease.Data.Version != lm.machine.Version {
+		return 0, fmt.Errorf("lease or version changed on machine %s", lm.machine.ID)
+	}
+
+	return lease.Data.ExpiresAt, ctx.Err()
 }
 
 func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Duration) error {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	seconds := int(duration.Seconds())
-	refreshedLease, err := lm.flapsClient.RefreshLease(ctx, lm.appName, lm.machine.ID, &seconds, lm.leaseNonce)
+	refreshedLease, err := lm.flapsClient.RefreshLease(ctx, lm.appName, lm.machineID, &seconds, lm.leaseNonce)
 	if err != nil {
 		return err
 	}
 	if refreshedLease.Status != "success" {
-		return fmt.Errorf("did not acquire lease for machine %s status: %s code: %s message: %s", lm.machine.ID, refreshedLease.Status, refreshedLease.Code, refreshedLease.Message)
+		return fmt.Errorf("did not acquire lease for machine %s status: %s code: %s message: %s", lm.machineID, refreshedLease.Status, refreshedLease.Code, refreshedLease.Message)
 	} else if refreshedLease.Data == nil {
-		return fmt.Errorf("missing data from lease response for machine %s, assuming not successful", lm.machine.ID)
+		return fmt.Errorf("missing data from lease response for machine %s, assuming not successful", lm.machineID)
 	} else if refreshedLease.Data.Nonce != lm.leaseNonce {
-		return fmt.Errorf("unexpectedly received a new nonce when trying to refresh lease on machine %s", lm.machine.ID)
+		return fmt.Errorf("unexpectedly received a new nonce when trying to refresh lease on machine %s", lm.machineID)
 	}
-	terminal.Debugf("got lease on machine %s: %v\n", lm.machine.ID, refreshedLease)
+	lm.leaseExpiresAt = time.Unix(refreshedLease.Data.ExpiresAt, 0)
+	terminal.Debugf("got lease on machine %s: %v\n", lm.machineID, refreshedLease)
 
 	return nil
 }
@@ -649,63 +817,136 @@ func (lm *leasableMachine) StartBackgroundLeaseRefresh(ctx context.Context, leas
 	go lm.refreshLeaseUntilCanceled(ctx, leaseDuration, delayBetween)
 }
 
+// Use the grant's remaining lifetime on the local monotonic clock. A
+// missing expiry or one more than a full TTL away needs a local estimate.
+func (lm *leasableMachine) leaseDeadline(ttl time.Duration) time.Time {
+	lm.mu.Lock()
+	expiry := lm.leaseExpiresAt
+	lm.mu.Unlock()
+	now := time.Now()
+	left := expiry.Sub(now)
+	if expiry.Unix() <= 0 || left > ttl {
+		return time.Time{}
+	}
+
+	return now.Add(left)
+}
+
 func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, duration time.Duration, delayBetween time.Duration) {
 	b := &backoff.Backoff{
 		Min:    delayBetween - 20*time.Millisecond,
 		Max:    delayBetween + 20*time.Millisecond,
 		Jitter: true,
 	}
+	// Retry a failed refresh soon, while the lease still has time left.
+	retry := &backoff.Backoff{
+		Min:    leaseRefreshRetryDelay,
+		Max:    delayBetween,
+		Factor: 2,
+	}
+	// Use half the whole-second TTL sent to the API so a stalled background
+	// refresh leaves time for a retry. Direct refreshes use the caller's deadline.
+	ttl := duration.Truncate(time.Second)
+	timeout := min(LeaseRequestTimeout, max(time.Second, ttl/2))
 
+	// Only estimates need to account for rounding to whole Unix seconds.
+	window := ttl - time.Second
+	delay := lm.nextRetryDelay(b)
+	renewBy := lm.leaseDeadline(ttl)
+	if renewBy.IsZero() {
+		// A launch lease can be shorter than the renewal TTL.
+		renewBy = time.Now().Add(min(window, 3*delayBetween))
+	} else {
+		// Batch acquisition and setup can consume the first interval.
+		// Keep one normal interval in reserve, even if we must start now.
+		delay = min(delay, max(0, time.Until(renewBy)-delayBetween))
+	}
 	for {
-		time.Sleep(b.Duration())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
 		if lm.IsDestroyed() {
 			return
 		}
 
-		switch err := lm.RefreshLease(ctx, duration); {
+		started := time.Now()
+		refreshCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
+		// The loop already retries failures. Avoid a burst of HTTP retries while holding mu.
+		err := lm.RefreshLease(fly.WithoutHTTPRetries(refreshCtx), duration)
+		cancel()
+		switch {
 		case err == nil:
-			// good times
-		case errors.Is(err, context.Canceled):
+			renewBy = lm.leaseDeadline(ttl)
+			// A fresh grant cannot predate the request, even if the
+			// client clock is ahead of the server's.
+			if earliest := started.Add(window); renewBy.Before(earliest) {
+				renewBy = earliest
+			}
+			retry.Reset()
+			delay = lm.nextRetryDelay(b)
+			// A slow success can consume most of a short grant. Only skip
+			// the next wait if the request itself took a retry interval.
+			if time.Until(renewBy) <= delay && time.Since(started) >= leaseRefreshRetryDelay {
+				delay = 0
+			}
+		case ctx.Err() != nil || errors.Is(err, context.Canceled):
 			return
 		case strings.Contains(err.Error(), "machine not found"):
 			// machine is gone, no need to refresh its lease
 			return
 		default:
-			terminal.Warnf("error refreshing lease for machine %s: %v\n", lm.machine.ID, err)
+			terminal.Warnf("error refreshing lease for machine %s: %v\n", lm.machineID, err)
+			delay = lm.nextRetryDelay(retry)
+			// Reserve a retry interval for the request when possible. Once
+			// the minimum wait won't fit, keep the normal outage backoff.
+			if left := time.Until(renewBy); left > leaseRefreshRetryDelay {
+				delay = min(delay, max(leaseRefreshRetryDelay, left-leaseRefreshRetryDelay))
+			}
 		}
 	}
 }
 
 // ReleaseLease releases the lease on this machine.
 func (lm *leasableMachine) ReleaseLease(ctx context.Context) error {
+	stopRefresh := lm.leaseRefreshCancelFunc
+	if stopRefresh == nil {
+		stopRefresh = func() {}
+	}
+	if lm.IsDestroyed() {
+		stopRefresh()
+	}
+
+	// A refresh holds mu across its HTTP request. The server may still process
+	// a canceled refresh after the release and recreate the lease, so let it
+	// finish. Cancel it only if it stalls or the caller gives up.
+	graceCtx, cancelGrace := context.WithTimeout(ctx, leaseRefreshGracePeriod)
+	defer cancelGrace()
+	disarm := context.AfterFunc(graceCtx, stopRefresh)
+
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
+	disarm()
+	stopRefresh()
 
 	nonce := lm.leaseNonce
-	lm.resetLease()
+	lm.leaseNonce = ""
+	lm.leaseExpiresAt = time.Time{}
 	if nonce == "" || lm.IsDestroyed() {
 		return nil
 	}
 
-	// when context is canceled, take 500ms to attempt to release the leases.
-	// The timeout must not derive from ctx itself, or it would already be canceled.
-	contextWasAlreadyCanceled := errors.Is(ctx.Err(), context.Canceled)
-	if contextWasAlreadyCanceled {
-		var cancel context.CancelFunc
-		cancelTimeout := 500 * time.Millisecond
-		ctx, cancel = context.WithTimeoutCause(context.WithoutCancel(ctx), cancelTimeout, fmt.Errorf("releasing machine lease: %w", context.DeadlineExceeded))
-		terminal.Infof("detected canceled context and allowing %s to release machine %s lease\n", cancelTimeout, lm.FormattedMachineId())
-		defer cancel()
+	timeout := LeaseRequestTimeout
+	if errors.Is(ctx.Err(), context.Canceled) {
+		ctx = context.WithoutCancel(ctx)
+		timeout = 500 * time.Millisecond
+		terminal.Infof("detected canceled context and allowing %s to release machine %s lease\n", timeout, lm.FormattedMachineId())
 	}
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("releasing machine lease: %w", context.DeadlineExceeded))
+	defer cancel()
 
 	return lm.flapsClient.ReleaseLease(ctx, lm.appName, lm.machine.ID, nonce)
-}
-
-func (lm *leasableMachine) resetLease() {
-	lm.leaseNonce = ""
-	if lm.leaseRefreshCancelFunc != nil {
-		lm.leaseRefreshCancelFunc()
-	}
 }
 
 func (lm *leasableMachine) GetMinIntervalAndMinGracePeriod() (time.Duration, time.Duration) {

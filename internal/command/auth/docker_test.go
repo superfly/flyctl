@@ -181,7 +181,7 @@ func TestDockerCredentialExpiration(t *testing.T) {
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			got, ok := dockerCredentialExpiration(test.credential)
+			got, ok := config.DockerCredentialExpiration(test.credential)
 			assert.Equal(t, test.wantOK, ok)
 			assert.Equal(t, test.want, got)
 		})

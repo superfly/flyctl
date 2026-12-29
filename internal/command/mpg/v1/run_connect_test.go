@@ -78,7 +78,7 @@ func TestRunConnectScriptedSkipsPickers(t *testing.T) {
 					return flaps.ManagedPostgresCluster{}, errors.New("stop before network")
 				},
 			})
-			err := RunConnect(ctx, "cluster", "org", "psql")
+			err := RunConnect(ctx, "cluster", "org", "16380", "psql")
 			require.ErrorContains(t, err, "stop before network")
 			require.True(t, called)
 		})

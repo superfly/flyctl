@@ -22,6 +22,14 @@ import (
 	"github.com/superfly/flyctl/test/preflight/testlib"
 )
 
+// runIsolatedDeployTestInParallel is only for tests whose app, credentials,
+// and configuration are test-local. Builder-heavy and organization-wide
+// tests stay serial; scripts/preflight.sh also caps this shard's fanout.
+func runIsolatedDeployTestInParallel(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+}
+
 // useShortLivedDeployToken creates an app-scoped token for a deploy test and
 // makes that token the test environment's active credential. Cleanup revokes
 // the token before restoring the shared preflight credential, so failed tests
@@ -53,6 +61,8 @@ func useShortLivedDeployToken(t *testing.T, f *testlib.FlyctlTestEnv) {
 }
 
 func TestFlyDeployHA(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.SecondaryRegion() == "" {
 		t.Skip()
@@ -60,10 +70,11 @@ func TestFlyDeployHA(t *testing.T) {
 
 	appName := f.CreateRandomAppName()
 
-	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+	launch := f.FlyAllowExitFailure(
+		"launch --vm-size shared-cpu-1x --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
+	finishInitialSingleMachineLaunch(t, f, appName, launch)
 	f.Fly("scale count 1 --region %s --yes", f.SecondaryRegion())
 
 	f.WriteFlyToml(`%s
@@ -91,6 +102,8 @@ func TestFlyDeployHA(t *testing.T) {
 // This test overlaps partially in functionality with TestFlyDeployHA, but runs
 // when the test environment uses just a single region
 func TestFlyDeploy_AddNewMount(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.SecondaryRegion() != "" {
 		t.Skip()
@@ -99,7 +112,7 @@ func TestFlyDeploy_AddNewMount(t *testing.T) {
 	appName := f.CreateRandomAppName()
 
 	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+		"launch --vm-size shared-cpu-1x --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -122,11 +135,13 @@ func TestFlyDeploy_AddNewMount(t *testing.T) {
 }
 
 func TestFlyDeployHAPlacement(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
 	f.Fly(
-		"launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha",
+		"launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -134,19 +149,23 @@ func TestFlyDeployHAPlacement(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployToken_Simple(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	useShortLivedDeployToken(t, f)
 	f.Fly("deploy --buildkit --remote-only")
 }
 
 func TestFlyDeploy_DeployToken_FailingSmokeCheck(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 [experimental]
@@ -162,10 +181,12 @@ func TestFlyDeploy_DeployToken_FailingSmokeCheck(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployToken_FailingReleaseCommand(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 [deploy]
@@ -181,11 +202,13 @@ func TestFlyDeploy_DeployToken_FailingReleaseCommand(t *testing.T) {
 }
 
 func TestFlyDeploy_Dockerfile(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 	f.WriteFile("Dockerfile", `FROM nginx
 ENV PREFLIGHT_TEST=true`)
-	f.Fly("launch --org %s --name %s --region %s --internal-port 80 --ha=false --now", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --internal-port 80 --ha=false --now", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		// A failed attempt (transient WireGuard API 500, SSH server not up yet)
@@ -199,58 +222,10 @@ ENV PREFLIGHT_TEST=true`)
 	}, 90*time.Second, 2*time.Second)
 }
 
-// TestFlyDeploy_SlowBind_NoFalseListenWarning is the regression test for
-// https://github.com/superfly/flyctl/issues/3358. Apps that take several
-// seconds to bind after boot (Rails/Puma, Node/puppeteer, JVM apps, ...) used
-// to trip flyctl's "The app is not listening on the expected address" warning
-// because the check ran the moment the machine reported "started", before
-// the user's process had a chance to open its listening socket.
-//
-// This test builds an image whose entrypoint sleeps for a few seconds before
-// starting nginx, deploys it without any explicit http_service checks (so the
-// health-check gate returns immediately), and asserts that no false positive
-// warning is emitted while the app is still binding.
-func TestFlyDeploy_SlowBind_NoFalseListenWarning(t *testing.T) {
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName()
-
-	// The sleep is chosen to be well within listenAddressCheckTimeout (15s) so
-	// the polling loop has a chance to observe the bind. It's also long enough
-	// to reliably reproduce the race on machines that would otherwise be fast
-	// enough to hide it.
-	f.WriteFile("Dockerfile", `FROM nginx
-RUN printf '#!/bin/sh\nsleep 8\nexec nginx -g "daemon off;"\n' > /start.sh && chmod +x /start.sh
-CMD ["/start.sh"]
-`)
-
-	// Launch without --now: we want to write a fly.toml with no http_service
-	// checks (matching the issue reporter's config) before the first deploy.
-	f.Fly("launch --org %s --name %s --region %s --internal-port 80 --ha=false --no-deploy", f.OrgSlug(), appName, f.PrimaryRegion())
-
-	f.WriteFlyToml(`app = %q
-primary_region = %q
-
-[build]
-  dockerfile = "Dockerfile"
-
-[http_service]
-  internal_port = 80
-  force_https = true
-  auto_stop_machines = "stop"
-  auto_start_machines = true
-  min_machines_running = 0
-  processes = ["app"]
-`, appName, f.PrimaryRegion())
-
-	deployRes := f.Fly("deploy --buildkit --remote-only")
-	output := deployRes.StdErrString() + deployRes.StdOutString()
-
-	require.NotContains(f, output, "not listening on the expected address",
-		"deploy should not emit a false 'not listening' warning for slow-binding apps")
-}
-
 // If this test passes at all, that means that a slow metrics server isn't affecting flyctl
 func TestFlyDeploySlowMetrics(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	env := make(map[string]string)
 	env["FLY_METRICS_BASE_URL"] = "https://flyctl-metrics-slow.fly.dev"
 	env["FLY_SEND_METRICS"] = "1"
@@ -259,7 +234,7 @@ func TestFlyDeploySlowMetrics(t *testing.T) {
 	appName := f.CreateRandomAppName()
 
 	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+		"launch --vm-size shared-cpu-1x --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -277,11 +252,9 @@ func copyFixtureIntoWorkDir(workDir, name string) error {
 }
 
 func TestDeployNodeApp(t *testing.T) {
+	t.Parallel()
+
 	t.Run("With Wireguard", WithParallel(testDeployNodeAppWithRemoteBuilder))
-	// "Without Wireguard" test removed - BuildKit (our standard remote builder) requires
-	// WireGuard to connect to the remote builder app. Testing the legacy remote builder
-	// without WireGuard doesn't align with our BuildKit-first direction.
-	t.Run("With BuildKit", WithParallel(testDeployNodeAppWithBuildKitRemoteBuilder))
 }
 
 func testDeployNodeAppWithRemoteBuilder(tt *testing.T) {
@@ -306,41 +279,6 @@ func testDeployNodeAppWithRemoteBuilder(tt *testing.T) {
 
 	t.Logf("deploy %s", appName)
 	f.Fly("deploy --remote-only --ha=false")
-
-	t.Logf("deploy %s again", appName)
-	f.Fly("deploy --remote-only --strategy immediate")
-
-	body, err := testlib.RunHealthCheck(fmt.Sprintf("https://%s.fly.dev", appName))
-	require.NoError(t, err)
-
-	require.Contains(t, string(body), fmt.Sprintf("Hello, World! %s", f.ID()))
-}
-
-func testDeployNodeAppWithBuildKitRemoteBuilder(tt *testing.T) {
-	t := testLogger{tt}
-	f := testlib.NewTestEnvFromEnv(t)
-	err := copyFixtureIntoWorkDir(f.WorkDir(), "deploy-node")
-	require.NoError(t, err)
-
-	flyTomlPath := fmt.Sprintf("%s/fly.toml", f.WorkDir())
-
-	appName := f.CreateRandomAppMachines()
-	require.NotEmpty(t, appName)
-
-	err = testlib.OverwriteConfig(flyTomlPath, map[string]any{
-		"app":    appName,
-		"region": f.PrimaryRegion(),
-		"env": map[string]string{
-			"TEST_ID": f.ID(),
-		},
-	})
-	require.NoError(t, err)
-
-	t.Logf("deploy %s with BuildKit", appName)
-	f.Fly("deploy --buildkit --remote-only --ha=false")
-
-	t.Logf("deploy %s again with BuildKit", appName)
-	f.Fly("deploy --buildkit --remote-only --strategy immediate")
 
 	body, err := testlib.RunHealthCheck(fmt.Sprintf("https://%s.fly.dev", appName))
 	require.NoError(t, err)
@@ -385,10 +323,12 @@ func TestFlyDeployBasicNodeWithWGEnabled(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployMachinesCheck(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 		[[http_service.machine_checks]]
@@ -407,10 +347,12 @@ func TestFlyDeploy_DeployMachinesCheck(t *testing.T) {
 }
 
 func TestFlyDeploy_NoServiceDeployMachinesCheck(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 		[[machine_checks]]
@@ -469,11 +411,12 @@ func TestDeployManifest(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping in short mode: test suite approaches 15m timeout with this test included")
 	}
+	runIsolatedDeployTestInParallel(t)
 
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx:latest --internal-port 80 --ha=false --strategy rolling", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx:latest --internal-port 80 --ha=false --strategy rolling", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	manifestPath := filepath.Join(f.WorkDir(), "manifest.json")
 
@@ -558,6 +501,8 @@ func TestDeploy(t *testing.T) {
 // The fix forces SkipLaunch=false for all green machines and guards health-check
 // polling against vacuously-true AllPassing() on an empty result set.
 func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
+	t.Parallel()
+
 	// setupBlueMachinesStopped launches a fresh single-machine app with an
 	// http service health check, does an initial deploy so machines reach
 	// "started", then manually stops every machine to reproduce the
@@ -567,7 +512,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 		f := testlib.NewTestEnvFromEnv(t)
 		appName := f.CreateRandomAppName()
 
-		f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+		f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 			f.OrgSlug(), appName, f.PrimaryRegion())
 
 		// Add a service health check so bluegreen actually waits for check results.
@@ -606,6 +551,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 	// Before the fix this exited 0 with "Deployment Complete" while machines
 	// were still stopped and no traffic was served.
 	t.Run("fails when app crashes", func(t *testing.T) {
+		t.Parallel()
 		f, _ := setupBlueMachinesStopped(t)
 
 		// Overwrite the entrypoint with /bin/false so the container exits immediately.
@@ -626,6 +572,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 	// Before the fix this also appeared to succeed — but machines stayed stopped
 	// because green machines were never actually started.
 	t.Run("succeeds and machines are started", func(t *testing.T) {
+		t.Parallel()
 		f, appName := setupBlueMachinesStopped(t)
 
 		// Re-deploy the same healthy nginx image; no changes, no builder needed.

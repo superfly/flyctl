@@ -35,6 +35,12 @@ outside Fly Launch, use ` + "`fly machine restart`" + `.`
 	cmd := command.New(usage, short, long, runRestart,
 		command.RequireSession,
 		command.LoadAppNameIfPresentNoFlag,
+		func(ctx context.Context) (context.Context, error) {
+			if name := flag.FirstArg(ctx); name != "" {
+				ctx = appconfig.WithNameSource(ctx, name, "command argument")
+			}
+			return ctx, nil
+		},
 	)
 	cmd.Args = cobra.MaximumNArgs(1)
 
@@ -58,19 +64,12 @@ outside Fly Launch, use ` + "`fly machine restart`" + `.`
 }
 
 func runRestart(ctx context.Context) error {
-	var (
-		appName     = flag.FirstArg(ctx)
-		flapsClient = flapsutil.ClientFromContext(ctx)
-	)
-
+	appName := appconfig.NameFromContext(ctx)
 	if appName == "" {
-		appName = appconfig.NameFromContext(ctx)
-		if appName == "" {
-			return errors.New("no app name was provided, and none is available from the environment or fly.toml")
-		}
+		return errors.New("no app name was provided, and none is available from the environment or fly.toml")
 	}
 
-	app, err := flapsClient.GetApp(ctx, appName)
+	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
 	if err != nil {
 		return err
 	}

@@ -55,9 +55,12 @@ func runPlans(ctx context.Context) (err error) {
 
 		// Format price
 		var price string
-		if plan.PricePerMonth == 0 {
+		switch {
+		case plan.Id == redisPlanPayAsYouGo:
+			price = "Usage-based"
+		case plan.PricePerMonth == 0:
 			price = "Free"
-		} else {
+		default:
 			price = fmt.Sprintf("$%d/mo", plan.PricePerMonth/100)
 		}
 

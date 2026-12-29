@@ -38,9 +38,12 @@ func NewMachineSet(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, a
 		leaseMachines = append(leaseMachines, NewLeasableMachine(flapsClient, io, appName, m, showLogs))
 	}
 
-	return &machineSet{
-		machines: leaseMachines,
-	}
+	return NewMachineSetFromLeasableMachines(leaseMachines...)
+}
+
+// NewMachineSetFromLeasableMachines keeps existing lease owners through renewal and release.
+func NewMachineSetFromLeasableMachines(machines ...LeasableMachine) *machineSet {
+	return &machineSet{machines: machines}
 }
 
 func (ms *machineSet) IsEmpty() bool {

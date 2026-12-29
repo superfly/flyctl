@@ -3,8 +3,10 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -12,16 +14,23 @@ import (
 )
 
 type mockFlapsClient struct {
-	checkRequest     func(context.Context)
-	LaunchFunc       func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error)
-	breakLaunch      bool
-	breakWait        bool
-	breakUncordon    bool
-	breakSetMetadata bool
-	breakList        bool
-	breakDestroy     bool
-	breakLease       bool
-	breakGet         bool
+	checkRequest       func(context.Context)
+	LaunchFunc         func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error)
+	breakLaunch        bool
+	breakWait          bool
+	breakUncordon      bool
+	breakSetMetadata   bool
+	breakList          bool
+	omitListedMachines bool
+	breakDestroy       bool
+	// cordoned and stopped record the Machine IDs passed to Cordon and Stop.
+	cordoned, stopped []string
+	destroyFunc       func(string) error
+	// enforceLeases makes Destroy refuse a leased Machine unless the call
+	// carries that lease's nonce, as flaps does.
+	enforceLeases bool
+	breakLease    bool
+	breakGet      bool
 	// unhealthyGet, when true, makes Get return a Machine whose health check
 	// status is Critical. Used to simulate an app that starts but whose
 	// checks fail — e.g. because the new config changed the internal_port
@@ -50,7 +59,7 @@ type mockFlapsClient struct {
 
 	// launchPreRequestTransientFailures causes Launch to fail this many times
 	// with a pre-request network error before succeeding, simulating a
-	// connection reset before the request reaches flaps.
+	// refused TCP connection.
 	launchPreRequestTransientFailures int
 
 	// launchSilentSuccessFailures makes Launch return a 408 while still
@@ -61,8 +70,7 @@ type mockFlapsClient struct {
 	launchSilentSuccessFailures int
 
 	// launchTransient408Failures makes Launch return a 408 without
-	// committing anything on the mock side, exercising the retry path where
-	// the lookup finds no matching machine and we must launch again.
+	// committing a Machine. Subsequent lookups see an empty list.
 	launchTransient408Failures int
 
 	// cordonTransientFailures / stopTransientFailures / destroyTransientFailures
@@ -88,6 +96,7 @@ type mockFlapsClient struct {
 	leases        map[string]struct{}
 	nextMachineID int
 	destroyCalls  []destroyCall
+	operationLog  []string
 }
 
 // destroyCall records one Destroy invocation so tests can assert how a
@@ -118,6 +127,7 @@ func (m *mockFlapsClient) CheckCertificate(ctx context.Context, appName, hostnam
 func (m *mockFlapsClient) Cordon(ctx context.Context, appName, machineID string, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.cordoned = append(m.cordoned, machineID)
 
 	if m.cordonTransientFailures > 0 {
 		m.cordonTransientFailures--
@@ -231,6 +241,7 @@ func (m *mockFlapsClient) DeleteVolume(ctx context.Context, appName, volumeId st
 func (m *mockFlapsClient) Destroy(ctx context.Context, appName string, input fly.RemoveMachineInput, nonce string) (err error) {
 	m.mu.Lock()
 	m.destroyCalls = append(m.destroyCalls, destroyCall{input: input, nonce: nonce})
+	m.operationLog = append(m.operationLog, "destroy:"+input.ID)
 	if m.destroyTransientFailures > 0 {
 		m.destroyTransientFailures--
 		m.mu.Unlock()
@@ -241,8 +252,18 @@ func (m *mockFlapsClient) Destroy(ctx context.Context, appName string, input fly
 			ResponseBody:       []byte("upstream timeout"),
 		}
 	}
+	_, leased := m.leases[input.ID]
 	m.mu.Unlock()
 
+	if m.enforceLeases && leased && nonce != fmt.Sprintf("%x-lease", input.ID) {
+		return &flaps.FlapsError{
+			OriginalError:      fmt.Errorf("aborted: machine ID %s lease currently held", input.ID),
+			ResponseStatusCode: http.StatusConflict,
+		}
+	}
+	if m.destroyFunc != nil {
+		return m.destroyFunc(input.ID)
+	}
 	if m.breakDestroy {
 		return fmt.Errorf("failed to destroy %s", input.ID)
 	}
@@ -275,6 +296,13 @@ func (m *mockFlapsClient) Get(ctx context.Context, appName, machineID string) (*
 	m.mu.Lock()
 	getFn := m.GetFunc
 	breakGet := m.breakGet
+	var version string
+	for _, created := range m.machines {
+		if created != nil && created.ID == machineID && created.GetMetadataByKey("fly_canary") == "true" {
+			version = created.Version
+			break
+		}
+	}
 	m.mu.Unlock()
 
 	if getFn != nil {
@@ -291,7 +319,7 @@ func (m *mockFlapsClient) Get(ctx context.Context, appName, machineID string) (*
 	// unhealthyGet. Health-check loops exit on all-passing; setting Critical
 	// keeps them polling until the strategy's timeout fires.
 	return &fly.Machine{
-		ID: machineID,
+		ID: machineID, Version: version, InstanceID: version, State: fly.MachineStateStarted,
 		Checks: []*fly.MachineCheckStatus{
 			{Name: "check1", Status: status},
 		},
@@ -343,6 +371,10 @@ func (m *mockFlapsClient) GetPlacements(ctx context.Context, req *flaps.GetPlace
 	return nil, fmt.Errorf("failed to get placements")
 }
 
+func (m *mockFlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	return fmt.Errorf("not implemented")
+}
+
 func (m *mockFlapsClient) GetProcesses(ctx context.Context, appName, machineID string) (fly.MachinePsResponse, error) {
 	m.mu.Lock()
 	fn := m.GetProcessesFunc
@@ -387,7 +419,7 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 	if m.launchPreRequestTransientFailures > 0 {
 		m.launchPreRequestTransientFailures--
 
-		return nil, fmt.Errorf("dial tcp: connection refused")
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
 	}
 
 	if m.launchTransient408Failures > 0 {
@@ -401,10 +433,11 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 	}
 
 	if m.breakLaunch {
-		return nil, fmt.Errorf("failed to launch %s", builder.ID)
+		return nil, &flaps.FlapsError{ResponseStatusCode: 400, OriginalError: fmt.Errorf("failed to launch %s", builder.ID)}
 	}
 	m.nextMachineID += 1
 	m.launchInputs = append(m.launchInputs, builder)
+	m.operationLog = append(m.operationLog, "launch:"+builder.ID)
 
 	shortDuration := fly.Duration{Duration: 10 * time.Millisecond}
 
@@ -434,10 +467,16 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 			},
 		},
 	}
+	if metadata["fly_canary"] == "true" {
+		created.Version = fmt.Sprintf("v%d", m.nextMachineID)
+		created.InstanceID = created.Version
+	}
 	m.machines = append(m.machines, created)
 
 	if m.launchSilentSuccessFailures > 0 {
 		m.launchSilentSuccessFailures--
+		created.Version = fmt.Sprintf("v%d", m.nextMachineID)
+		created.Cordoned = builder.SkipServiceRegistration
 
 		// Simulate a 408: the machine was committed on the mock side but the
 		// caller sees a transient error. The idempotency lookup should find
@@ -458,6 +497,10 @@ func (m *mockFlapsClient) List(ctx context.Context, appName, state string) ([]*f
 
 	if m.breakList {
 		return nil, fmt.Errorf("failed to list machines")
+	}
+
+	if m.omitListedMachines {
+		return nil, nil
 	}
 
 	// Defensive copy so callers holding the slice can't race with future
@@ -540,11 +583,18 @@ func (m *mockFlapsClient) RefreshLease(ctx context.Context, appName, machineID s
 		m.leases = make(map[string]struct{})
 	}
 	m.leases[machineID] = struct{}{}
+	data := &fly.MachineLeaseData{Nonce: nonce}
+	if ttl != nil {
+		data.ExpiresAt = time.Now().Add(time.Duration(*ttl) * time.Second).Unix()
+	}
+	for _, created := range m.machines {
+		if created != nil && created.ID == machineID {
+			data.Version = created.Version
+			break
+		}
+	}
 
-	return &fly.MachineLease{
-		Status: "success",
-		Data:   &fly.MachineLeaseData{Nonce: nonce},
-	}, nil
+	return &fly.MachineLease{Status: "success", Data: data}, nil
 }
 
 func (m *mockFlapsClient) ReleaseLease(ctx context.Context, appName, machineID, nonce string) error {
@@ -604,6 +654,7 @@ func (m *mockFlapsClient) Start(ctx context.Context, appName, machineID string, 
 func (m *mockFlapsClient) Stop(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopped = append(m.stopped, in.ID)
 
 	if m.stopTransientFailures > 0 {
 		m.stopTransientFailures--
@@ -695,4 +746,8 @@ func (m *mockFlapsClient) Wait(ctx context.Context, appName string, machineID st
 
 func (m *mockFlapsClient) WaitForApp(ctx context.Context, name string) error {
 	return fmt.Errorf("failed to wait for app %s", name)
+}
+
+func (m *mockFlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	return nil, fmt.Errorf("not implemented")
 }

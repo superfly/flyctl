@@ -49,7 +49,9 @@ The source cluster comes from --app, FLY_APP or fly.toml and is not changed;
 the argument is the name of the new Postgres app to create.
 
 The new cluster runs in the source primary's region with the same image
-(unless --image-ref is set), machine size and volume size. Use
+(unless --image-ref is set), machine size and volume size. It keeps the
+source's private network and gets new Flycast addresses on the other
+networks in the same organization that can reach the source app. Use
 --restore-target-time or --restore-target-name to restore to a specific
 time or backup. It works only on clusters managed by repmgr (Flex), the default for
 ` + "`fly postgres create`" + `, and only after ` + "`fly postgres backup enable`" + `.`
@@ -87,6 +89,8 @@ time or backup. It works only on clusters managed by repmgr (Flex), the default 
 			Description: "Specify a non-default base image for the restored Postgres app",
 		},
 	)
+
+	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly postgres backup restore")
 
 	return cmd
 }
@@ -169,10 +173,16 @@ func runBackupRestore(ctx context.Context) error {
 		imageRef = leader.FullImageRef()
 	}
 
+	networks, err := extraFlycastNetworks(ctx, app, org)
+	if err != nil {
+		return err
+	}
+
 	// Build the input for the new cluster using the leader's configuration.
 	input := &flypg.CreateClusterInput{
 		AppName:                   destAppName,
 		Network:                   flapsutil.NetworkName(app),
+		ExtraFlycastNetworks:      networks,
 		Organization:              org,
 		InitialClusterSize:        1,
 		ImageRef:                  imageRef,

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,26 +14,24 @@ import (
 
 func New() *cobra.Command {
 	const (
-		short = `Run, deploy and connect Model Context Protocol (MCP) servers`
+		short = `Run and connect Model Context Protocol (MCP) servers`
 
 		long = `Experimental commands for Model Context Protocol (MCP) servers, which AI
 clients such as Claude, Cursor and VS Code use to call tools.
 
-` + "`fly mcp server`" + ` runs flyctl itself as an MCP server. ` + "`fly mcp launch`" + `
-deploys an stdio MCP program as a Fly app, and ` + "`fly mcp add`" + `,
-` + "`fly mcp remove`" + ` and ` + "`fly mcp list`" + ` manage the entries in local MCP
-client config files. To connect coding agents to the hosted Fly MCP server
-instead, use ` + "`fly setup agent`" + `.
+Use ` + "`fly setup agent`" + ` to connect coding agents to the hosted Fly MCP server.
+Run ` + "`fly mcp migrate`" + ` to move an existing local flyctl server to hosted MCP.
+` + "`fly mcp add`" + `, ` + "`fly mcp remove`" + ` and ` + "`fly mcp list`" + ` manage entries in
+local MCP client config files.
 `
 	)
 
 	cmd := command.New("mcp", short, long, nil)
-	// cmd.Hidden = true
-
 	cmd.AddCommand(
 		NewProxy(),
 		NewInspect(),
-		newServer(),
+		removedServer(),
+		newMigrate(),
 		NewWrap(),
 
 		NewAdd(),
@@ -47,6 +46,30 @@ instead, use ` + "`fly setup agent`" + `.
 	)
 
 	return cmd
+}
+
+// Recognize old client commands without parsing legacy flags or running
+// the usual command preparers.
+func removedServer() *cobra.Command {
+	const migration = "fly mcp server has been removed. Run 'fly mcp migrate' to switch to hosted Fly MCP " +
+		"or add https://mcp.fly.io manually with OAuth. " +
+		"Verify hosted access before removing the local entry.\n" +
+		"https://docs.fly.io/model-context-protocol/flyctl-server"
+
+	return &cobra.Command{
+		Use:                "server",
+		Short:              "Migrate to the hosted Fly MCP server",
+		Long:               migration,
+		Hidden:             true,
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+				return cmd.Help()
+			}
+
+			return errors.New(migration)
+		},
+	}
 }
 
 // flyctl runs this executable with args. It's a variable so tests can replace it.

@@ -48,6 +48,8 @@ Restore a backup into a new cluster with ` + "`fly mpg restore --backup-id`" + `
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg backup list <CLUSTER_ID>
+  fly mpg backup list <CLUSTER_ID> --all --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"ls"}
@@ -81,9 +83,10 @@ func runBackupList(ctx context.Context) error {
 func newBackupCreate() *cobra.Command {
 	const (
 		long = `Queue a backup of a Managed Postgres cluster. The backup is full unless
---type incr asks for an incremental one. The command returns once the
-backup is queued, not when it finishes; check on it with
-` + "`fly mpg backup list`" + `.
+--type asks for an incremental (incr) or differential (diff, v2 clusters
+only) backup. Clusters on the Developer plan only support full backups.
+The command returns once the backup is queued, not when it finishes;
+check on it with ` + "`fly mpg backup list`" + `.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -96,13 +99,15 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg backup create <CLUSTER_ID>
+  fly mpg backup create <CLUSTER_ID> --type incr`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,
 		flag.String{
 			Name:        "type",
-			Description: "Backup type: full or incr",
+			Description: "Backup type: full, incr, or diff (diff is v2 only; Developer plan supports full only)",
 			Default:     "full",
 		},
 	)

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/spritestate"
@@ -48,7 +51,6 @@ func headlessContext(t *testing.T) (context.Context, *bytes.Buffer, *bytes.Buffe
 	ios, _, out, errOut := iostreams.Test()
 	ctx := iostreams.NewContext(context.Background(), ios)
 	ctx = logger.NewContext(ctx, logger.New(ios.ErrOut, logger.Info, false))
-	ctx = state.WithHostname(ctx, "test-host")
 	ctx = state.WithConfigDirectory(ctx, dir)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	t.Cleanup(cancel)
@@ -208,6 +210,86 @@ func TestRunWebLoginHeadless(t *testing.T) {
 	if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pending login left behind after a successful login: %v", err)
 	}
+}
+
+func TestWebLoginUsesSessionTransportThroughSaveToken(t *testing.T) {
+	ctx, out, _ := headlessContext(t)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: new(tokens.Tokens)})
+	t.Setenv("FLY_CONFIG_DIR", state.ConfigDirectory(ctx))
+	t.Setenv("FLY_AGENT_SOCKET_PATH", "")
+	s := newLoginServer(t)
+	// Close each connection so creation, redemption, and the viewer lookup each need fallback.
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		if r.URL.Path == "/graphql" {
+			if r.Header.Get("Authorization") != "Bearer tok123" {
+				t.Error("viewer lookup did not use the redeemed token")
+			}
+			fmt.Fprint(w, `{"data":{"viewer":{"id":"u1","email":"agent@example.com"}}}`)
+			return
+		}
+		s.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer api.Close()
+	v6, err := net.Listen("tcp6", "[::1]:0")
+	require.NoError(t, err)
+	defer v6.Close()
+	var fallbacks atomic.Int32
+	go func() {
+		for {
+			conn, err := v6.Accept()
+			if err != nil {
+				return
+			}
+			// Read the ClientHello, then close before sending any TLS response.
+			server := tls.Server(conn, &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				conn.Close()
+
+				return nil, io.EOF
+			}})
+			_ = server.HandshakeContext(ctx)
+			conn.Close()
+		}
+	}()
+	transport := api.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig.ServerName = "example.com" // name on httptest's certificate
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		addr := v6.Addr().String()
+		if network == "tcp4" {
+			fallbacks.Add(1)
+			addr = api.Listener.Addr().String()
+		}
+
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	old := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: transport}
+	loginCtx, closeSession := fly.WithCLISessionClient(ctx)
+	http.DefaultClient = old
+	defer closeSession()
+	// Only the opted-in transport maps this loopback origin to the IPv4 API.
+	_, port, err := net.SplitHostPort(v6.Addr().String())
+	require.NoError(t, err)
+	fly.SetBaseURL("https://localhost:" + port)
+	defer fly.SetBaseURL(s.URL)
+	done := make(chan waitResult, 1)
+	go func() {
+		token, err := RunWebLogin(loginCtx, false)
+		done <- waitResult{token, err}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("login ended before approval: %v", r.err)
+	case <-s.created:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	s.approve(t, ctx)
+	result := awaitLogin(t, ctx, done)
+	require.NoError(t, result.err)
+	require.NoError(t, SaveToken(loginCtx, result.token))
+	require.Contains(t, out.String(), "agent@example.com")
+	require.EqualValues(t, 3, fallbacks.Load())
 }
 
 func TestRunWebLoginCannotSavePendingLogin(t *testing.T) {

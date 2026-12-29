@@ -2,9 +2,11 @@ package uiex
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,6 +29,21 @@ func newLaunchChecksTestClient(t *testing.T, handler http.HandlerFunc) (context.
 	require.NoError(t, err)
 
 	return ctx, client
+}
+
+func TestGetManagedPostgresLaunchBlock(t *testing.T) {
+	t.Setenv("FLY_UIEX_BASE_URL", "")
+	ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+	client, err := NewWithOptions(ctx, NewClientOpts{Transport: organizationTransport(func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, http.MethodGet, req.Method)
+		assert.Equal(t, "https://fly.io/api/v1/organizations/acme/launch-checks?managed_postgres_plan=basic", req.URL.String())
+		body := `{"data":{"can_launch":true,"managed_postgres_block":"at_limit"}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})})
+	require.NoError(t, err)
+	block, err := client.GetManagedPostgresLaunchBlock(ctx, "acme", "basic")
+	require.NoError(t, err)
+	assert.Equal(t, "at_limit", block)
 }
 
 func TestGetLaunchChecks(t *testing.T) {

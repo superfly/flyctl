@@ -2,6 +2,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"testing"
@@ -20,8 +21,9 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-// mockUIEXClient implements uiexutil.Client for testing
-type mockUIEXClient struct{}
+// mockUIEXClient implements uiexutil.Client for testing. The embedded mock
+// answers the methods these tests don't care about.
+type mockUIEXClient struct{ mock.UiexClient }
 
 func (m *mockUIEXClient) BaseURL() *url.URL {
 	return nil
@@ -45,6 +47,42 @@ func (m *mockUIEXClient) GetLaunchChecks(ctx context.Context, orgSlug string) (*
 
 func (m *mockUIEXClient) PromoteMachineEgressIP(ctx context.Context, appName string, egressIP string) error {
 	return nil
+}
+
+func (m *mockUIEXClient) GetBillingSummary(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) SetSpendAlert(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) ClearSpendAlert(ctx context.Context, orgSlug string) error {
+	return nil
+}
+
+func (m *mockUIEXClient) CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+	return nil, 0, nil
+}
+
+func (m *mockUIEXClient) RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error) {
+	return nil, nil
 }
 
 // mockGenqClient answers every GraphQL request with the organization lookup
@@ -97,6 +135,26 @@ func (m *mockUIEXClient) CreateRelease(ctx context.Context, req uiex.CreateRelea
 
 func (m *mockUIEXClient) UpdateRelease(ctx context.Context, releaseID, status string, metadata any) (*uiex.Release, error) {
 	return &uiex.Release{}, nil
+}
+
+func TestForcedManagedPostgresOrgLookupFailure(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("db", "mpg", "")
+	ctx = flagctx.NewContext(ctx, flags)
+
+	lookupErr := errors.New("organization lookup failed")
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
+			return nil, lookupErr
+		},
+	})
+
+	pg, err := DefaultPostgres(ctx, &LaunchPlan{OrgSlug: "test-org"}, true)
+	if !errors.Is(err, lookupErr) || pg.Provider() != nil {
+		t.Fatalf("expected the organization error and no database, got %+v, %v", pg, err)
+	}
 }
 
 func TestDefaultPostgres_ForceTypes(t *testing.T) {

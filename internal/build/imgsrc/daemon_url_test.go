@@ -1,6 +1,7 @@
 package imgsrc
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,6 +27,24 @@ func TestBuilderAPIURL(t *testing.T) {
 			path:       "/flyio/v1/extendDeadline",
 			want:       "http://[fdaa:49:2bd7::2]:8080/flyio/v1/extendDeadline",
 		},
+		{
+			name:       "wireguardless",
+			daemonHost: "https://fly-builder-example.fly.dev",
+			path:       "/flyio/v1/extendDeadline",
+			want:       "http://fly-builder-example.fly.dev/flyio/v1/extendDeadline",
+		},
+		{
+			name:       "wireguardless custom port",
+			daemonHost: "https://fly-builder-example.fly.dev:8443",
+			path:       "/flyio/v1/extendDeadline",
+			want:       "http://fly-builder-example.fly.dev/flyio/v1/extendDeadline",
+		},
+		{
+			name:       "wireguardless ipv6",
+			daemonHost: "https://[fdaa:49:2bd7::2]:8443",
+			path:       "/flyio/v1/extendDeadline",
+			want:       "http://[fdaa:49:2bd7::2]/flyio/v1/extendDeadline",
+		},
 	}
 
 	for _, tc := range tests {
@@ -33,6 +52,9 @@ func TestBuilderAPIURL(t *testing.T) {
 			got, err := builderAPIURL(tc.daemonHost, tc.path)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
+
+			_, err = http.NewRequest(http.MethodGet, got, http.NoBody)
+			require.NoError(t, err)
 		})
 	}
 }

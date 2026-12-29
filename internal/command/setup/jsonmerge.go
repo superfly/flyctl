@@ -189,6 +189,13 @@ func entryMatches(body []byte, value *hujson.Value, client mcpClient) bool {
 	if client.slug == "antigravity" {
 		return antigravityURLsMatch(obj)
 	}
+	if (client.slug == "amp" || client.slug == "gemini") && hasStdioKeys(obj) {
+		return false
+	}
+	if client.slug == "gemini" {
+		_, sse := obj["url"]
+		return !sse && urlsMatch(stringField(obj, "httpUrl"), hostedMCPURL)
+	}
 	if !urlsMatch(stringField(obj, "url"), hostedMCPURL) {
 		return false
 	}
@@ -280,8 +287,11 @@ func overlayRaw(body []byte, value *hujson.Value, client mcpClient, v2 bool, des
 	case "claude-code":
 		obj["type"] = "http"
 		obj["url"] = hostedMCPURL
-	case "cursor":
+	case "cursor", "amp":
 		obj["url"] = hostedMCPURL
+	case "gemini":
+		delete(obj, "url") // Gemini reserves url for SSE.
+		obj["httpUrl"] = hostedMCPURL
 	case "copilot":
 		obj["type"] = "http"
 		obj["url"] = hostedMCPURL

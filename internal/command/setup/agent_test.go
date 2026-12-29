@@ -38,6 +38,101 @@ func TestHelpRecordsInstallerContract(t *testing.T) {
 	require.Contains(t, long, "exits non-zero")
 }
 
+func TestSharedSkillsMCPConsent(t *testing.T) {
+	for _, choice := range []string{"accept", "decline", "yes", "explicit", "skip"} {
+		t.Run(choice, func(t *testing.T) {
+			ctx, home, flags, streams, out, _ := harness(t)
+			streams.SetStdinTTY(true)
+			streams.SetStdoutTTY(true)
+			require.NoError(t, flags.Set("agent", "amp,delta,gemini,cursor"))
+			require.NoError(t, flags.Set("with-instructions", "false"))
+			require.NoError(t, flags.Set("force", "true"))
+			interactive := choice == "accept" || choice == "decline"
+			if !interactive {
+				require.NoError(t, flags.Set("yes", "true"))
+			}
+			if choice == "explicit" {
+				require.NoError(t, flags.Set("with-mcp", "true"))
+			}
+			if choice == "skip" {
+				require.NoError(t, flags.Set("skip-mcp", "true"))
+			}
+			confirmFn = func(context.Context, string) (bool, error) { return true, nil }
+			old := confirmMCP
+			t.Cleanup(func() { confirmMCP = old })
+			asked := false
+			amp := filepath.Join(home, ".config", "amp", "settings.json")
+			gemini := filepath.Join(home, ".gemini", "settings.json")
+			confirmMCP = func(_ context.Context, question string) (bool, error) {
+				require.Contains(t, question, hostedMCPURL)
+				require.Contains(t, out.String(), amp)
+				require.Contains(t, out.String(), gemini)
+				asked = true
+				return choice == "accept", nil
+			}
+			require.NoError(t, runAgent(ctx))
+			require.Equal(t, interactive, asked)
+			require.FileExists(t, filepath.Join(home, ".agents", "skills", "fly", "SKILL.md"))
+			require.NoFileExists(t, filepath.Join(home, ".config", "amp", "AGENTS.md"))
+			if choice == "explicit" || choice == "accept" {
+				require.JSONEq(t, `{"amp.mcpServers":{"fly":{"url":"https://mcp.fly.io"}}}`, string(readFile(t, amp)))
+				require.JSONEq(t, `{"mcpServers":{"fly":{"httpUrl":"https://mcp.fly.io"}}}`, string(readFile(t, gemini)))
+			} else {
+				require.NoFileExists(t, amp)
+				require.NoFileExists(t, gemini)
+			}
+			require.NoDirExists(t, filepath.Join(home, ".config", "delta"))
+			if choice != "skip" {
+				require.Contains(t, out.String(), "Settings > MCP > Available > Add Custom Server")
+				require.FileExists(t, filepath.Join(home, ".cursor", "mcp.json"))
+			} else {
+				require.NotContains(t, out.String(), "Add Custom Server")
+				require.NoFileExists(t, filepath.Join(home, ".cursor", "mcp.json"))
+			}
+		})
+	}
+}
+
+func TestGeminiSSEIsNotStreamableHTTP(t *testing.T) {
+	_, home, _, _, _, _ := harness(t)
+	path := filepath.Join(home, ".gemini", "settings.json")
+	writeExisting(t, path, []byte(`{"mcpServers":{"fly":{"url":"https://mcp.fly.io","timeout":2500}}}`), 0o600)
+	require.Equal(t, statusConflict, configureMCP(home, "gemini", false, false).Status)
+	require.Equal(t, statusConfigured, configureMCP(home, "gemini", true, false).Status)
+	require.JSONEq(t, `{"mcpServers":{"fly":{"httpUrl":"https://mcp.fly.io","timeout":2500}}}`, string(readFile(t, path)))
+}
+
+func TestDetectDefaultBeforeRelocating(t *testing.T) {
+	ctx, home, flags, _, _, _ := harness(t)
+	mkdirAgent(t, home, "codex")
+	dir := filepath.Join(home, "new-profile")
+	t.Setenv("CODEX_HOME", dir)
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runAgent(ctx))
+	require.FileExists(t, filepath.Join(dir, "config.toml"))
+	require.FileExists(t, filepath.Join(dir, "AGENTS.md"))
+	require.FileExists(t, filepath.Join(dir, "skills", "fly", "SKILL.md"))
+	require.NoFileExists(t, filepath.Join(home, ".codex", "AGENTS.md"))
+}
+
+func TestInstructionOptIn(t *testing.T) {
+	ctx, home, flags, _, out, _ := harness(t)
+	dir := filepath.Join(home, "custom-codex")
+	t.Setenv("CODEX_HOME", dir)
+	require.NoError(t, flags.Set("agent", "codex"))
+	require.NoError(t, flags.Set("json", "true"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runAgent(ctx))
+	var rep report
+	require.NoError(t, json.Unmarshal(out.Bytes(), &rep))
+	require.Len(t, rep.Agents, 1)
+	require.Equal(t, "installed", rep.Agents[0].Instructions)
+	require.Equal(t, filepath.Join(dir, "AGENTS.md"), rep.Agents[0].InstructionPath)
+	require.FileExists(t, rep.Agents[0].InstructionPath)
+	require.NoError(t, flags.Set("skip-skills", "true"))
+	require.ErrorContains(t, runAgent(ctx), "--skip-skills")
+}
+
 func TestYesSkipsPromptOnATTY(t *testing.T) {
 	ctx, home, flags, streams, out, _ := harness(t)
 	mkdirAgent(t, home, "claude-code")
@@ -56,6 +151,7 @@ func TestYesSkipsPromptOnATTY(t *testing.T) {
 	require.Contains(t, text, authorizeHint)
 	require.Contains(t, text, "Claude Code: skills installed, MCP configured (")
 	require.FileExists(t, filepath.Join(home, ".claude", "skills", "fly", "SKILL.md"))
+	require.NoFileExists(t, filepath.Join(home, ".claude", "CLAUDE.md"))
 	require.FileExists(t, filepath.Join(home, ".fly", "skills.json"))
 	require.Equal(t, hostedMCPURL, flyObject(t, filepath.Join(home, ".claude.json"), "mcpServers")["url"])
 }
@@ -495,7 +591,7 @@ func harness(t *testing.T, client ...flyutil.Client) (context.Context, string, *
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("FLY_CONFIG_DIR", filepath.Join(home, ".fly"))
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "XDG_CONFIG_HOME"} {
+	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR", "GEMINI_CLI_HOME", "DELTA_CONFIG_DIR", "APPDATA"} {
 		clearSetupEnv(t, key)
 	}
 	// ReadAccessToken locks flyctl.ConfigDir(), which is a process global.
@@ -519,6 +615,8 @@ func harness(t *testing.T, client ...flyutil.Client) (context.Context, string, *
 	ctx = flyutil.NewContextWithClient(ctx, chosen)
 
 	flags := pflag.NewFlagSet("setup-test", pflag.ContinueOnError)
+	flags.Bool("with-instructions", false, "")
+	flags.Bool("with-mcp", false, "")
 	flags.StringSlice("agent", nil, "")
 	flags.Bool("yes", false, "")
 	flags.Bool("force", false, "")
@@ -623,6 +721,10 @@ func skillsTarball(t *testing.T) []byte {
 	}
 	require.NoError(t, tw.WriteHeader(hdr))
 	_, err := tw.Write(body)
+	require.NoError(t, err)
+	hdr.Name = "skills-main/plugins/fly/instructions.md"
+	require.NoError(t, tw.WriteHeader(hdr))
+	_, err = tw.Write(body)
 	require.NoError(t, err)
 	require.NoError(t, tw.Close())
 	require.NoError(t, gz.Close())

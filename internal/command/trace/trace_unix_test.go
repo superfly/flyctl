@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -78,5 +79,37 @@ interrupt:
 		}
 	case <-deadline:
 		t.Fatal("child did not receive interrupt")
+	}
+}
+
+// Ensure a terminal code survives the child boundary without changing its exit
+// status, and arbitrary output or a successful exit cannot create a failure.
+func TestRunChildRelaysOnlyKnownTerminalFailureCodes(t *testing.T) {
+	ctx := iostreams.NewContext(context.Background(), iostreams.System())
+	for _, test := range []struct {
+		name, output, exit string
+		want               tracing.WorkflowErrorCode
+	}{
+		{"known", "deployer_git_fetch_failed", "23", tracing.WorkflowErrorDeployerGitFetchFailed},
+		{"arbitrary text", "private child diagnostics", "23", tracing.WorkflowErrorUnknown},
+		{"multiple codes", "deployer_git_fetch_failed\ndeployer_plan_failed", "23", tracing.WorkflowErrorUnknown},
+		{"successful child", "deployer_git_fetch_failed", "0", tracing.WorkflowErrorUnknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := runChild(ctx, []string{"/bin/sh", "-c", `test "$FLY_DEPLOYER_FAILURE_FD" = 3 && printf '%s' "$1" >&3; exit "$2"`, "child", test.output, test.exit})
+			if test.exit == "0" {
+				if err != nil {
+					t.Fatalf("successful command returned %v", err)
+				}
+				return
+			}
+			var exit *ExitError
+			if !errors.As(err, &exit) || exit.Code != 23 {
+				t.Fatalf("want exit 23, got %v", err)
+			}
+			if code := tracing.WorkflowErrorCodeFor(err); code != test.want {
+				t.Fatalf("want %s, got %s", test.want, code)
+			}
+		})
 	}
 }

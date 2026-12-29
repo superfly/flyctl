@@ -6,8 +6,10 @@ import (
 	"math"
 
 	"github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -20,22 +22,22 @@ type appScopedEgressIpsRegionCounters struct {
 	v6 int
 }
 
-func SanityCheckAppScopedEgressIps(ctx context.Context, regionFilter map[string]any, ips map[string][]fly.EgressIPAddress, machines []*fly.Machine, deploymentStrategy string) {
+func SanityCheckAppScopedEgressIps(ctx context.Context, regionFilter map[string]any, assignments *flaps.ListIPAssignmentsResponse, machines []*fly.Machine, deploymentStrategy string) {
 	var err error
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	errOut := iostreams.FromContext(ctx).ErrOut
 	appName := appconfig.NameFromContext(ctx)
 
-	if ips == nil {
-		res, err := flapsClient.GetIPAssignments(ctx, appName)
-		if err != nil {
+	if assignments == nil {
+		assignments, err = flapsClient.GetIPAssignments(ctx, appName)
+		if err != nil || assignments == nil {
 			return
 		}
-		ips = egressIPAddressesByRegion(res.IPs)
-		if len(ips) == 0 {
-			return
-		}
+	}
+	ips := egressIPAddressesByRegion(assignments.IPs)
+	if len(ips) == 0 {
+		return
 	}
 
 	ipRegions := make(map[string]appScopedEgressIpsRegionCounters)
@@ -75,7 +77,7 @@ func SanityCheckAppScopedEgressIps(ctx context.Context, regionFilter map[string]
 	if deploymentStrategy == "" {
 		if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
 			deploymentStrategy = cfg.DeployStrategy()
-		} else if cfg, err := appconfig.FromRemoteApp(ctx, appName); err == nil && cfg != nil {
+		} else if cfg, err := appconfig.FromRemoteApp(tracing.WithoutMachineFailureSite(ctx), appName); err == nil && cfg != nil {
 			deploymentStrategy = cfg.DeployStrategy()
 		}
 	}

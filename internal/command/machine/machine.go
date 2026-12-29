@@ -45,6 +45,9 @@ run them in a terminal without IDs. Start with ` + "`fly machine list`" + ` or
 		newSuspend(),
 		newEgressIp(),
 		newPlace(),
+		newPs(),
+		newVersions(),
+		newMetadata(),
 	)
 
 	return cmd

@@ -28,7 +28,7 @@ func configureGo(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 	version := "1"
 	if parseErr != nil {
 		terminal.Warnf("go.mod appears to be invalid, the next deployment may fail: %v", parseErr)
-	} else if gomod.Go.Version != "" {
+	} else if gomod.Go != nil && gomod.Go.Version != "" {
 		version = gomod.Go.Version
 	}
 

@@ -53,7 +53,8 @@ archives:
     builds:
       - windows
     files:
-      - wintun.dll
+      - src: "deps/wintun/bin/{{ .Arch }}/wintun.dll"
+        strip_parent: true
     wrap_in_directory: false
     format: zip
 

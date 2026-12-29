@@ -43,6 +43,7 @@ func (opts *LogOptions) toNatsSubject() (subject string) {
 }
 
 type LogStream interface {
+	// Call Err only after the channel returned by Stream has closed.
 	Err() error
 	Stream(ctx context.Context, opts *LogOptions) <-chan LogEntry
 }

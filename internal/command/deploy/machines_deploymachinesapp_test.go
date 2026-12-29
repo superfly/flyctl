@@ -2,12 +2,17 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Khan/genqlient/graphql"
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -15,12 +20,152 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/requestauth/authtest"
+	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestSelectCanary(t *testing.T) {
+	unplanned := &fly.Machine{ID: "excluded", State: fly.MachineStateStarted}
+	a := &fly.Machine{ID: "a", State: fly.MachineStateStopped}
+	b := &fly.Machine{ID: "b", State: fly.MachineStateStarted}
+	c := &fly.Machine{ID: "c", State: fly.MachineStateStarted}
+	wantA := &fly.Machine{ID: a.ID, State: fly.MachineStateStarted}
+	wantB := &fly.Machine{ID: b.ID, State: fly.MachineStateStopped}
+	wantC := &fly.Machine{ID: c.ID, State: fly.MachineStateStarted}
+
+	// Use live state and list order, even if the plan has different states and order.
+	current, desired := selectCanary([]*fly.Machine{unplanned, a, b, c}, []*fly.Machine{wantC, wantB, wantA})
+	require.Same(t, b, current)
+	require.Same(t, wantB, desired)
+
+	current, desired = selectCanary([]*fly.Machine{unplanned, a}, []*fly.Machine{wantA})
+	require.Same(t, a, current)
+	require.Same(t, wantA, desired)
+
+	current, desired = selectCanary([]*fly.Machine{a}, []*fly.Machine{wantA, wantA})
+	require.Nil(t, current)
+	require.Nil(t, desired)
+
+	destroying := &fly.Machine{ID: a.ID, State: fly.MachineStateDestroying}
+	for _, live := range [][]*fly.Machine{nil, {unplanned}, {unplanned, b}, {destroying, b}} {
+		current, desired = selectCanary(live, []*fly.Machine{wantA, wantB})
+		require.Nil(t, current)
+		require.Nil(t, desired)
+	}
+}
+
+func TestFilteredCanaryRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantErr        string
+		omitAfter, wantLists int
+	}{
+		{"complete", "", 0, 2},
+		{"missing after canary", "missing after canary refresh", 1, 2},
+		{"stale canary", "cannot confirm applied canary update", 0, 2},
+		{"missing on retry", "update denied", 1, 3},
+		{"sibling lease missing", "machine not found", 2, 4},
+		{"lease reacquired", "machine not found", 2, 3},
+		{"lease conflict", "machine not found", 2, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withQuietIOStreams(t.Context())
+			ios := iostreams.FromContext(ctx)
+			first, second := t.Name()+"-a", t.Name()+"-b"
+			t.Cleanup(func() {
+				healthChecksPassed.Delete(first)
+				healthChecksPassed.Delete(second)
+			})
+			current := &fly.MachineConfig{Image: "old"}
+			var updates []string
+			var lists, launches, leaseAttempts int
+			client := &mock.FlapsClient{
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					lists++
+					live := []*fly.Machine{{ID: "excluded", State: "started"}}
+					if tc.omitAfter > 0 && lists > tc.omitAfter {
+						return live, nil
+					}
+
+					return append(live,
+						&fly.Machine{ID: first, State: "started", HostStatus: fly.HostStatusOk, Config: current},
+						&fly.Machine{ID: second, State: "started", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "old"}},
+					), nil
+				},
+				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+					assert.Contains(t, []string{first, second}, id)
+					leaseAttempts++
+					if (id == second && tc.name == "sibling lease missing") ||
+						((tc.name == "lease reacquired" || tc.name == "lease conflict") && leaseAttempts <= 2) {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine not found")}
+					}
+					if tc.name == "lease conflict" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 409, OriginalError: errors.New("lease currently held by another deploy")}
+					}
+
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id}}, nil
+				},
+				ReleaseLeaseFunc: func(_ context.Context, _, id, nonce string) error {
+					assert.Equal(t, id, nonce)
+					return nil
+				},
+				UpdateFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+					assert.Equal(t, in.ID, nonce)
+					updates = append(updates, in.ID)
+					if tc.name == "missing on retry" || tc.name == "lease reacquired" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 403, OriginalError: errors.New("update denied")}
+					}
+					if in.ID == first && tc.name != "stale canary" {
+						current = in.Config
+					}
+
+					return &fly.Machine{ID: in.ID, Config: in.Config, State: "started"}, nil
+				},
+				LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+					launches++
+
+					return nil, errors.New("unexpected launch")
+				},
+				GetProcessesFunc: func(context.Context, string, string) (fly.MachinePsResponse, error) {
+					return fly.MachinePsResponse{}, nil
+				},
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			md := &machineDeployment{
+				app: &flaps.App{Name: "test"}, appConfig: &appconfig.Config{AppName: "test"},
+				io: ios, colorize: ios.ColorScheme(), flapsClient: client, strategy: "canary", deployRetries: 1,
+				deployRetryBackoff: func(int) time.Duration { return 0 },
+				leaseTimeout:       time.Minute, leaseDelayBetween: time.Hour, maxUnavailable: 1,
+				skipHealthChecks: true, skipSmokeChecks: true,
+			}
+			var entries machineUpdateEntries
+			for _, id := range []string{first, second} {
+				entries = append(entries, &machineUpdateEntry{
+					leasableMachine: machine.NewLeasableMachine(client, ios, "test", &fly.Machine{ID: id}, false),
+					launchInput:     &fly.LaunchMachineInput{Config: &fly.MachineConfig{Image: "new"}},
+				})
+			}
+			err := md.updateExistingMachines(ctx, entries)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, []string{first, second}, updates)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+				if tc.name == "lease conflict" {
+					require.Empty(t, updates)
+				} else {
+					require.Equal(t, []string{first}, updates)
+				}
+			}
+			require.Zero(t, launches)
+			require.Equal(t, tc.wantLists, lists)
+		})
+	}
+}
 
 func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
@@ -44,7 +189,67 @@ func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 			launchInput:     &fly.LaunchMachineInput{},
 		},
 	})
-	assert.Error(t, err, "failed to find machine test-machine-id")
+	require.ErrorContains(t, err, "could not find all planned Machines")
+}
+
+type blueGreenLeaseFailureClient struct {
+	*mockFlapsClient
+	leaseErr error
+}
+
+func (c *blueGreenLeaseFailureClient) AcquireLease(ctx context.Context, appName, id string, ttl *int) (*fly.MachineLease, error) {
+	if id == "blocked" {
+		return nil, c.leaseErr
+	}
+
+	return c.mockFlapsClient.AcquireLease(ctx, appName, id, ttl)
+}
+
+func TestBlueGreenDeployFailsSafelyWhenLeaseTargetCannotBeFound(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantAdvice bool
+	}{
+		{name: "machine not found", status: http.StatusNotFound, wantAdvice: true},
+		{name: "lease conflict", status: http.StatusConflict},
+	} {
+		for _, retries := range []int{0, 2} {
+			t.Run(fmt.Sprintf("%s with %d retries", tc.name, retries), func(t *testing.T) {
+				leaseErr := &flaps.FlapsError{OriginalError: errors.New(tc.name), ResponseStatusCode: tc.status}
+				machines := []*fly.Machine{{ID: "survivor"}, {ID: "blocked"}}
+				client := &blueGreenLeaseFailureClient{mockFlapsClient: &mockFlapsClient{machines: machines}, leaseErr: leaseErr}
+				ios, _, _, _ := iostreams.Test()
+				md := &machineDeployment{
+					app:           &flaps.App{Name: "test-app"},
+					io:            ios,
+					colorize:      ios.ColorScheme(),
+					flapsClient:   client,
+					machineSet:    machine.NewMachineSet(client, ios, "test-app", machines, false),
+					strategy:      "bluegreen",
+					deployRetries: retries,
+					leaseTimeout:  time.Minute,
+				}
+				var entries machineUpdateEntries
+				for _, lm := range md.machineSet.GetMachines() {
+					entries = append(entries, &machineUpdateEntry{leasableMachine: lm, launchInput: &fly.LaunchMachineInput{}})
+				}
+
+				ctx := flapsutil.NewContextWithClient(t.Context(), client)
+				err := md.updateExistingMachines(ctx, entries)
+				require.ErrorIs(t, err, leaseErr)
+				advice := flyerr.GetErrorSuggestion(err)
+				if tc.wantAdvice {
+					require.Contains(t, advice, "Run fly deploy again to build a fresh plan.")
+				} else {
+					require.Empty(t, advice)
+				}
+				require.Empty(t, client.leases)
+				require.Empty(t, client.launchInputs)
+				require.Empty(t, client.destroyCalls)
+			})
+		}
+	}
 }
 
 // TestUpdateMachineInPlaceRetriesTransientFailures guards the retry loop
@@ -186,6 +391,93 @@ func TestDeployMachinesApp(t *testing.T) {
 	require.Positive(t, checks.Load())
 }
 
+func TestRestartSkipsStaticsSetup(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	client := &mockFlapsClient{machines: []*fly.Machine{{
+		ID: "m1", HostStatus: fly.HostStatusOk, State: fly.MachineStateStarted,
+		Config: &fly.MachineConfig{Image: "deployed", Statics: []*fly.Static{{GuestPath: "/fly-statics/app/2/0/", TigrisBucket: "bucket"}}},
+	}}}
+	ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), client)
+	var statuses []string
+	md := &machineDeployment{
+		app: &flaps.App{Name: "app"}, appConfig: &appconfig.Config{AppName: "app", Statics: []appconfig.Static{{GuestPath: "public"}}},
+		io: ios, colorize: ios.ColorScheme(), flapsClient: client,
+		machineSet:  machine.NewMachineSet(client, ios, "app", client.machines, false),
+		restartOnly: true, strategy: "rolling", waitTimeout: time.Second, maxUnavailable: 1,
+		skipDNSChecks: true, skipHealthChecks: true, skipSmokeChecks: true,
+		releaseId: "release",
+		uiexClient: &mock.UiexClient{
+			GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
+				return nil, errors.New("restart should not need bucket access")
+			},
+			UpdateReleaseFunc: func(_ context.Context, _, status string, _ any) (*uiex.Release, error) {
+				statuses = append(statuses, status)
+
+				return &uiex.Release{}, nil
+			},
+		},
+	}
+	require.NoError(t, md.DeployMachinesApp(ctx))
+	require.Equal(t, []string{"running", "complete"}, statuses)
+	require.Equal(t, 1, client.updateCalls)
+}
+
+func TestFailedStaticsUploadEndsRelease(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("AWS_CONFIG_FILE", "unused")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "unused")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	for _, want := range []string{"failed", "interrupted"} {
+		t.Run(want, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ctx, cancel := context.WithCancel(iostreams.NewContext(t.Context(), ios))
+			defer cancel()
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+				return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+					switch req.OpName {
+					case "ListOrganizationAddOns":
+						return json.Unmarshal([]byte(`{"organization":{"addOns":{"nodes":[{"name":"bucket","options":{"public":true},"metadata":{"fly-statics-app-id":"7","fly-statics-bucket-name":"bucket","fly-statics-tokenized-auth":"fixture"}}]}}}`), resp.Data)
+					case "CreateLimitedAccessToken":
+						return json.Unmarshal([]byte(`{"createLimitedAccessToken":{"limitedAccessToken":{"tokenHeader":"fixture"}}}`), resp.Data)
+					default:
+						return fmt.Errorf("unexpected query %s", req.OpName)
+					}
+				})
+			}})
+			var statuses []string
+			md := &machineDeployment{
+				io: ios, app: &flaps.App{Name: "app", InternalNumericID: 7},
+				appConfig:  &appconfig.Config{Statics: []appconfig.Static{{GuestPath: "missing-local-path"}}},
+				machineSet: machine.NewMachineSet(nil, ios, "app", nil, false),
+				releaseId:  "release", skipDNSChecks: true,
+				uiexClient: &mock.UiexClient{
+					GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) { return &uiex.Organization{Slug: "org"}, nil },
+					UpdateReleaseFunc: func(ctx context.Context, id, status string, metadata any) (*uiex.Release, error) {
+						require.NoError(t, ctx.Err())
+						require.Equal(t, "release", id)
+						statuses = append(statuses, status)
+						if status == "running" && want == "interrupted" {
+							cancel()
+						}
+						if status == "failed" {
+							require.NotContains(t, metadata.(*fly.ReleaseMetadata).PostDeploymentInfo.Error, "missing-local-path")
+						}
+
+						return &uiex.Release{}, nil
+					},
+				},
+			}
+			err := md.DeployMachinesApp(ctx)
+			if want == "interrupted" {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorContains(t, err, "missing-local-path")
+			}
+			require.Equal(t, []string{"running", want}, statuses)
+		})
+	}
+}
+
 func TestVolumePlacementCapacitySuggestion(t *testing.T) {
 	placementErr := &flaps.FlapsError{
 		OriginalError: errors.New("failed_precondition: insufficient resources for volumes"),
@@ -279,4 +571,117 @@ func TestSingleMachineHint(t *testing.T) {
 	assert.Equal(t,
 		"A second machine may have been created for high availability. To run a single machine instead, run this after a successful deploy:\n  <fly scale count 1 --yes -a my-app>",
 		singleMachineHint("my-app", []string{"app"}, true, mark))
+}
+
+func TestPostDeployDNSProxy(t *testing.T) {
+	for _, tc := range []struct {
+		name, proxy, bypass string
+		drop, mismatch      bool
+	}{
+		{name: "direct"}, {name: "proxied", proxy: "http://proxy.invalid"},
+		{name: "mismatch retries", proxy: "http://proxy.invalid", mismatch: true},
+		{name: "direct unreachable resolver", drop: true},
+		{name: "unreachable resolver", proxy: "http://proxy.invalid", bypass: ".fly.dev", drop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range []string{"HTTP_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+				t.Setenv(key, "")
+			}
+			t.Setenv("HTTPS_PROXY", tc.proxy)
+			t.Setenv("NO_PROXY", tc.bypass)
+			sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			var a, aaaa atomic.Int32
+			ready := make(chan struct{})
+			server := dns.Server{PacketConn: sock, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				reply := new(dns.Msg).SetReply(q)
+				if q.Question[0].Qtype == dns.TypeA {
+					n := a.Add(1)
+					if tc.drop {
+						return
+					}
+					if !tc.mismatch || n > 1 {
+						reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(192, 0, 2, 1)}}
+					}
+				} else {
+					aaaa.Add(1)
+				}
+				assert.NoError(t, w.WriteMsg(reply))
+			})}
+			go func() { assert.NoError(t, server.ActivateAndServe()) }()
+			<-ready
+			defer server.Shutdown()
+			ios, _, _, stderr := iostreams.Test()
+			md := machineDeployment{app: &flaps.App{}, appConfig: &appconfig.Config{AppName: "dns-test", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}, colorize: ios.ColorScheme()}
+			ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), &mock.FlapsClient{GetIPAssignmentsFunc: func(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
+				return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "192.0.2.1", Shared: true}}}, nil
+			}})
+			if tc.drop && tc.proxy == "" {
+				ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				err := md.checkDNS(ctx, sock.LocalAddr().String())
+				require.Error(t, err)
+				require.NotZero(t, a.Load())
+				require.NotContains(t, stderr.String(), "Skipping DNS verification")
+
+				return
+			}
+			require.NoError(t, md.checkDNS(ctx, sock.LocalAddr().String()))
+			if tc.drop {
+				require.EqualValues(t, 1, a.Load())
+				require.Zero(t, aaaa.Load())
+				require.Contains(t, stderr.String(), "Skipping DNS verification")
+			} else {
+				require.EqualValues(t, 1, aaaa.Load())
+				if tc.mismatch {
+					require.EqualValues(t, 2, a.Load())
+				}
+				require.Contains(t, stderr.String(), "DNS configuration verified")
+			}
+		})
+	}
+}
+
+// deploysDisabledUpdateClient fails Update the way flyd does when deploys to
+// the Machine's host are disabled.
+type deploysDisabledUpdateClient struct {
+	*mockFlapsClient
+}
+
+func (c *deploysDisabledUpdateClient) Update(ctx context.Context, appName string, builder fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+	return nil, &flaps.FlapsError{
+		OriginalError: errors.New("failed_precondition: deploys to this host are temporarily disabled, " +
+			"usually because of maintenance. The Machine's attached volume keeps it on this host"),
+		ResponseStatusCode: http.StatusPreconditionFailed,
+	}
+}
+
+func TestUpdateMachineDeploysDisabledWithVolume(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	md := &machineDeployment{
+		app:         &flaps.App{Name: "test-app"},
+		io:          ios,
+		colorize:    ios.ColorScheme(),
+		flapsClient: &deploysDisabledUpdateClient{mockFlapsClient: &mockFlapsClient{}},
+	}
+	lm := machine.NewLeasableMachine(md.flapsClient, ios, "test-app", &fly.Machine{
+		ID:         "m1",
+		LeaseNonce: "m1-nonce",
+		Config: &fly.MachineConfig{
+			Mounts: []fly.MachineMount{{Volume: "vol_1", Path: "/data"}},
+		},
+	}, false)
+	entry := &machineUpdateEntry{
+		leasableMachine: lm,
+		launchInput:     &fly.LaunchMachineInput{ID: "m1", Config: &fly.MachineConfig{}},
+	}
+
+	logger := statuslogger.Create(ctx, 1, false)
+	defer logger.Destroy(false)
+	err := md.updateMachine(ctx, entry, logger.Line(0))
+
+	var unrecoverable *unrecoverableError
+	require.ErrorAs(t, err, &unrecoverable, "retrying the deploy can't help while deploys are disabled")
+	require.ErrorContains(t, err, "deploys to this host are temporarily disabled")
 }

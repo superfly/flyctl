@@ -17,6 +17,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/iostreams"
+	"golang.org/x/time/rate"
 )
 
 func main() {
@@ -53,8 +54,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// Pace stale cleanup at 15 starts per minute. Live tests share the
+	// same org's limit of 100 app deletions per minute.
+	deletes := rate.NewLimiter(rate.Every(4*time.Second), 1)
 	for _, app := range resp.Organization.Apps.Nodes {
 		if time.Since(app.CreatedAt) > 30*time.Minute {
+			if err := deletes.Wait(ctx); err != nil {
+				return err
+			}
 			flyctlBin := "flyctl"
 			cmdStr := fmt.Sprintf("%s apps destroy --yes %s", flyctlBin, app.Id)
 			cmdParts, err := shlex.Split(cmdStr)

@@ -44,6 +44,9 @@ func RunBackupList(ctx context.Context, clusterID string) error {
 	}
 
 	if len(backups) == 0 {
+		if cfg.JSONOutput {
+			return render.JSON(out, []mpgv2.ClusterBackup{})
+		}
 		fmt.Fprintf(out, "No backups found for cluster %s\n", clusterID)
 
 		return nil
@@ -73,6 +76,9 @@ func RunBackupList(ctx context.Context, clusterID string) error {
 	}
 
 	if len(filteredBackups) == 0 {
+		if cfg.JSONOutput {
+			return render.JSON(out, []mpgv2.ClusterBackup{})
+		}
 		fmt.Fprintf(out, "No backups found for cluster %s in the last 24 hours (use --all to see all backups)\n", clusterID)
 
 		return nil
@@ -100,8 +106,8 @@ func RunBackupCreate(ctx context.Context, clusterID string) error {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	backupType := flag.GetString(ctx, "type")
-	if backupType != "full" && backupType != "incr" {
-		return fmt.Errorf("--type must be either 'full' or 'incr'")
+	if backupType != "full" && backupType != "incr" && backupType != "diff" {
+		return fmt.Errorf("--type must be 'full', 'incr', or 'diff'")
 	}
 
 	fmt.Fprintf(out, "Creating %s backup for cluster %s...\n", backupType, clusterID)

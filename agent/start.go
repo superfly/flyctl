@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -26,6 +27,44 @@ type forkError struct{ error }
 
 func (fe forkError) Unwrap() error { return fe.error }
 
+// IsReportedStartError reports whether StartDaemon handles Sentry reporting
+// for this failure. Stop at a joined error so another failure stays visible.
+func IsReportedStartError(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch err.(type) {
+		case alreadyStartingError, startLockError, forkError, *startError:
+			return true
+		}
+	}
+
+	return false
+}
+
+type separateProcessGroupKey struct{}
+
+// WithSeparateProcessGroup keeps a private agent out of the terminal's
+// foreground group when a subprocess owns Ctrl-C. The agent still exits
+// on EOF from its parent.
+func WithSeparateProcessGroup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, separateProcessGroupKey{}, true)
+}
+
+func agentCommand(ctx context.Context, executable, logFile string) *exec.Cmd {
+	cmd := exec.Command(executable, "agent", "run", logFile)
+	if !Isolated() || ctx.Value(separateProcessGroupKey{}) != nil {
+		cmdutil.SetSysProcAttributes(cmd)
+	}
+
+	// The shared agent outlives this command: run it from the config directory so
+	// it doesn't keep the caller's directory in use (Windows won't delete that),
+	// unless a relative config or socket path has to resolve against it.
+	if dir := flyctl.ConfigDir(); !Isolated() && filepath.IsAbs(dir) && filepath.IsAbs(PathToSocket()) {
+		cmd.Dir = dir
+	}
+
+	return cmd
+}
+
 func StartDaemon(ctx context.Context) (*Client, error) {
 	unlock, err := lock(ctx)
 	if err != nil {
@@ -42,7 +81,7 @@ func StartDaemon(ctx context.Context) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(flyctl, "agent", "run", logFile)
+	cmd := agentCommand(ctx, flyctl, logFile)
 
 	env := os.Environ()
 	env = append(env, "FLY_NO_UPDATE_CHECK=1")
@@ -61,16 +100,13 @@ func StartDaemon(ctx context.Context) (*Client, error) {
 	cmd.Env = env
 
 	if Isolated() {
-		// Run the agent as a plain child of this invocation instead of a
-		// detached daemon. It holds the read end of its stdin pipe: when this
+		// The private agent holds the read end of its stdin pipe: when this
 		// process exits, the OS closes the write end and the agent shuts
 		// itself down on EOF. The write end stays open until then because
 		// the reaping goroutine below keeps cmd (and its pipes) alive.
 		if _, err := cmd.StdinPipe(); err != nil {
 			return nil, fmt.Errorf("failed creating agent stdin pipe: %w", err)
 		}
-	} else {
-		cmdutil.SetSysProcAttributes(cmd)
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -138,6 +174,21 @@ func (alreadyStartingError) Error() string {
 	return "another process is already starting the agent"
 }
 
+type startLockError struct{ error }
+
+func (e startLockError) Unwrap() error { return e.error }
+
+func (e startLockError) Error() string {
+	const msg = "failed to acquire agent start lock"
+	// Keep the filesystem reason without including the user's socket path.
+	var pe *os.PathError
+	if errors.As(e.error, &pe) {
+		return msg + ": " + pe.Err.Error()
+	}
+
+	return msg
+}
+
 func lockPath() string {
 	// keep the lock next to the socket when one invocation-specific socket is
 	// in use so that concurrent isolated invocations don't serialize on the
@@ -156,9 +207,13 @@ func lock(ctx context.Context) (unlock filemu.UnlockFunc, err error) {
 	case ctx.Err() != nil:
 		err = ctx.Err() // parent canceled or deadlined
 	default:
-		err = alreadyStartingError{err}
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = alreadyStartingError{err}
+		} else {
+			err = startLockError{err}
+		}
 
-		sentry.CaptureException(err)
+		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 	}
 
 	return

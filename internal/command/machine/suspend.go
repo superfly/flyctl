@@ -91,11 +91,7 @@ func runMachineSuspend(ctx context.Context) (err error) {
 func suspend(ctx context.Context, appName string, machine *fly.Machine, waitTimeout time.Duration) error {
 	client := flapsutil.ClientFromContext(ctx)
 	if err := client.Suspend(ctx, appName, machine.ID, machine.LeaseNonce); err != nil {
-		if err := rewriteMachineNotFoundErrors(ctx, err, machine.ID); err != nil {
-			return err
-		}
-
-		return fmt.Errorf("could not suspend Machine %s: %w", machine.ID, err)
+		return machineLookupError(ctx, appName, fmt.Errorf("could not suspend Machine %s: %w", machine.ID, err))
 	}
 
 	if waitTimeout != 0 {

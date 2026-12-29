@@ -24,7 +24,6 @@ import (
 	mpgv1 "github.com/superfly/flyctl/internal/uiex/mpg/v1"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/internal/uiexutil"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // Preparers are split between here and `command/command.go` because
@@ -56,7 +55,7 @@ func InitClient(ctx context.Context) (context.Context, error) {
 	fly.SetBaseURL(cfg.APIBaseURL)
 	fly.SetErrorLog(cfg.LogGQLErrors)
 	fly.SetInstrumenter(instrument.ApiAdapter)
-	fly.SetTransport(otelhttp.NewTransport(tracing.NewTransport(http.DefaultTransport)))
+	fly.SetTransport(tracing.NewAPITransport(http.DefaultTransport))
 
 	s := clientsignals.DetectOnce()
 	signals := &s

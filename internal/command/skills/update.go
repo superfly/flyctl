@@ -17,7 +17,8 @@ func newUpdate() *cobra.Command {
 		long  = `Re-download the Fly agent skills and refresh every file that is still as
 installed. Files you have edited are left alone and listed; pass --force to
 overwrite them. Only agents the skills were previously installed into are
-updated unless --agent is given.
+updated unless --agent is given. Previously opted-in Fly instruction blocks
+are refreshed only if unmodified, even with --force.
 
 An install pinned with --ref stays on that branch, tag or commit until you
 pass --ref main.`

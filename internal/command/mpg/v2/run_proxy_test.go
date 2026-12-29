@@ -1,12 +1,14 @@
 package cmdv2
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -19,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
+	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/wg"
 )
 
@@ -294,6 +297,88 @@ func TestGetMpgConnectParamsResolvesCredentialsBeforeTunnel(t *testing.T) {
 	require.Nil(t, cluster)
 	require.Nil(t, params)
 	require.Nil(t, credentials)
+}
+
+// wakingThenAwake answers the first show as a waking cluster, then with awake.
+func wakingThenAwake(calls *int, awake mpgv2.GetClusterResponse) *mock.MpgV2Client {
+	return &mock.MpgV2Client{
+		GetClusterByIdFunc: func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+			*calls++
+			if *calls == 1 {
+				return mpgv2.GetClusterResponse{
+					Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+				}, nil
+			}
+
+			return awake, nil
+		},
+	}
+}
+
+func wakingConnectContext(t *testing.T) (context.Context, *bytes.Buffer) {
+	t.Helper()
+	ios, _, stdout, _ := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), ios)
+
+	return mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond}), stdout
+}
+
+// A legacy show of a waking cluster carries no credentials: connect waits
+// for them instead of failing on the missing password.
+func TestResolveConnectCredentialsWaitsForWakingLegacyCluster(t *testing.T) {
+	ctx, stdout := wakingConnectContext(t)
+	calls := 0
+	ctx = mpgv2.NewContextWithClient(ctx, wakingThenAwake(&calls, mpgv2.GetClusterResponse{
+		Credentials: mpgv2.GetClusterCredentialsResponse{Status: "ok", User: "fly-user", Password: "secret", DBName: "fly-db"},
+	}))
+	response := &mpgv2.GetClusterResponse{
+		Data:        mpgv2.ManagedCluster{Id: "mpg-123"},
+		Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+	}
+
+	credentials, err := resolveConnectCredentials(ctx, response, true, "")
+
+	require.NoError(t, err)
+	require.Equal(t, "secret", credentials.Password)
+	require.Equal(t, 2, calls)
+	require.Contains(t, stdout.String(), "Cluster mpg-123 is paused and waking up")
+}
+
+func TestResolveConnectCredentialsNamesPausedLegacyCluster(t *testing.T) {
+	ctx, _ := wakingConnectContext(t)
+	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{
+		GetClusterByIdFunc: func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+			return mpgv2.GetClusterResponse{
+				Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusPaused},
+			}, nil
+		},
+	})
+	response := &mpgv2.GetClusterResponse{
+		Data:        mpgv2.ManagedCluster{Id: "mpg-123"},
+		Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusPaused},
+	}
+
+	_, err := resolveConnectCredentials(ctx, response, true, "")
+
+	require.ErrorIs(t, err, mpgv2.ErrClusterPaused)
+}
+
+// A waking cluster's show names no user: the public path waits for it
+// instead of asking for the default user's credentials on a cluster whose
+// main user is another.
+func TestPublicConnectDefaultsWaitsForWakingCluster(t *testing.T) {
+	ctx, _ := wakingConnectContext(t)
+	calls := 0
+	ctx = mpgv2.NewContextWithClient(ctx, wakingThenAwake(&calls, mpgv2.GetClusterResponse{
+		Credentials: mpgv2.GetClusterCredentialsResponse{Status: "ok", User: "pgdb-abc", DBName: "pgdb-abc"},
+	}))
+
+	user, database, err := publicConnectDefaults(ctx, "mpg-123")
+
+	require.NoError(t, err)
+	require.Equal(t, "pgdb-abc", user)
+	require.Equal(t, "pgdb-abc", database)
+	require.Equal(t, 2, calls)
 }
 
 func TestResolveDefaultConnectCredentials(t *testing.T) {

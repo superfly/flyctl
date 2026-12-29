@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/logrusorgru/aurora"
+	"github.com/opencontainers/go-digest"
 	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
 	fly "github.com/superfly/fly-go"
@@ -35,6 +35,10 @@ import (
 const releaseCommandAttemptKey = "fly_release_command_attempt"
 
 var natsConnectTimeout = 10 * time.Second
+
+const releaseCommandLaunchLeaseTimeout = 15 * time.Second
+
+var releaseCommandLeaseRetryDelay = 100 * time.Millisecond
 
 func (md *machineDeployment) runReleaseCommands(ctx context.Context) error {
 	err := md.runReleaseCommand(ctx, "release")
@@ -65,6 +69,10 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 
 		return nil
 	}
+	// Stop renewal on return. After Start, an error can leave the guest running,
+	// so let its last lease expire unless destruction was confirmed.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	fmt.Fprintf(md.io.ErrOut, "Running %s %s_command: %s\n",
 		md.colorize.Bold(md.app.Name),
@@ -81,16 +89,16 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 
 	logOpts := &logs.LogOptions{
 		AppName:    appconfig.NameFromContext(ctx),
-		RegionCode: config.FromContext(ctx).Region,
+		RegionCode: flag.NormalizeRegionList(config.FromContext(ctx).Region),
 		NoTail:     false,
 	}
 	var stream logs.LogStream
 
-	eg, groupCtx := errgroup.WithContext(ctx)
+	var eg errgroup.Group
 	var recoveredStart func(context.Context) error
 	eg.Go(func() error {
 		var err error
-		recoveredStart, err = md.createOrUpdateReleaseCmdMachine(groupCtx)
+		recoveredStart, err = md.createOrUpdateReleaseCmdMachine(ctx)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to create "+commandType+" cmd machine")
 
@@ -112,60 +120,49 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		return nil
 	})
 	if err = eg.Wait(); err != nil {
+		// Setup failed before Stream could take ownership of the NATS connection.
+		if closer, ok := stream.(interface{ Close() }); ok {
+			closer.Close()
+		}
+
+		if releaseErr := md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx)); releaseErr != nil {
+			tracing.RecordError(ctx, span, releaseErr, "failed to release release command machine lease")
+		}
+
 		return err
 	}
-
 	releaseCmdMachine := md.releaseCommandMachine.GetMachines()[0]
 
-	logOpts.VMID = releaseCmdMachine.Machine().ID
-	logsCtx, cancelLogs := context.WithCancelCause(ctx)
-	defer cancelLogs(fmt.Errorf("release command log streaming stopped: %w", context.Canceled))
-	var buf *ring.Ring
-	if !flag.GetBool(ctx, "verbose") {
-		buf = ring.New(100)
-	}
-	go func() {
-		defer cancelLogs(fmt.Errorf("release command log streaming stopped: %w", context.Canceled))
-		if stream == nil {
-			return
-		}
-		for entry := range stream.Stream(logsCtx, logOpts) {
-			ts, parseErr := time.Parse(time.RFC3339Nano, entry.Timestamp)
-			if parseErr != nil {
-				cancelLogs(fmt.Errorf("failed parsing timestamp %q: %w", entry.Timestamp, parseErr))
-
-				return
-			}
-			msg := fmt.Sprintf("%s %s", aurora.Faint(format.Time(ts)), entry.Message)
-			if buf != nil {
-				buf.Value = msg
-				buf = buf.Next()
-			} else {
-				fmt.Fprintln(md.io.ErrOut)
-			}
-			if strings.Contains(entry.Message, "Main child exited normally") {
-				return
-			}
-		}
-	}()
-
 	fmt.Fprintln(md.io.ErrOut, "Starting machine")
+	logOpts.VMID = releaseCmdMachine.Machine().ID
+	verbose := flag.GetBool(ctx, "verbose")
+	waitForLogs, stopLogs := md.streamReleaseCommandLogs(ctx, stream, logOpts, verbose)
+	defer stopLogs()
 
 	if recoveredStart == nil {
 		err = startReleaseCommandMachine(ctx, func(ctx context.Context) error {
-			return md.checkReleaseCommandStart(ctx, releaseCmdMachine.Machine(), releaseCmdMachine.Start(fly.WithoutHTTPRetries(ctx)))
-		}, md.waitTimeout)
+			_, startErr := md.flapsClient.Start(fly.WithoutHTTPRetries(ctx), md.app.Name, releaseCmdMachine.Machine().ID, releaseCmdMachine.Machine().LeaseNonce)
+
+			return md.checkReleaseCommandStart(ctx, releaseCmdMachine.Machine(), startErr)
+		}, md.waitTimeout, true)
 	} else {
 		err = recoveredStart(ctx)
+		releaseCmdMachine = md.releaseCommandMachine.GetMachines()[0]
 	}
 	exitCode := 0
-	if errors.Is(err, errVerifiedReleaseExit) {
+	var verifiedExit *verifiedReleaseExitError
+	if errors.As(err, &verifiedExit) {
+		exitCode = verifiedExit.exitCode
 		if err = md.waitForReleaseCommandDestroyed(ctx, releaseCmdMachine); err != nil {
 			return err
 		}
 	} else {
+		startTimedOut := errors.Is(err, errReleaseCommandStartTimedOut)
+		if startTimedOut {
+			err = nil
+		}
 		if err != nil {
-			fmt.Fprintf(md.io.ErrOut, "error starting %s_command machine: %v\n", commandType, err)
+			md.printReleaseLine(fmt.Sprintf("error starting %s_command machine: %v", commandType, err))
 
 			return
 		}
@@ -181,14 +178,18 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		if err != nil {
 			return fmt.Errorf("error finding the %s_command machine %s exit event: %w", commandType, releaseCmdMachine.Machine().ID, err)
 		}
-		exitCode, err = lastExitEvent.Request.GetExitCode()
+		if startTimedOut {
+			exitCode, err = md.explicitReleaseExitCode(ctx, releaseCmdMachine.Machine(), lastExitEvent.ID)
+		} else {
+			exitCode, err = lastExitEvent.Request.GetExitCode()
+		}
 		if err != nil {
 			return fmt.Errorf("error get %s_command machine %s exit code: %w", commandType, releaseCmdMachine.Machine().ID, err)
 		}
 	}
 
-	if flag.GetBool(ctx, "verbose") {
-		waitForLogs(md, logsCtx, stream, releaseCmdMachine.Machine().ID)
+	if verbose {
+		waitForLogs()
 	}
 
 	if exitCode != 0 {
@@ -200,14 +201,9 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		fmt.Fprintf(md.io.ErrOut, "Error release_command failed running on machine %s with exit code %s.\n",
 			md.colorize.Bold(releaseCmdMachine.Machine().ID), md.colorize.Red(strconv.Itoa(exitCode)))
 
-		if !flag.GetBool(ctx, "verbose") {
+		if !verbose {
 			fmt.Fprintf(md.io.ErrOut, "Checking logs: fetching the last 100 lines below:\n")
-			waitForLogs(md, logsCtx, stream, releaseCmdMachine.Machine().ID)
-			buf.Do(func(str any) {
-				if str != nil {
-					fmt.Fprintln(md.io.ErrOut, str)
-				}
-			})
+			waitForLogs()
 		}
 
 		return fmt.Errorf("machine %s exited with non-zero status of %d", releaseCmdMachine.Machine().ID, exitCode)
@@ -222,20 +218,87 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	return nil
 }
 
-// Wait up to 20 secs to be sure logs have been fully ingested, and log any errors.
-func waitForLogs(md *machineDeployment, ctx context.Context, stream logs.LogStream, id string) {
-	timer := time.NewTimer(20 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		if fly.IsNotAuthenticatedError(stream.Err()) {
-			fmt.Fprintf(md.io.ErrOut, "Warn: not authorized to retrieve app logs (this can happen when using deploy tokens). Use `fly logs -i %s` or open the monitoring dashboard to see them: https://fly.io/apps/%s/monitoring?region=&instance=%s\n", id, md.appConfig.AppName, id)
-		} else if stream.Err() != nil && !errors.Is(stream.Err(), context.Canceled) {
-			fmt.Fprintf(md.io.ErrOut, "error getting release command logs: %v\n", stream.Err())
-		}
-	case <-timer.C:
-		fmt.Fprintf(md.io.ErrOut, "timeout waiting for release command logs\n")
+func (md *machineDeployment) printReleaseLine(line string) {
+	md.releaseOutputMu.Lock()
+	defer md.releaseOutputMu.Unlock()
+	fmt.Fprintln(md.io.ErrOut, line)
+}
+
+// streamReleaseCommandLogs prints logs as they arrive in verbose mode. Otherwise
+// wait prints the last 100 lines on failure. Always call stop before returning.
+func (md *machineDeployment) streamReleaseCommandLogs(ctx context.Context, stream logs.LogStream, opts *logs.LogOptions, verbose bool) (wait, stop func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stopped := fmt.Errorf("release command log streaming stopped: %w", context.Canceled)
+	entries := stream.Stream(ctx, opts)
+	done := make(chan struct{})
+	var logErr error
+	var buf *ring.Ring
+	if !verbose {
+		buf = ring.New(100)
 	}
+	go func() {
+		defer close(done)
+		defer cancel(stopped)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case entry, ok := <-entries:
+				if !ok {
+					// Both producers set Err before closing the channel.
+					logErr = stream.Err()
+
+					return
+				}
+				ts, err := time.Parse(time.RFC3339Nano, entry.Timestamp)
+				if err != nil {
+					cancel(errors.New("failed parsing release command log timestamp"))
+
+					return
+				}
+				msg := fmt.Sprintf("%s %s", md.colorize.Gray(format.Time(ts)), entry.Message)
+				if verbose {
+					md.printReleaseLine(msg)
+				} else {
+					buf.Value = msg
+					buf = buf.Next()
+				}
+				if strings.Contains(entry.Message, "Main child exited normally") {
+					return
+				}
+			}
+		}
+	}()
+
+	// Cancellation alone doesn't mean the reader has finished writing.
+	stop = func() {
+		cancel(stopped)
+		<-done
+	}
+	wait = func() {
+		select {
+		case <-done:
+			if fly.IsNotAuthenticatedError(logErr) {
+				id := opts.VMID
+				fmt.Fprintf(md.io.ErrOut, "Warn: not authorized to retrieve app logs (this can happen when using deploy tokens). Use `fly logs -i %s` or open the monitoring dashboard to see them: https://fly.io/apps/%s/monitoring?region=&instance=%s\n", id, md.appConfig.AppName, id)
+			} else if logErr != nil && !errors.Is(logErr, context.Canceled) {
+				fmt.Fprintf(md.io.ErrOut, "error getting release command logs: %v\n", logErr)
+			}
+		case <-time.After(20 * time.Second):
+			stop()
+			fmt.Fprintln(md.io.ErrOut, "timeout waiting for release command logs")
+		}
+
+		if buf != nil {
+			buf.Do(func(str any) {
+				if str != nil {
+					fmt.Fprintln(md.io.ErrOut, str)
+				}
+			})
+		}
+	}
+
+	return wait, stop
 }
 
 // machineHostDedicationID resolves the host dedication ID from whichever machine
@@ -264,15 +327,53 @@ func (md *machineDeployment) createOrUpdateReleaseCmdMachine(ctx context.Context
 		mPool := pool.New().WithErrors().WithMaxGoroutines(4).WithContext(ctx)
 		for _, m := range md.releaseCommandMachine.GetMachines() {
 			mPool.Go(func(ctx context.Context) error {
-				return m.Destroy(ctx, true)
+				return md.destroyOldReleaseCommandMachine(ctx, m)
 			})
 		}
 		if err := mPool.Wait(); err != nil {
 			tracing.RecordError(ctx, span, err, "failed to destroy old release_command machine")
+
+			return nil, err
 		}
 	}
 
 	return md.createReleaseCommandMachine(ctx)
+}
+
+func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context, m machine.LeasableMachine) error {
+	waitCtx, cancel, _ := machine.ResolveWaitTimeoutContext(ctx, md.releaseCmdTimeout, true)
+	defer cancel()
+	delay := releaseCommandLeaseRetryDelay
+	retriedRateLimit := false
+	for {
+		err := m.Destroy(fly.WithoutHTTPRetries(waitCtx), true)
+		if err == nil || isReleaseCommandNotFound(err) {
+			return nil
+		}
+		// This attempt was refused before Destroy ran. Give the limiter
+		// at least a second to refill without shortening the lease backoff.
+		if !retriedRateLimit && isReleaseCommandCleanupRateLimit(err) {
+			retriedRateLimit = true
+			delay = max(delay, time.Second)
+		} else if !isReleaseCommandLeaseConflict(err) {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		delay = min(2*delay, 2*time.Second)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		// The timer can fire at the deadline before cancellation is delivered.
+		cause := context.Cause(waitCtx)
+		if deadline, ok := waitCtx.Deadline(); cause == nil && ok && time.Until(deadline) <= 0 {
+			cause = context.DeadlineExceeded
+		}
+		if cause != nil {
+			return fmt.Errorf("wait to clean up release_command machine %s: %w", m.Machine().ID, cause)
+		}
+	}
 }
 
 func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (func(context.Context) error, error) {
@@ -286,6 +387,9 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 
 	attempt := rand.Text()
 	launchInput.Config.Metadata[releaseCommandAttemptKey] = attempt
+	leaseDuration := md.releaseCommandLeaseDuration()
+	leaseTTL := min(leaseDuration, releaseCommandLaunchLeaseTimeout)
+	launchInput.LeaseTTL = max(1, int(leaseTTL.Seconds()))
 	// A failed response can arrive after create commits. Issue a single write
 	// so the attempt marker identifies only one create request.
 	releaseCmdMachine, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, *launchInput)
@@ -301,22 +405,39 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 				recoveredStart = func(ctx context.Context) error {
 					recoveryCtx, cancel := context.WithDeadline(ctx, deadline)
 					defer cancel()
-					return md.startRecoveredReleaseCommandMachine(recoveryCtx, candidate, attempt)
+					return md.startRecoveredReleaseCommandMachine(recoveryCtx, ctx, candidate, attempt)
 				}
 				releaseCmdMachine, err = candidate, nil
 			}
 		}
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to create release command machine")
-			return nil, fmt.Errorf("error creating a release_command machine: %w", err)
+			return nil, fmt.Errorf("error creating a release_command machine: %w%s", withRegionAdvice(ctx, err), releaseCommandMachineLimitHint(err, md.app.Name, md.groupsWithSpareMachines()))
 		}
 	}
 
 	statuslogger.Logf(ctx, "Created release_command machine %s", md.colorize.Bold(releaseCmdMachine.ID))
+	// Save the lease for cleanup even if image selection fails.
 	md.releaseCommandMachine = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, []*fly.Machine{releaseCmdMachine}, true)
+	if md.needsReleaseImagePin() {
+		// Without a build or explicit digest, this version selects the image
+		// for the seed command and app. Reject an unknown selection before Start.
+		d := releaseCmdMachine.ImageRef.Digest
+		if releaseCmdMachine.Config == nil || releaseCmdMachine.Config.Image != md.img || digest.Digest(d).Validate() != nil {
+			return nil, fmt.Errorf("cannot verify the release command image for %s, retry with an explicit digest", md.img)
+		}
+		md.imgPin = md.img + "@" + d
+	}
 	if recoveredStart != nil {
 		return recoveredStart, nil
 	}
+	if releaseCmdMachine.LeaseNonce == "" {
+		return nil, fmt.Errorf("missing lease for release_command machine %s", releaseCmdMachine.ID)
+	}
+	if err := md.releaseCommandMachine.GetMachines()[0].RefreshLease(fly.WithoutHTTPRetries(ctx), leaseDuration); err != nil {
+		return nil, fmt.Errorf("refresh lease for release_command machine %s: %w", releaseCmdMachine.ID, err)
+	}
+	md.releaseCommandMachine.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ctx), leaseDuration, md.releaseCommandLeaseRefreshDelay())
 
 	lm := md.releaseCommandMachine.GetMachines()[0]
 	if err := lm.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithJustCreated()); err != nil {
@@ -324,6 +445,29 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 	}
 
 	return nil, nil
+}
+
+// groupsWithSpareMachines lists, sorted, the process groups that run more
+// than one Machine.
+func (md *machineDeployment) groupsWithSpareMachines() []string {
+	if md.machineSet == nil {
+		return nil
+	}
+
+	counts := map[string]int{}
+	for _, lm := range md.machineSet.GetMachines() {
+		counts[lm.Machine().ProcessGroup()]++
+	}
+
+	var groups []string
+	for group, count := range counts {
+		if count > 1 {
+			groups = append(groups, group)
+		}
+	}
+	slices.Sort(groups)
+
+	return groups
 }
 
 func (md *machineDeployment) findReleaseCommandMachine(ctx context.Context, attempt string) *fly.Machine {
@@ -376,7 +520,7 @@ func (md *machineDeployment) findReleaseCommandMachine(ctx context.Context, atte
 	return nil
 }
 
-func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Context, candidate *fly.Machine, attempt string) error {
+func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx context.Context, candidate *fly.Machine, attempt string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -384,7 +528,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 	ttl := 120
 	// The lease endpoint treats an empty nonce as a new lease. Use the SDK's
 	// one-shot POST here because AcquireLease retries ambiguous responses.
-	lease, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(ctx), appName, candidate.ID, &ttl, "")
+	lease, err := md.acquireLeaseAfterLostLaunch(ctx, candidate.ID, ttl)
 	if err != nil {
 		return fmt.Errorf("acquire lease for recovered release_command machine %s: %w", candidate.ID, err)
 	}
@@ -415,7 +559,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 	leaseCtx, cancel := context.WithDeadline(ctx, time.Unix(lease.Data.ExpiresAt, 0).Add(-5*time.Second))
 	defer cancel()
 
-	return startReleaseCommandMachine(leaseCtx, func(ctx context.Context) error {
+	err = startReleaseCommandMachine(leaseCtx, func(ctx context.Context) error {
 		fresh, err := md.flapsClient.Get(ctx, appName, candidate.ID)
 		if err != nil {
 			return fmt.Errorf("check recovered release_command machine %s: %w", candidate.ID, err)
@@ -430,12 +574,14 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 			return err
 		}
 		resp, err := md.flapsClient.Start(fly.WithoutHTTPRetries(ctx), appName, candidate.ID, nonce)
-		releaseLease = err == nil || isReleaseCommandBuildNotReady(err)
+		releaseLease = isReleaseCommandBuildNotReady(err)
 		if err != nil {
 			err = md.checkReleaseCommandStart(ctx, candidate, err)
-			if errors.Is(err, errVerifiedReleaseExit) {
+			var verifiedExit *verifiedReleaseExitError
+			if errors.As(err, &verifiedExit) {
 				releaseLease = true
 			}
+
 			return err
 		}
 		if resp == nil || resp.PreviousState != fly.MachineStateStopped {
@@ -443,7 +589,84 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 		}
 
 		return nil
-	}, md.waitTimeout)
+	}, md.waitTimeout, false)
+	if err == nil || errors.Is(err, errReleaseCommandStartTimedOut) {
+		releaseLease = false
+		owned := *candidate
+		owned.LeaseNonce = nonce
+		owner := machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, appName, &owned, true, time.Unix(lease.Data.ExpiresAt, 0))
+		delay := md.releaseCommandLeaseRefreshDelay()
+		if refreshErr := owner.RefreshLease(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration()); refreshErr != nil {
+			if isReleaseCommandNotFound(refreshErr) {
+				// A fast command can auto-destroy before renewal. Verify its exit normally.
+				return err
+			}
+
+			if isReleaseCommandLeaseConflict(refreshErr) || ownerCtx.Err() != nil {
+				return fmt.Errorf("refresh recovered release_command machine lease: %w", refreshErr)
+			}
+			md.printReleaseLine(fmt.Sprintf("Warning: could not refresh the lease for release_command machine %s: %v. Retrying in the background.", candidate.ID, refreshErr))
+			// Only the original recovery lease is confirmed. Retry promptly even for a long configured TTL.
+			delay = min(delay, time.Second)
+		}
+		md.releaseCommandMachine = machine.NewMachineSetFromLeasableMachines(owner)
+		md.releaseCommandMachine.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration(), delay)
+	}
+
+	return err
+}
+
+func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
+	delay := md.leaseDelayBetween
+	if delay <= 0 {
+		delay = deploymentLeaseRefreshDelay(md.releaseCommandLeaseDuration())
+	}
+
+	return delay
+}
+
+func (md *machineDeployment) releaseCommandLeaseDuration() time.Duration {
+	if md.leaseTimeout > 0 {
+		return md.leaseTimeout
+	}
+
+	return DefaultLeaseTtl
+}
+
+func (md *machineDeployment) acquireLeaseAfterLostLaunch(ctx context.Context, machineID string, ttl int) (*fly.MachineLease, error) {
+	for {
+		lease, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(ctx), md.app.Name, machineID, &ttl, "")
+		if !isReleaseCommandLeaseConflict(err) {
+			return lease, err
+		}
+		timer := time.NewTimer(releaseCommandLeaseRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, context.Cause(ctx)
+		case <-timer.C:
+		}
+	}
+}
+
+func isReleaseCommandCleanupRateLimit(err error) bool {
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusTooManyRequests &&
+		apiErr.Error() == "resource_exhausted: rate limit exceeded"
+}
+
+func isReleaseCommandLeaseConflict(err error) bool {
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
+		strings.Contains(apiErr.Error(), "lease currently held")
+}
+
+func isReleaseCommandNotFound(err error) bool {
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound
 }
 
 func (md *machineDeployment) isUnstartedReleaseCommandMachine(candidate, fresh *fly.Machine, attempt string) bool {
@@ -459,6 +682,10 @@ func (md *machineDeployment) matchesReleaseCommandConfig(cfg *fly.MachineConfig,
 		cfg.ProcessGroup() == fly.MachineProcessGroupFlyAppReleaseCommand
 }
 
+func (md *machineDeployment) needsReleaseImagePin() bool {
+	return !md.restartOnly && md.imgPin == "" && md.img != "" && !strings.Contains(md.img, "@")
+}
+
 func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Machine) (*fly.LaunchMachineInput, error) {
 	if origMachineRaw == nil {
 		origMachineRaw = &fly.Machine{
@@ -469,6 +696,9 @@ func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Ma
 	// if it can't split the command and we test that at initialization
 	mConfig, _ := md.appConfig.ToReleaseMachineConfig()
 	mConfig.Image = md.img
+	if err := md.updateContainerImage(mConfig); err != nil {
+		return nil, err
+	}
 	if mConfig.Guest == nil {
 		mConfig.Guest = md.inferReleaseCommandGuest()
 	}
@@ -484,6 +714,7 @@ func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Ma
 	}
 
 	return &fly.LaunchMachineInput{
+		ImagePins:         md.imagePins(mConfig),
 		Config:            mConfig,
 		Region:            origMachineRaw.Region,
 		SkipLaunch:        true,
@@ -523,9 +754,9 @@ func (md *machineDeployment) inferReleaseCommandGuest() *fly.MachineGuest {
 	return helpers.Clone(desiredGuest)
 }
 
-// A skip-launch build can report stopped before its final writes finish. flyd
-// waits briefly, then explicitly refuses Start so the caller can retry safely.
-func startReleaseCommandMachine(ctx context.Context, start func(context.Context) error, timeout time.Duration) error {
+// Retry only Start responses that prove the request did not launch the guest.
+// flyd uses these while a build finishes or after a failed migration attempt.
+func startReleaseCommandMachine(ctx context.Context, start func(context.Context) error, timeout time.Duration, retryMigrationFailure bool) error {
 	// Match Machine.WaitForState: zero uses a bounded two-minute fallback.
 	if timeout == 0 {
 		timeout = 2 * time.Minute
@@ -533,13 +764,16 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 	retryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var lastRefusal error
+	var (
+		lastRefusal             error
+		retriedMigrationFailure bool
+	)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if lastRefusal != nil && retryCtx.Err() != nil {
-			return fmt.Errorf("machine build still not ready after %s (--wait-timeout): %w", timeout, lastRefusal)
+			return fmt.Errorf("machine still unavailable after %s (--wait-timeout): %w", timeout, lastRefusal)
 		}
 		// Bound further attempts, not an accepted Start. The caller still owns cancellation.
 		err := start(ctx)
@@ -549,7 +783,11 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !isReleaseCommandBuildNotReady(err) {
+		switch {
+		case isReleaseCommandBuildNotReady(err):
+		case retryMigrationFailure && isReleaseCommandStartMigrationFailed(err) && !retriedMigrationFailure:
+			retriedMigrationFailure = true
+		default:
 			return err
 		}
 		lastRefusal = err
@@ -565,8 +803,16 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 
 func isReleaseCommandBuildNotReady(err error) bool {
 	var flapsErr *flaps.FlapsError
-	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
+	return errors.As(err, &flapsErr) &&
+		flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
 		flapsErr.Error() == "failed_precondition: machine build not ready, retry the start request"
+}
+
+func isReleaseCommandStartMigrationFailed(err error) bool {
+	var flapsErr *flaps.FlapsError
+	return errors.As(err, &flapsErr) &&
+		flapsErr.ResponseStatusCode == http.StatusConflict &&
+		flapsErr.Error() == "aborted: machine can't start at the moment"
 }
 
 func (md *machineDeployment) waitForReleaseCommandToFinish(ctx context.Context, releaseCmdMachine machine.LeasableMachine) error {
@@ -592,13 +838,20 @@ func (md *machineDeployment) waitForReleaseCommandDestroyed(ctx context.Context,
 
 		return fmt.Errorf("error waiting for release_command machine %s to finish running: %w", releaseCmdMachine.Machine().ID, err)
 	}
-	md.releaseCommandMachine.RemoveMachines(ctx, []machine.LeasableMachine{releaseCmdMachine})
+	md.releaseCommandMachine.RemoveMachines(fly.WithoutHTTPRetries(ctx), []machine.LeasableMachine{releaseCmdMachine})
 
 	return nil
 }
 
 func hasOnlyCreationEvents(events []*fly.MachineEvent) bool {
 	expected := [][2]string{{"update", "stopped"}, {"launch", "created"}, {"launch", "pending"}}
+	if len(events) == 4 {
+		// flyd can promote the pending launch before reporting it created.
+		expected = [][2]string{{"update", "stopped"}, {"launch", "created"}, {"promote", "pending"}, {"launch", "pending"}}
+		if events[2] == nil || events[2].Source != "flyd" {
+			return false
+		}
+	}
 	if len(events) < 2 || len(events) > len(expected) {
 		return false
 	}

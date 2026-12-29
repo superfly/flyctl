@@ -114,7 +114,7 @@ primary_region = "%s"
 	ml := f.WaitForMachineCount(appName, 1)
 
 	// Extend the volume because if not found, scaling will default to 1GB.
-	f.Fly("volume extend %s --size 4 --app %s", ml[0].Config.Mounts[0].Volume, appName)
+	f.Fly("volume extend %s --size 2 --app %s", ml[0].Config.Mounts[0].Volume, appName)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		result := f.Collect(c).FlyAllowExitFailure("volume show %s --app %s --json", ml[0].Config.Mounts[0].Volume, appName)
 		if !assert.Zero(c, result.ExitCode(), result.StdErrString()) {
@@ -123,8 +123,8 @@ primary_region = "%s"
 
 		var volume fly.Volume
 		result.StdOutJSON(&volume)
-		assert.Equal(c, 4, volume.SizeGb)
-	}, time.Minute, 2*time.Second, "volume %s never reached 4 GB", ml[0].Config.Mounts[0].Volume)
+		assert.Equal(c, 2, volume.SizeGb)
+	}, time.Minute, 2*time.Second, "volume %s never reached 2 GB", ml[0].Config.Mounts[0].Volume)
 
 	f.Fly("scale count -y 2")
 	f.WaitForMachineCount(appName, 2)
@@ -141,7 +141,8 @@ primary_region = "%s"
 	f.WaitForMachineCount(appName, 2)
 
 	vl := f.VolumeList(appName)
+	require.NotEmpty(f, vl)
 	for _, v := range vl {
-		require.Equal(f, v.SizeGb, 4)
+		require.Equal(f, 2, v.SizeGb)
 	}
 }

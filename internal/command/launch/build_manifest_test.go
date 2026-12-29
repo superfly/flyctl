@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -38,10 +40,13 @@ type manifestEnv struct {
 	region string
 	// noCapacity makes placements find no region with room for the app.
 	noCapacity bool
+	// rejectedRegions lists regions that placements rejects.
+	rejectedRegions []string
 	// config is a fly.toml already loaded from the source directory.
 	config *appconfig.Config
 	// mpgEnabled is what the Managed Postgres feature flag says.
-	mpgEnabled bool
+	mpgEnabled   bool
+	mpgFlagReads int
 
 	// placements records each placements request.
 	placements []flaps.GetPlacementsRequest
@@ -101,7 +106,11 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 	unsetCIEnv(t)
 
 	prev := managedPostgresEnabled
-	managedPostgresEnabled = func() (bool, error) { return e.mpgEnabled, nil }
+	managedPostgresEnabled = func() (bool, error) {
+		e.mpgFlagReads++
+
+		return e.mpgEnabled, nil
+	}
 	t.Cleanup(func() { managedPostgresEnabled = prev })
 
 	ios, _, out, errOut := iostreams.Test()
@@ -132,6 +141,9 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 		},
 		GetPlacementsFunc: func(_ context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error) {
 			e.placements = append(e.placements, *req)
+			if slices.Contains(e.rejectedRegions, req.Region) {
+				return nil, errors.New("failed to get placements: invalid region")
+			}
 			if e.noCapacity {
 				return nil, nil
 			}
@@ -145,7 +157,7 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 		CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
 			e.created = append(e.created, req)
 
-			return &flaps.App{Name: req.Name, Organization: flaps.AppOrganizationInfo{Slug: req.Org}}, nil
+			return &flaps.App{Name: req.Name, Organization: flaps.AppOrganizationInfo{Slug: e.org.RawSlug}}, nil
 		},
 		WaitForAppFunc: func(context.Context, string) error { return nil },
 		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
@@ -263,6 +275,42 @@ func TestBuildManifestFromSource(t *testing.T) {
 	}
 }
 
+func TestBuildManifestPythonPlatform(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		requirements string
+		wantFamily   string
+		wantPort     int
+		wantTigris   bool
+	}{
+		{"Windows-only framework", "fastapi[standard]\nflask!=3.0.1; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Windows-only Flask with app.py", "fastapi[standard]\nFlask==3.0.1; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Windows-only storage", "flask==3.0.0\nboto3!=1.34.0; sys_platform == 'win32'", "Flask", 8080, false},
+		{"Linux storage", "flask==3.0.0\nboto3!=1.34.0; sys_platform == 'linux'", "Flask", 8080, true},
+		{"Django with Windows-only storage", "Django==5.0\nboto3; sys_platform == 'win32'", "Django", 8000, false},
+		{"Django with Linux storage", "Django==5.0\nboto3; sys_platform == 'linux'", "Django", 8000, true},
+		{"Windows-only Django", "fastapi[standard]\nDjango; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Django add-on with Windows-only Django", "fastapi[standard]\ndjango-environ\nDjango; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Django with storage type stubs", "Django\nboto3-stubs[s3]\nboto3; sys_platform == 'win32'", "Django", 8000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"requirements.txt": tc.requirements + "\n",
+				"app.py":           "",
+			}
+			res, err := newManifestEnv().buildManifestFrom(t, "my-app", files, "--yes")
+			require.NoError(t, err)
+
+			p := res.manifest.Plan
+			assert.Equal(t, tc.wantFamily, p.ScannerFamily)
+			assert.Equal(t, tc.wantPort, p.HttpServicePort)
+			require.NotNil(t, res.cache.sourceInfo)
+			assert.False(t, res.cache.sourceInfo.SkipDeploy)
+			assert.Equal(t, tc.wantTigris, p.ObjectStorage.TigrisObjectStorage != nil)
+		})
+	}
+}
+
 func TestBuildManifestOptOutFlags(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -273,6 +321,9 @@ func TestBuildManifestOptOutFlags(t *testing.T) {
 	}{
 		{name: "none", wantDB: true, wantRedis: true, wantTigris: true},
 		{name: "--no-db", args: []string{"--no-db"}, wantRedis: true, wantTigris: true},
+		{name: "--db=false", args: []string{"--db=false"}, wantRedis: true, wantTigris: true},
+		{name: "--db=no", args: []string{"--db=no"}, wantRedis: true, wantTigris: true},
+		{name: "--db=0", args: []string{"--db=0"}, wantRedis: true, wantTigris: true},
 		{name: "--no-redis", args: []string{"--no-redis"}, wantDB: true, wantTigris: true},
 		{name: "--no-object-storage", args: []string{"--no-object-storage"}, wantDB: true, wantRedis: true},
 		{name: "all three", args: []string{"--no-db", "--no-redis", "--no-object-storage"}},
@@ -295,6 +346,76 @@ func TestBuildManifestOptOutFlags(t *testing.T) {
 	}
 }
 
+// A blank app has no scanner result, but --db still requests Postgres.
+func TestBuildManifestBlankAppPostgres(t *testing.T) {
+	t.Run("managed", func(t *testing.T) {
+		env := newManifestEnv()
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=mpg")
+		require.NoError(t, err)
+		assert.Zero(t, env.mpgFlagReads)
+		require.Nil(t, res.cache.sourceInfo)
+
+		pg := res.manifest.Plan.Postgres
+		require.NotNil(t, pg.ManagedPostgres)
+		assert.Equal(t, "ord", pg.ManagedPostgres.Region)
+		assert.Nil(t, pg.FlyPostgres)
+		assert.Equal(t, "forced by --db flag", res.manifest.PlanSource.postgresSource)
+	})
+
+	t.Run("unmanaged", func(t *testing.T) {
+		env := newManifestEnv()
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=upg")
+		require.NoError(t, err)
+		assert.Zero(t, env.mpgFlagReads)
+
+		pg := res.manifest.Plan.Postgres
+		require.NotNil(t, pg.FlyPostgres)
+		assert.Equal(t, "my-app-db", pg.FlyPostgres.AppName)
+		assert.Nil(t, pg.ManagedPostgres)
+	})
+
+	t.Run("default", func(t *testing.T) {
+		env := newManifestEnv()
+		env.mpgEnabled = true
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db")
+		require.NoError(t, err)
+		assert.Equal(t, 1, env.mpgFlagReads)
+		assert.NotNil(t, res.manifest.Plan.Postgres.FlyPostgres)
+		assert.Contains(t, res.errOut, "non-interactive launch defaults to Unmanaged Postgres")
+	})
+
+	for _, args := range [][]string{{"--no-deploy"}, {"--no-deploy", "--db=false"}} {
+		res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil, args...)
+		require.NoError(t, err)
+
+		assert.Nil(t, res.manifest.Plan.Postgres.Provider(), "args: %v", args)
+		assert.Equal(t, "not requested", res.manifest.PlanSource.postgresSource)
+	}
+}
+
+func TestForcedManagedPostgresRegionFailure(t *testing.T) {
+	lookupErr := errors.New("region lookup failed")
+	for _, errRegions := range []error{nil, lookupErr} {
+		ctx, _, _ := newManifestEnv().launchContext(t, t.TempDir(), "--db=mpg", "-y")
+		ios := iostreams.FromContext(ctx)
+		ios.SetStdinTTY(true)
+		ios.SetStdoutTTY(true)
+		ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+			GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+				return &flaps.RegionData{}, errRegions
+			},
+		})
+
+		pg, err := plan.DefaultPostgres(ctx, &plan.LaunchPlan{OrgSlug: "personal", RegionCode: "ord"}, true)
+		assert.Nil(t, pg.Provider())
+		if errRegions != nil {
+			assert.ErrorIs(t, err, lookupErr)
+		} else {
+			assert.ErrorContains(t, err, "no regions")
+		}
+	}
+}
+
 func TestBuildManifestDbFlag(t *testing.T) {
 	t.Run("forces postgres for an app that doesn't ask for it", func(t *testing.T) {
 		res, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db=upg")
@@ -302,6 +423,23 @@ func TestBuildManifestDbFlag(t *testing.T) {
 
 		assert.NotNil(t, res.manifest.Plan.Postgres.FlyPostgres)
 		assert.Equal(t, "forced by --db flag", res.manifest.PlanSource.postgresSource)
+	})
+
+	// --db=false, --db=no and --db=0 mean "no database", like --no-db. Only a
+	// non-empty normalized value may force Postgres (#5556).
+	for _, value := range []string{"false", "no", "0"} {
+		t.Run("--db="+value+" doesn't force postgres", func(t *testing.T) {
+			res, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db="+value)
+			require.NoError(t, err)
+
+			assert.Nil(t, res.manifest.Plan.Postgres.Provider())
+			assert.Equal(t, "not requested", res.manifest.PlanSource.postgresSource)
+		})
+	}
+
+	t.Run("an unrecognized --db value fails", func(t *testing.T) {
+		_, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db=bogus")
+		assert.ErrorContains(t, err, "invalid value")
 	})
 }
 
@@ -424,7 +562,7 @@ func TestBuildManifestRegion(t *testing.T) {
 	}{
 		{name: "nearest", wantAsked: "any", wantRegion: "ord", wantSource: "this is the fastest region for you"},
 		{name: "--region", args: []string{"--region", "lhr"}, wantAsked: "lhr", wantRegion: "lhr", wantSource: "specified on the command line"},
-		{name: "retired --region is replaced", args: []string{"--region", "atl"}, wantAsked: "dfw", wantRegion: "dfw", wantSource: "specified on the command line; atl is retired"},
+		{name: "retired --region is replaced", args: []string{"--region", "atl"}, wantAsked: "iad", wantRegion: "iad", wantSource: "specified on the command line; atl is retired"},
 		{
 			name:      "fly.toml primary_region",
 			args:      []string{"--copy-config"},
@@ -487,6 +625,17 @@ func (e *manifestEnv) buildManifestWithFlyToml(t *testing.T, files map[string]st
 	e.config = cfg
 
 	return e.buildManifestIn(t, dir, args...)
+}
+
+func TestBuildManifestFileOverride(t *testing.T) {
+	const conf = `app = "my-app"
+machine_config = '{"files":[{"guest_path":"/config","local_path":"../outside"}]}'`
+	res, err := newManifestEnv().buildManifestWithFlyToml(t, dockerfileApp, conf, "--copy-config", "--no-deploy", "--file-local", "/config=external")
+	require.NoError(t, err)
+	state, err := stateFromManifest(res.ctx, *res.manifest, res.cache, &recoverableErrorBuilder{})
+	require.NoError(t, err)
+	_, err = state.PlanSummary(res.ctx)
+	require.NoError(t, err)
 }
 
 func TestBuildManifestCompute(t *testing.T) {
@@ -664,7 +813,7 @@ func TestBuildManifestNothingToBuild(t *testing.T) {
 // source, which has to still be the same kind of app.
 func TestManifestRoundTrip(t *testing.T) {
 	env := newManifestEnv()
-	res, err := env.buildManifestFrom(t, "my-app", djangoApp)
+	res, err := env.buildManifestFrom(t, "my-app", djangoApp, "--internal-port", "8080")
 	require.NoError(t, err)
 
 	var buf bytes.Buffer
@@ -689,7 +838,12 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 
 	t.Run("same source", func(t *testing.T) {
-		state, err := stateFromManifest(newCtx(t, res.dir), loaded, nil, &recoverableErrorBuilder{})
+		cache := &planBuildCache{
+			appConfig:        loaded.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		state, err := stateFromManifest(newCtx(t, res.dir), loaded, cache, &recoverableErrorBuilder{})
 		require.NoError(t, err)
 
 		assert.Equal(t, "Django", state.sourceInfo.Family)
@@ -697,12 +851,72 @@ func TestManifestRoundTrip(t *testing.T) {
 		assert.Equal(t, filepath.Join(res.dir, "fly.toml"), state.configPath)
 	})
 
+	t.Run("saved port survives generate rescan", func(t *testing.T) {
+		ctx := context.WithValue(newCtx(t, res.dir), plan.PlanStepKey, "generate")
+		state, err := stateFromManifest(ctx, loaded, nil, &recoverableErrorBuilder{})
+		require.NoError(t, err)
+
+		assert.Equal(t, 8080, state.sourceInfo.Port)
+		assert.Equal(t, "8080", state.sourceInfo.Env["PORT"])
+		var dockerfile string
+		for _, file := range state.sourceInfo.Files {
+			if file.Path == "Dockerfile" {
+				dockerfile = string(file.Contents)
+				break
+			}
+		}
+		require.NotEmpty(t, dockerfile)
+		assert.Contains(t, dockerfile, "EXPOSE 8080")
+		assert.Contains(t, dockerfile, "0.0.0.0:8080")
+	})
+
 	t.Run("source changed to another kind of app", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "my-app")
 		writeFiles(t, dir, goApp)
 		t.Chdir(dir)
 
-		_, err := stateFromManifest(newCtx(t, dir), loaded, nil, &recoverableErrorBuilder{})
+		cache := &planBuildCache{
+			appConfig:        loaded.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		_, err := stateFromManifest(newCtx(t, dir), loaded, cache, &recoverableErrorBuilder{})
 		assert.ErrorContains(t, err, "launch manifest was created for a Django app, but this is a Go app")
 	})
+
+	t.Run("manifest without scanner family keeps nil source info", func(t *testing.T) {
+		withoutScanner := loaded
+		withoutScanner.Plan.ScannerFamily = ""
+		cache := &planBuildCache{
+			appConfig:        withoutScanner.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		state, err := stateFromManifest(newCtx(t, res.dir), withoutScanner, cache, &recoverableErrorBuilder{})
+		require.NoError(t, err)
+		assert.Nil(t, state.sourceInfo)
+	})
+
+	for _, step := range []string{"create", "postgres", "redis", "tigris"} {
+		t.Run(step+" step does not rescan", func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "empty")
+			require.NoError(t, os.MkdirAll(dir, 0o755))
+			ctx := context.WithValue(newCtx(t, dir), plan.PlanStepKey, step)
+
+			for name, cache := range map[string]*planBuildCache{
+				"with cache": {
+					appConfig:        loaded.Config,
+					appNameValidated: true,
+					warnedNoCcHa:     true,
+				},
+				"without cache": nil,
+			} {
+				t.Run(name, func(t *testing.T) {
+					state, err := stateFromManifest(ctx, loaded, cache, &recoverableErrorBuilder{})
+					require.NoError(t, err)
+					assert.Nil(t, state.sourceInfo)
+				})
+			}
+		})
+	}
 }

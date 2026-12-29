@@ -3,6 +3,8 @@ package ssh
 import (
 	"context"
 	"errors"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"net/http"
 	"testing"
 
@@ -18,20 +20,26 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// Ensure the terminal confirmation is distinct from retried rate limits and stale summary data.
 func TestSelectMachineAfterListRateLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name, message                 string
 		selectFlag                    bool
 		currentInstance, currentState string
 		cached, staleNegative         bool
+		getRateLimits, getStatus      int
 		wantSummary, wantSuccess      bool
+		wantGets                      int
 	}{
-		{name: "single-region response", message: "rate limited", currentInstance: "first", wantSummary: true, wantSuccess: true},
-		{name: "fanout response", message: "resource_exhausted: rate limit exceeded", currentInstance: "first", wantSummary: true, wantSuccess: true},
+		{name: "single-region response", message: "rate limited", currentInstance: "first", wantSummary: true, wantSuccess: true, wantGets: 1},
+		{name: "fanout response", message: "resource_exhausted: rate limit exceeded", currentInstance: "first", wantSummary: true, wantSuccess: true, wantGets: 1},
+		{name: "confirmation rate limited once", message: "rate limited", currentInstance: "first", getRateLimits: 1, wantSummary: true, wantSuccess: true, wantGets: 2},
+		{name: "confirmation remains rate limited", message: "rate limited", currentInstance: "first", getRateLimits: 3, wantSummary: true, wantGets: 3},
+		{name: "confirmation server error", message: "rate limited", currentInstance: "first", getStatus: http.StatusInternalServerError, wantSummary: true, wantGets: 1},
 		{name: "cached row is stopped", message: "rate limited", staleNegative: true, wantSummary: true},
-		{name: "stopped after summary", message: "rate limited", currentInstance: "first", currentState: "stopped", wantSummary: true},
-		{name: "replacement", message: "rate limited", currentInstance: "replacement", wantSummary: true},
-		{name: "unreachable host with cached config", message: "rate limited", currentInstance: "first", cached: true, wantSummary: true},
+		{name: "stopped after summary", message: "rate limited", currentInstance: "first", currentState: "stopped", wantSummary: true, wantGets: 1},
+		{name: "replacement", message: "rate limited", currentInstance: "replacement", wantSummary: true, wantGets: 1},
+		{name: "unreachable host with cached config", message: "rate limited", currentInstance: "first", cached: true, wantSummary: true, wantGets: 1},
 		{name: "interactive picker", message: "rate limited", selectFlag: true},
 		{name: "other throttle", message: "too many requests"},
 	} {
@@ -77,17 +85,47 @@ func TestSelectMachineAfterListRateLimit(t *testing.T) {
 					gets++
 					require.Equal(t, "demo", app)
 					require.Equal(t, row.ID, id)
+					if gets <= tc.getRateLimits {
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusTooManyRequests, OriginalError: errors.New("rate limited")}
+					}
+					if tc.getStatus != 0 {
+						return nil, &flaps.FlapsError{ResponseStatusCode: tc.getStatus, OriginalError: errors.New("server error")}
+					}
+
 					return &current, nil
 				},
 			}
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "select_machine")
 			got, err := selectMachine(flapsutil.NewContextWithClient(ctx, client), &flaps.App{Name: "demo"})
+			span.End()
+			attrs := map[string]any{}
+			for _, a := range recorder.Ended()[0].Attributes() {
+				attrs[string(a.Key)] = a.Value.AsInterface()
+			}
+			want := map[string]any{}
+			if gets > 0 {
+				want["ssh.machine_lookup.confirmation_attempts"] = int64(gets)
+				switch {
+				case tc.getRateLimits == 3:
+					want["ssh.machine_lookup.result"] = "confirmation_error"
+					want["ssh.machine_lookup.http_status_code"] = int64(429)
+				case tc.getStatus != 0:
+					want["ssh.machine_lookup.result"] = "confirmation_error"
+					want["ssh.machine_lookup.http_status_code"] = int64(tc.getStatus)
+				case !tc.wantSuccess:
+					want["ssh.machine_lookup.result"] = "summary_mismatch"
+				}
+			}
+			require.Equal(t, want, attrs)
 			if tc.wantSummary {
 				require.Equal(t, 1, summaries)
 				if tc.staleNegative {
 					require.Zero(t, gets)
 					require.ErrorContains(t, err, tc.message)
 				} else {
-					require.Equal(t, 1, gets)
+					require.Equal(t, tc.wantGets, gets)
 				}
 			} else {
 				require.Zero(t, summaries)
@@ -102,6 +140,23 @@ func TestSelectMachineAfterListRateLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetMachineAfterRateLimitStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	gets := 0
+	client := &mock.FlapsClient{
+		GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+			gets++
+			cancel()
+			return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusTooManyRequests, OriginalError: errors.New("rate limited")}
+		},
+	}
+
+	got, err := getMachineAfterRateLimit(ctx, client, "demo", "target")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
+	require.Equal(t, 1, gets)
 }
 
 func TestSummarySelectionPreservesConfirmedAppMismatch(t *testing.T) {
@@ -124,4 +179,41 @@ func TestSummarySelectionPreservesConfirmedAppMismatch(t *testing.T) {
 	require.Nil(t, got)
 	require.ErrorContains(t, err, "belongs to app other-app")
 	require.Equal(t, tracing.WorkflowErrorSSHMachineAppMismatch, tracing.WorkflowErrorCodeFor(err))
+}
+
+// Ensure cancellation survives both summary-list selection and live confirmation
+// after rate limiting; the earlier 429 cannot replace the returned cause.
+func TestSummarySelectionPreservesCancellation(t *testing.T) {
+	for _, where := range []string{"summary list", "target lookup", "confirmation"} {
+		t.Run(where, func(t *testing.T) {
+			flags := pflag.NewFlagSet("ssh", pflag.ContinueOnError)
+			flags.String("machine", "target", "")
+			flags.String("region", "", "")
+			flags.String("process-group", "", "")
+			flags.Bool("select", false, "")
+			streams, _, _, _ := iostreams.Test()
+			ctx := flag.NewContext(iostreams.NewContext(t.Context(), streams), flags)
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GetMachineFunc: func(context.Context, string) (*fly.GqlMachine, error) { return nil, context.Canceled }})
+			client := &mock.FlapsClient{
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+					return nil, &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: errors.New("rate limited")}
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					if where == "summary list" {
+						return nil, context.Canceled
+					}
+					if where == "target lookup" {
+						return nil, nil
+					}
+
+					return []*fly.Machine{{ID: "target", InstanceID: "current", State: "started", IncompleteConfig: &fly.MachineConfig{}}}, nil
+				},
+				GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return nil, context.Canceled },
+			}
+			got, err := selectMachine(flapsutil.NewContextWithClient(ctx, client), &flaps.App{Name: "demo"})
+			require.Nil(t, got)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, tracing.WorkflowErrorCanceled, tracing.WorkflowErrorCodeFor(err))
+		})
+	}
 }

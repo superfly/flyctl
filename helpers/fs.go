@@ -56,7 +56,7 @@ func MkdirAll(pathname string) error {
 // flyctl) and exposes the new contents through any open handle at the old
 // mode.
 func WriteFileAtomically(path string, data []byte, perm os.FileMode) (err error) {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	f, err := createAtomicTemp(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
 		return err
 	}

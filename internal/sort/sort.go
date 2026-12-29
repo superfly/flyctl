@@ -22,8 +22,10 @@ func OrganizationsByTypeAndName(orgs []uiex.Organization) {
 // RegionsByNameAndCode sorts regions by their name and code.
 func RegionsByNameAndCode(regions []fly.Region) {
 	sort.Slice(regions, func(i, j int) bool {
-		return regions[i].Name < regions[j].Name &&
-			regions[i].Code < regions[j].Code
+		if regions[i].Name != regions[j].Name {
+			return regions[i].Name < regions[j].Name
+		}
+		return regions[i].Code < regions[j].Code
 	})
 }
 

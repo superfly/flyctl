@@ -1,0 +1,133 @@
+name: Preflight shards
+
+on:
+  workflow_call:
+    inputs:
+      region:
+        type: string
+      isolated:
+        type: boolean
+        default: false
+
+# Keep the app-heavy suite in the existing shared queue. The separate
+# low-volume jobs serialize by test below, including on manual runs.
+concurrency:
+  group: >-
+    Build-${{ inputs.isolated && format('isolated-{0}', github.run_id) ||
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.run_id ||
+      'refs/heads/master' }}
+  queue: max
+
+jobs:
+  preflight-tests:
+    name: "preflight-tests (${{ matrix.group }})"
+    if: ${{ github.repository == 'superfly/flyctl' }}
+    runs-on: ubuntu-latest
+    # Short-mode Flex and fork PRs do not create live resources.
+    concurrency:
+      group: >-
+        ${{ inputs.isolated && !(github.event_name == 'pull_request' &&
+            (github.event.pull_request.head.repo.full_name != github.repository || matrix.group == 'postgres-flex-failover'))
+            && format('preflight-{0}', matrix.group) || format('preflight-{0}-{1}', github.run_id, matrix.group) }}
+      queue: max
+    strategy:
+      fail-fast: false
+      matrix:
+        # Preserve the original region rotation across both matrices.
+        include: >-
+          ${{ fromJSON(inputs.isolated && '[
+            {"group":"scale","offset":11},
+            {"group":"postgres","offset":16},
+            {"group":"postgres-flex-failover","offset":17}
+          ]' || '[
+            {"group":"apps","offset":0},
+            {"group":"deploy","offset":1},
+            {"group":"deploy-builds","offset":2},
+            {"group":"deploy-tokens","offset":3},
+            {"group":"deploy-wireguard-mode","offset":4},
+            {"group":"deploy-detach","offset":5},
+            {"group":"deploy-fixtures","offset":6},
+            {"group":"deploy-machine-checks","offset":7},
+            {"group":"bluegreen","offset":8},
+            {"group":"launch","offset":9},
+            {"group":"launch-builds","offset":10},
+            {"group":"volume","offset":12},
+            {"group":"console","offset":13},
+            {"group":"logs","offset":14},
+            {"group":"machine","offset":15},
+            {"group":"tokens","offset":18},
+            {"group":"wireguard","offset":19},
+            {"group":"sprites","offset":20},
+            {"group":"misc","offset":21},
+            {"group":"harness","offset":22},
+            {"group":"apps-process-groups","offset":23},
+            {"group":"sprites-2","offset":24}
+          ]') }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7
+        if: matrix.group == 'harness' || github.event_name == 'workflow_dispatch'
+        with:
+          go-version-file: 'go.mod'
+          check-latest: true
+      - name: Get go version
+        id: go-version
+        if: matrix.group == 'harness' || github.event_name == 'workflow_dispatch'
+        run: echo "name=version::$(go env GOVERSION)" >> $GITHUB_OUTPUT
+      - name: Set FLY_PREFLIGHT_TEST_APP_PREFIX
+        run: |
+          echo "FLY_PREFLIGHT_TEST_APP_PREFIX=gha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      # Called workflows use binaries built once for every matrix shard.
+      - uses: actions/download-artifact@v8
+        id: download-preflight-binaries
+        with:
+          name: preflight-binaries
+          path: master-build
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+      # workflow_dispatch has no producer job, so build its binaries here.
+      - run: |
+          mkdir -p master-build
+          go build -o master-build/flyctl .
+          go test -c -tags=integration -o master-build/preflight.test ./test/preflight
+        if: github.event_name == 'workflow_dispatch' && steps.download-preflight-binaries.outcome == 'failure'
+      - name: Run preflight tests
+        id: preflight
+        # Fork pull requests cannot access the credentials needed by live tests.
+        # Keep running the offline harness tests for those contributions.
+        if: ${{ matrix.group == 'harness' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          # Use user token if available (required for deploy token tests), otherwise fall back to limited token
+          # Sprites 2 uses its own org and token; a missing secret must fail that shard.
+          FLY_PREFLIGHT_TEST_ACCESS_TOKEN: ${{ matrix.group != 'sprites-2' && (secrets.FLYCTL_PREFLIGHT_CI_USER_TOKEN || secrets.FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN) || secrets.FLYCTL_PREFLIGHT_CI_SPRITES_2_TOKEN }}
+          FLY_PREFLIGHT_TEST_FLY_ORG: ${{ matrix.group == 'sprites-2' && 'flyctl-ci-preflight-sprites-2' || 'flyctl-ci-preflight' }}
+          FLY_PREFLIGHT_TEST_FLY_REGIONS: ${{ inputs.region }}
+          FLY_PREFLIGHT_TEST_REGION_OFFSET: ${{ matrix.offset }}
+          FLY_PREFLIGHT_TEST_NO_PRINT_HISTORY_ON_FAIL: 'true'
+          FLY_FORCE_TRACE: 'true'
+        run: |
+          mkdir -p bin
+          (test -e master-build/flyctl) && mv master-build/flyctl bin/flyctl
+          chmod +x bin/flyctl
+          export PATH=$PWD/bin:$PATH
+          chmod +x master-build/preflight.test 2>/dev/null || true
+          export FLY_PREFLIGHT_TEST_BINARY=$PWD/master-build/preflight.test
+          echo -n failed= >> $GITHUB_OUTPUT
+          ./scripts/preflight.sh -r "${{ github.ref }}" -g "${{ matrix.group }}" -o $GITHUB_OUTPUT
+      - name: Post failure to slack
+        if: ${{ github.ref == 'refs/heads/master' && failure() }}
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa
+        with:
+          webhook: ${{ secrets.PREFLIGHT_SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": ":sob: preflight tests failed: ${{ steps.preflight.outputs.failed }} ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                  }
+                }
+              ]
+            }

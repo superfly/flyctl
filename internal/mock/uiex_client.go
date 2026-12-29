@@ -24,11 +24,32 @@ type UiexClient struct {
 	FinishBuildFunc                        func(ctx context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error)
 	EnsureDepotBuilderFunc                 func(ctx context.Context, in uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error)
 	CreateFlyManagedBuilderFunc            func(ctx context.Context, orgSlug string, region string) (uiex.CreateFlyManagedBuilderResponse, error)
+	GetManagedPostgresLaunchBlockFunc      func(ctx context.Context, orgSlug, plan string) (string, error)
 	GetAllAppsCurrentReleaseTimestampsFunc func(ctx context.Context, orgSlug string) (*map[string]time.Time, error)
 	ListReleasesFunc                       func(ctx context.Context, appName string, count int) ([]uiex.Release, error)
 	GetCurrentReleaseFunc                  func(ctx context.Context, appName string) (*uiex.Release, error)
 	CreateReleaseFunc                      func(ctx context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error)
 	UpdateReleaseFunc                      func(ctx context.Context, releaseID, status string, metadata any) (*uiex.Release, error)
+
+	GetBillingSummaryFunc    func(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error)
+	GetSpendAlertFunc        func(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error)
+	SetSpendAlertFunc        func(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error)
+	ClearSpendAlertFunc      func(ctx context.Context, orgSlug string) error
+	CreateCreditCheckoutFunc func(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
+	GetCreditCheckoutFunc    func(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
+	GetBillingUsageFunc      func(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error)
+	RequestMPPChallengeFunc  func(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
+	PayMPPFunc               func(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
+
+	ListDeploymentsFunc        func(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error)
+	GetDeploymentFunc          func(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error)
+	GetDeploymentLogsFunc      func(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error)
+	GetDeploymentDiagnosisFunc func(ctx context.Context, appName, id string, lines int) (string, error)
+	CreateDeploymentFunc       func(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error)
+	RetryDeploymentFunc        func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	CancelDeploymentFunc       func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	GetDeploymentSourceFunc    func(ctx context.Context, appName string) (*uiex.DeploymentSource, error)
+	UpdateDeploymentSourceFunc func(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error)
 }
 
 func (m *UiexClient) BaseURL() *url.URL {
@@ -61,6 +82,13 @@ func (m *UiexClient) GetLaunchChecks(ctx context.Context, orgSlug string) (*uiex
 	}
 
 	return &uiex.LaunchChecks{}, nil
+}
+
+func (m *UiexClient) GetManagedPostgresLaunchBlock(ctx context.Context, orgSlug, plan string) (string, error) {
+	if m.GetManagedPostgresLaunchBlockFunc != nil {
+		return m.GetManagedPostgresLaunchBlockFunc(ctx, orgSlug, plan)
+	}
+	return "", nil
 }
 
 func (m *UiexClient) PromoteMachineEgressIP(ctx context.Context, appName string, egressIP string) error {
@@ -149,4 +177,148 @@ func (m *UiexClient) UpdateRelease(ctx context.Context, releaseID, status string
 	}
 
 	return &uiex.Release{}, nil
+}
+
+func (m *UiexClient) GetBillingSummary(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error) {
+	if m.GetBillingSummaryFunc != nil {
+		return m.GetBillingSummaryFunc(ctx, orgSlug)
+	}
+
+	return &uiex.BillingSummary{Organization: orgSlug}, nil
+}
+
+func (m *UiexClient) GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error) {
+	if m.GetSpendAlertFunc != nil {
+		return m.GetSpendAlertFunc(ctx, orgSlug)
+	}
+
+	return nil, nil
+}
+
+func (m *UiexClient) SetSpendAlert(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error) {
+	if m.SetSpendAlertFunc != nil {
+		return m.SetSpendAlertFunc(ctx, orgSlug, amountCents)
+	}
+
+	return &uiex.SpendAlert{AmountCents: amountCents}, nil
+}
+
+func (m *UiexClient) ClearSpendAlert(ctx context.Context, orgSlug string) error {
+	if m.ClearSpendAlertFunc != nil {
+		return m.ClearSpendAlertFunc(ctx, orgSlug)
+	}
+
+	return nil
+}
+
+func (m *UiexClient) CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error) {
+	if m.CreateCreditCheckoutFunc != nil {
+		return m.CreateCreditCheckoutFunc(ctx, orgSlug, amountCents)
+	}
+
+	return &uiex.CreditCheckout{AmountCents: amountCents}, nil
+}
+
+func (m *UiexClient) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error) {
+	if m.GetCreditCheckoutFunc != nil {
+		return m.GetCreditCheckoutFunc(ctx, orgSlug, id)
+	}
+
+	return &uiex.CreditCheckout{ID: id}, nil
+}
+
+func (m *UiexClient) GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+	if m.GetBillingUsageFunc != nil {
+		return m.GetBillingUsageFunc(ctx, orgSlug, q)
+	}
+
+	return &uiex.BillingUsage{}, 0, nil
+}
+
+func (m *UiexClient) RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error) {
+	if m.RequestMPPChallengeFunc != nil {
+		return m.RequestMPPChallengeFunc(ctx, orgSlug, dollars)
+	}
+
+	return &uiex.MPPChallenge{AmountCents: dollars * 100}, nil
+}
+
+func (m *UiexClient) PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error) {
+	if m.PayMPPFunc != nil {
+		return m.PayMPPFunc(ctx, orgSlug, dollars, challenge, spt)
+	}
+
+	return &uiex.MPPPurchase{AmountCents: dollars * 100, Status: "added"}, nil
+}
+
+func (m *UiexClient) ListDeployments(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error) {
+	if m.ListDeploymentsFunc != nil {
+		return m.ListDeploymentsFunc(ctx, appName, limit, before)
+	}
+
+	return &uiex.DeploymentPage{}, nil
+}
+
+func (m *UiexClient) GetDeployment(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error) {
+	if m.GetDeploymentFunc != nil {
+		return m.GetDeploymentFunc(ctx, appName, id, wait)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) GetDeploymentLogs(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error) {
+	if m.GetDeploymentLogsFunc != nil {
+		return m.GetDeploymentLogsFunc(ctx, appName, id, q)
+	}
+
+	return &uiex.DeploymentLogs{}, nil
+}
+
+func (m *UiexClient) GetDeploymentDiagnosis(ctx context.Context, appName, id string, lines int) (string, error) {
+	if m.GetDeploymentDiagnosisFunc != nil {
+		return m.GetDeploymentDiagnosisFunc(ctx, appName, id, lines)
+	}
+
+	return "", nil
+}
+
+func (m *UiexClient) CreateDeployment(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error) {
+	if m.CreateDeploymentFunc != nil {
+		return m.CreateDeploymentFunc(ctx, appName, in)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) RetryDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error) {
+	if m.RetryDeploymentFunc != nil {
+		return m.RetryDeploymentFunc(ctx, appName, id)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) CancelDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error) {
+	if m.CancelDeploymentFunc != nil {
+		return m.CancelDeploymentFunc(ctx, appName, id)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) GetDeploymentSource(ctx context.Context, appName string) (*uiex.DeploymentSource, error) {
+	if m.GetDeploymentSourceFunc != nil {
+		return m.GetDeploymentSourceFunc(ctx, appName)
+	}
+
+	return &uiex.DeploymentSource{}, nil
+}
+
+func (m *UiexClient) UpdateDeploymentSource(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error) {
+	if m.UpdateDeploymentSourceFunc != nil {
+		return m.UpdateDeploymentSourceFunc(ctx, appName, in)
+	}
+
+	return &uiex.DeploymentSource{}, nil
 }

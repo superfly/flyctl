@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -20,17 +21,14 @@ import (
 // used only as a fallback when the public API returns a classified 404.
 // Other public API errors are propagated without falling back.
 //
-// --json skips the public API because the legacy response envelope carries
-// private credentials the public API does not expose; reusing the legacy
-// client preserves the existing JSON shape byte-for-byte.
-func RunStatus(ctx context.Context, clusterID string) error {
-	cfg := config.FromContext(ctx)
-
-	if cfg.JSONOutput {
-		return runStatusLegacy(ctx, clusterID)
+// --json keeps the legacy response for its credentials and fills in missing
+// attachments from the cluster already resolved by the caller.
+func RunStatus(ctx context.Context, cluster *mpg.Cluster) error {
+	if config.FromContext(ctx).JSONOutput {
+		return runStatusLegacy(ctx, cluster)
 	}
 
-	return runStatusHuman(ctx, clusterID)
+	return runStatusHuman(ctx, cluster.Id)
 }
 
 func runStatusHuman(ctx context.Context, clusterID string) error {
@@ -103,12 +101,16 @@ func runStatusHuman(ctx context.Context, clusterID string) error {
 
 // runStatusLegacy renders the legacy MPGv2 response as JSON, preserving its
 // historical shape (including the credentials envelope).
-func runStatusLegacy(ctx context.Context, clusterID string) error {
+func runStatusLegacy(ctx context.Context, cluster *mpg.Cluster) error {
 	out := iostreams.FromContext(ctx).Out
 
-	clusterDetails, err := mpgv2.ClientFromContext(ctx).GetClusterById(ctx, clusterID)
+	clusterDetails, err := mpgv2.ClientFromContext(ctx).GetClusterById(ctx, cluster.Id)
 	if err != nil {
-		return fmt.Errorf("failed retrieving details for cluster %s: %w", clusterID, err)
+		return fmt.Errorf("failed retrieving details for cluster %s: %w", cluster.Id, err)
+	}
+
+	if clusterDetails.Data.AttachedApps == nil {
+		clusterDetails.Data.AttachedApps = cluster.AttachedApps
 	}
 
 	return render.JSON(out, clusterDetails)

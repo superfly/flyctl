@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -43,6 +44,10 @@ func runChild(ctx context.Context, args []string) error {
 	child := exec.Command(args[0], args[1:]...)
 	child.Stdin, child.Stdout, child.Stderr = io.In, io.Out, io.ErrOut
 	child.Env = append(child.Environ(), tracing.ProcessEnvironment(ctx)...)
+	report := deployerFailureFile(child)
+	if report != nil {
+		defer report.Close()
+	}
 	forward := childSignalForwarder(child)
 
 	signals := make(chan os.Signal, 2)
@@ -52,7 +57,7 @@ func runChild(ctx context.Context, args []string) error {
 		return err
 	}
 	if err := child.Start(); err != nil {
-		return err
+		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorDeployerChildStartFailed)
 	}
 
 	done := make(chan error, 1)
@@ -68,7 +73,18 @@ func runChild(ctx context.Context, args []string) error {
 		case err := <-done:
 			var exit *exec.ExitError
 			if errors.As(err, &exit) {
-				return &ExitError{Code: childExitCode(exit)}
+				childErr := &ExitError{Code: childExitCode(exit)}
+				if !canceled && exit.ExitCode() >= 0 && report != nil {
+					var buffer [128]byte
+					if n, _ := report.ReadAt(buffer[:], 0); n < len(buffer) {
+						code := tracing.DeployerWorkflowErrorCode(string(buffer[:n]))
+						if code != tracing.WorkflowErrorUnknown {
+							return tracing.WithWorkflowErrorCode(childErr, code)
+						}
+					}
+				}
+
+				return childErr
 			}
 			if err == nil && canceled {
 				return &ExitError{Code: 0}
@@ -77,4 +93,25 @@ func runChild(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+}
+
+// Use an unlinked file so the child can report one failure code without
+// sharing its stdout or stderr. Unlike a pipe, the parent can read it once
+// the child exits even if a descendant still holds a descriptor.
+func deployerFailureFile(child *exec.Cmd) *os.File {
+	if runtime.GOOS == "windows" { // ExtraFiles is unsupported on Windows.
+		return nil
+	}
+	report, err := os.CreateTemp("", "fly-deployer-failure-")
+	if err != nil {
+		return nil
+	}
+	if err := os.Remove(report.Name()); err != nil {
+		report.Close()
+		return nil
+	}
+	child.ExtraFiles = []*os.File{report}
+	child.Env = append(child.Env, "FLY_DEPLOYER_FAILURE_FD=3")
+
+	return report
 }

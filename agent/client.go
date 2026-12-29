@@ -13,11 +13,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/azazeal/pause"
 	"github.com/fsnotify/fsnotify"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/superfly/flyctl/agent/internal/proto"
@@ -25,9 +28,11 @@ import (
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/version"
 	"github.com/superfly/flyctl/internal/wireguard"
 	"github.com/superfly/flyctl/iostreams"
@@ -50,7 +55,7 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	if err != nil {
 		if !TokenModeEnabled() {
 			if err := prune(); err != nil {
-				return nil, err
+				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardPeerValidation)
 			}
 		}
 
@@ -61,7 +66,7 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// config file wouldn't reach it. Remember what web rejected instead.
 	if !res.TokenMode {
 		if c.rejectedPeerIPs, err = wireguard.InvalidPeers(ctx, apiClient); err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardPeerValidation)
 		}
 	}
 
@@ -182,7 +187,9 @@ func DefaultClient(ctx context.Context) (*Client, error) {
 }
 
 const (
-	cycle = time.Second / 20
+	cycle        = time.Second / 20
+	dnsPollCycle = time.Second
+	dnsWait      = 4 * time.Minute
 )
 
 type Client struct {
@@ -190,6 +197,8 @@ type Client struct {
 	address            string
 	dialer             net.Dialer
 	agentRefusedTokens bool
+	errorDiagnostics   atomic.Bool
+	tunnelTracing      atomic.Bool
 	// rejectedPeerIPs are the saved peers web no longer knows.
 	rejectedPeerIPs []string
 }
@@ -281,6 +290,10 @@ type PingResponse struct {
 	// TokenMode reports whether the agent provisions peers at the token
 	// gateway; absent (false) from agents predating it.
 	TokenMode bool
+	// ErrorDiagnostics advertises opt-in structured tunnel errors.
+	ErrorDiagnostics bool
+	// TunnelTracing advertises traceparent propagation and timed replies.
+	TunnelTracing bool
 }
 
 type errInvalidResponse []byte
@@ -308,6 +321,11 @@ func (c *Client) Ping(ctx context.Context) (res PingResponse, err error) {
 
 		return
 	})
+
+	if err == nil {
+		c.errorDiagnostics.Store(res.ErrorDiagnostics)
+		c.tunnelTracing.Store(res.TunnelTracing)
+	}
 
 	return
 }
@@ -352,77 +370,121 @@ func tunnelOrg(state *wg.WireGuardState, fallback string) string {
 	return fallback
 }
 
-func (c *Client) doEstablish(ctx context.Context, slug string, reestablish bool, network string) (res *EstablishResponse, err error) {
-	err = c.do(ctx, func(conn net.Conn) (err error) {
-		verb := "establish"
-		if reestablish {
-			verb = "reestablish"
+// Either the closing goroutine or the interrupted read/write can finish first.
+func canceledAgentSocket(ctx context.Context, err error) bool {
+	// A custom cause can include both cancellation and a real failure.
+	if ctx.Err() != context.Canceled || context.Cause(ctx) != context.Canceled {
+		return false
+	}
+
+	if op, ok := err.(*net.OpError); ok && (op.Op == "read" || op.Op == "write") {
+		return op.Err == net.ErrClosed
+	}
+
+	return err == net.ErrClosed
+}
+
+// Traced commands extend the diagnostic protocol. Retry an older verb only
+// on a bare unsupported-command reply, never an actual operation failure.
+func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) (res *EstablishResponse, err error) {
+	diagnostic := c.errorDiagnostics.Load()
+	var parent string
+	var tr *wg.TunnelTrace
+	if diagnostic && c.tunnelTracing.Load() && trace.SpanFromContext(ctx).IsRecording() {
+		ctx, parent = startTunnelSpan(ctx, verb)
+		defer func() { finishTunnelSpan(ctx, verb, tr, err) }()
+	}
+
+	for {
+		command := verb
+		args := []string{slug, network}
+		if parent != "" {
+			command += "-trace"
+			args = append(args, parent)
+		} else if diagnostic {
+			command += "-diagnostics"
 		}
 
-		if err = proto.Write(conn, verb, slug, network); err != nil {
-			return
-		}
-
-		// this goes out to the API; don't time it out aggressively
 		var data []byte
-		if data, err = proto.Read(conn); err != nil {
-			return
+		err = c.do(ctx, func(conn net.Conn) error {
+			if err := proto.Write(conn, command, args...); err != nil {
+				return err
+			}
+			var readErr error
+			data, readErr = proto.Read(conn)
+
+			return readErr
+		})
+		if err != nil {
+			// doNoTokens closes our socket to interrupt a canceled exchange.
+			// Keep the transport error for callers and report timeouts as before.
+			if canceledAgentSocket(ctx, err) {
+				return nil, flyerr.Expected(err)
+			}
+
+			return nil, err
 		}
 
 		switch {
-		default:
-			err = errInvalidResponse(data)
-		case isOK(data):
-			res = &EstablishResponse{}
-			if err = unmarshal(res, data); err != nil {
-				res = nil
+		case diagnostic && string(data) == errorPrefix+ErrUnsupportedCommand.Error():
+			// The daemon may have been replaced since Ping.
+			if parent != "" {
+				parent = ""
+				c.tunnelTracing.Store(false)
+			} else {
+				diagnostic = false
+				c.errorDiagnostics.Store(false)
 			}
 		case isError(data):
-			err = extractError(data)
+			if !diagnostic {
+				return nil, extractError(data)
+			}
+			err = extractDiagnosticError(data)
+			if detail, ok := err.(*diagnosticError); ok {
+				tr = detail.detail.Trace
+			}
+
+			return nil, err
+		case verb == "probe" && string(data) == "ok":
+			return nil, nil
+		case verb == "probe" && parent != "" && isOK(data):
+			// A telemetry decoding error must not fail a successful probe.
+			_ = unmarshal(&tr, data)
+			return nil, nil
+		case verb != "probe" && isOK(data):
+			var reply struct {
+				EstablishResponse
+				Trace *wg.TunnelTrace
+			}
+			if err = unmarshal(&reply, data); err != nil {
+				return nil, err
+			}
+			tr = reply.Trace
+
+			return &reply.EstablishResponse, nil
+		default:
+			return nil, errInvalidResponse(data)
 		}
-
-		return
-	})
-
-	return
+	}
 }
 
 func (c *Client) Establish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {
-	res, err = c.doEstablish(ctx, slug, false, network)
+	res, err = c.tunnelCommand(ctx, "establish", slug, network)
 	// the agent still holds a peer web removed: have it build a new one
 	if err == nil && res != nil && res.WireGuardState != nil && slices.Contains(c.rejectedPeerIPs, res.WireGuardState.Peer.Peerip) {
-		return c.doEstablish(ctx, slug, true, network)
+		return c.tunnelCommand(ctx, "reestablish", slug, network)
 	}
 
 	return
 }
 
 func (c *Client) Reestablish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {
-	return c.doEstablish(ctx, slug, true, network)
+	return c.tunnelCommand(ctx, "reestablish", slug, network)
 }
 
 func (c *Client) Probe(ctx context.Context, slug, network string) error {
-	return c.do(ctx, func(conn net.Conn) (err error) {
-		if err = proto.Write(conn, "probe", slug, network); err != nil {
-			return
-		}
-
-		var data []byte
-		if data, err = proto.Read(conn); err != nil {
-			return
-		}
-
-		switch {
-		default:
-			err = errInvalidResponse(data)
-		case string(data) == "ok":
-			return // up and running
-		case isError(data):
-			err = extractError(data)
-		}
-
-		return
-	})
+	_, err := c.tunnelCommand(ctx, "probe", slug, network)
+	return err
 }
 
 // ErrUnsupportedCommand is what an agent replies to a command it predates.
@@ -478,6 +540,9 @@ func (c *Client) Resolve(ctx context.Context, slug, host, network string) (addr 
 			addr = string(extractOK(data))
 		case isError(data):
 			err = extractError(data)
+			if err.Error() == ErrNoSuchHost.Error() {
+				err = ErrNoSuchHost
+			}
 		}
 
 		return
@@ -518,14 +583,38 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 	ctx, cancel := context.WithTimeoutCause(parent, 4*time.Minute, fmt.Errorf("waiting for WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
+	attempts := 0
+	var lastProbe error
+	retriedTimeout := false
+	retryTimedOutProbe := true
 	for {
-		if err = c.Probe(ctx, slug, network); !errors.Is(err, ErrTunnelUnavailable) {
+		// A cancellation during backoff can leave one call with a dead context.
+		// Preserve the last attempt that actually started with a live budget.
+		live := ctx.Err() == nil
+		err = c.Probe(ctx, slug, network)
+		if live {
+			attempts++
+			lastProbe = err
+			retriedTimeout = !retryTimedOutProbe
+		}
+		if isTimedOutTunnelProbe(err) && retryTimedOutProbe {
+			retryTimedOutProbe = false
+		} else if !errors.Is(err, ErrTunnelUnavailable) {
 			break
 		}
 
 		pause.For(ctx, cycle)
 	}
 
+	// Capture the last probe before converting an expired wait to ErrTunnelUnavailable.
+	if err != nil {
+		trace.SpanFromContext(parent).SetAttributes(
+			attribute.Int("wireguard.probe.attempts", attempts),
+			attribute.Bool("wireguard.probe.retried_timeout", retriedTimeout),
+			attribute.String("wireguard.probe.result", tunnelProbeResult(lastProbe)),
+			attribute.String("wireguard.probe.wait_context", tunnelWaitContext(parent, ctx)),
+		)
+	}
 	if parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 		err = ErrTunnelUnavailable
 	}
@@ -533,37 +622,102 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 	return
 }
 
+func tunnelProbeResult(err error) string {
+	switch {
+	case err == nil:
+		return "not_attempted"
+	case isTimedOutTunnelProbe(err):
+		if strings.HasSuffix(err.Error(), ":53: i/o timeout") {
+			return "dns_read_timeout"
+		}
+		return "probe_timeout"
+		// Older agent protocol replies carry only the sentinel text.
+	case errors.Is(err, ErrTunnelUnavailable), err.Error() == ErrTunnelUnavailable.Error():
+		return "tunnel_unavailable"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "other"
+	}
+}
+
+func tunnelWaitContext(parent, wait context.Context) string {
+	switch parent.Err() {
+	case context.Canceled:
+		return "caller_canceled"
+	case context.DeadlineExceeded:
+		return "caller_deadline"
+	}
+	if wait.Err() == context.DeadlineExceeded {
+		return "wait_deadline"
+	}
+
+	return "active"
+}
+
+func isTimedOutTunnelProbe(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	const prefix = `Error contacting Fly.io API when probing "`
+	msg, ok := strings.CutPrefix(err.Error(), prefix)
+	if !ok {
+		return false
+	}
+
+	_, detail, ok := strings.Cut(msg, `": `)
+	if !ok {
+		return false
+	}
+
+	return detail == "timed out (context deadline exceeded)" || detail == "dial: i/o timeout" ||
+		(strings.HasPrefix(detail, "read tcp ") && strings.HasSuffix(detail, ":53: i/o timeout"))
+}
+
 // WaitForDNS waits for a Fly host internal DNS entry to register
 func (c *Client) WaitForDNS(parent context.Context, dialer Dialer, slug, host, network string) (err error) {
+	return c.waitForDNS(parent, dialer, slug, host, network, dnsWait, dnsPollCycle)
+}
+
+func (c *Client) waitForDNS(parent context.Context, dialer Dialer, slug, host, network string, timeout, pollInterval time.Duration) (err error) {
 	// Poll the established account, without resolving "personal" each time.
 	slug = tunnelOrg(dialer.State(), slug)
 	io := iostreams.FromContext(parent)
 
 	if !flag.GetBool(parent, "quiet") {
 		io.StartProgressIndicatorMsg(fmt.Sprintf("Waiting for host %s", host))
+		defer io.StopProgressIndicator()
 	}
-	ctx, cancel := context.WithTimeoutCause(parent, 4*time.Minute, fmt.Errorf("waiting for agent DNS: %w", context.DeadlineExceeded))
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, fmt.Errorf("waiting for agent DNS: %w", context.DeadlineExceeded))
 	defer cancel()
-	if !flag.GetBool(parent, "quiet") {
-		io.StopProgressIndicator()
-	}
 
 	for {
-		if _, err = c.Resolve(ctx, slug, host, network); !errors.Is(err, ErrNoSuchHost) {
-			break
+		if _, err = c.Resolve(ctx, slug, host, network); err == nil {
+			return nil
 		}
-
-		pause.For(ctx, cycle)
+		if parent.Err() != nil {
+			return parent.Err()
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if !errors.Is(err, ErrNoSuchHost) {
+			return err
+		}
+		pause.For(ctx, pollInterval)
+		if ctx.Err() != nil {
+			if parent.Err() != nil {
+				return parent.Err()
+			}
+			return ErrNoSuchHost
+		}
 	}
-
-	if parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		err = ErrNoSuchHost
-	}
-
-	return
 }
 
-func (c *Client) Instances(ctx context.Context, org, app string) (instances Instances, err error) {
+func (c *Client) Instances(ctx context.Context, org, app string) (Instances, error) {
 	agentChan := make(chan error)
 	gqlChan := make(chan instancesResult)
 	var agentInstances Instances
@@ -595,9 +749,11 @@ func (c *Client) Instances(ctx context.Context, org, app string) (instances Inst
 		gqlChan <- gqlGetInstances(ctx, org, app)
 	}()
 	r, err := compareAndChooseResults(ctx, <-gqlChan, &agentInstances, <-agentChan, org, app)
-	instances = *r
+	if err != nil {
+		return Instances{}, err
+	}
 
-	return
+	return *r, nil
 }
 
 type instancesResult struct {
@@ -807,9 +963,14 @@ func (d *dialer) Config() *wg.Config {
 }
 
 func (d *dialer) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
-	if conn, err = d.client.dialContext(ctx); err != nil {
+	agentCtx, finishAgent := tracing.StartSSHPhase(ctx, "agent_connect")
+	conn, err = d.client.dialContext(agentCtx)
+	finishAgent(err)
+	if err != nil {
 		return
 	}
+	_, finishTunnel := tracing.StartSSHPhase(ctx, "tunnel_connect")
+	defer func() { finishTunnel(err) }()
 	defer func() {
 		if err != nil {
 			_ = conn.Close()

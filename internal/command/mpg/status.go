@@ -29,6 +29,8 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg status <CLUSTER_ID>
+  fly mpg status <CLUSTER_ID> --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
@@ -46,8 +48,7 @@ func runStatus(ctx context.Context) error {
 
 	if cluster.Version == mpg.VersionV1 {
 		return cmdv1.RunStatus(ctx, cluster.Id)
-
 	}
 
-	return cmdv2.RunStatus(ctx, cluster.Id)
+	return cmdv2.RunStatus(ctx, cluster)
 }

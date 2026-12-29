@@ -1,6 +1,7 @@
 package watch
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -14,6 +15,15 @@ import (
 )
 
 func MachinesChecks(ctx context.Context, appName string, machines []*fly.Machine) error {
+	return machinesChecks(ctx, appName, machines, "")
+}
+
+// MachineVersionChecks verifies health for one accepted Machine update.
+func MachineVersionChecks(ctx context.Context, appName string, machine *fly.Machine, version string) error {
+	return machinesChecks(ctx, appName, []*fly.Machine{machine}, version)
+}
+
+func machinesChecks(ctx context.Context, appName string, machines []*fly.Machine, version string) error {
 	io := iostreams.FromContext(ctx)
 	colorize := io.ColorScheme()
 
@@ -30,7 +40,7 @@ func MachinesChecks(ctx context.Context, appName string, machines []*fly.Machine
 	iteration := 0
 
 	fn := func() error {
-		checked, err := retryGetMachines(ctx, appName, machineIDs...)
+		checked, err := retryGetMachines(ctx, appName, machineIDs, version != "")
 		if err != nil {
 			return retry.Unrecoverable(err)
 		}
@@ -44,6 +54,9 @@ func MachinesChecks(ctx context.Context, appName string, machines []*fly.Machine
 
 		checksPassed := 0
 		for _, machine := range checked {
+			if current := cmp.Or(machine.Version, machine.InstanceID); version != "" && current != version {
+				return retry.Unrecoverable(fmt.Errorf("cannot confirm health checks for machine %s: expected version %s, found %q", machine.ID, version, current))
+			}
 			if len(machine.Checks) == 0 {
 				continue
 			}
@@ -69,15 +82,19 @@ func MachinesChecks(ctx context.Context, appName string, machines []*fly.Machine
 }
 
 // retryGetMachines calls flaps with exponential backoff 10s max interval and up to 6 times
-func retryGetMachines(ctx context.Context, appName string, machineIDs ...string) (result []*fly.Machine, err error) {
+func retryGetMachines(ctx context.Context, appName string, machineIDs []string, versionPinned bool) (result []*fly.Machine, err error) {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	err = retry.Do(
 		func() (err2 error) {
 			result, err2 = flapsClient.GetMany(ctx, appName, machineIDs)
 
+			if versionPinned && flapsutil.IsAuthorizationError(err2) {
+				return retry.Unrecoverable(err2)
+			}
+
 			return err2
 		},
-		retry.Attempts(6), retry.MaxDelay(10*time.Second), retry.Context(ctx),
+		retry.LastErrorOnly(versionPinned), retry.Attempts(6), retry.MaxDelay(10*time.Second), retry.Context(ctx),
 	)
 
 	return

@@ -2,10 +2,14 @@ package launch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/avast/retry-go/v4"
@@ -22,7 +26,9 @@ import (
 	"github.com/superfly/flyctl/internal/command/redis"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mpgutil"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/spinner"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -45,8 +51,9 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 		if err != nil {
 			// TODO(Ali): Make error printing here better.
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Error creating Postgres cluster: %s\n", err)
-			if errors.Is(err, errPostgresAttach) {
-				// The cluster exists; err already carries the exact retry.
+			if errors.Is(err, errPostgresAttach) || flyerr.GetErrorSuggestion(err) != "" {
+				// Keep specific recovery advice. A failed Flycast allocation
+				// leaves a listed Postgres app with no cluster to attach.
 				errs = append(errs, err)
 			} else {
 				errs = append(errs, fmt.Errorf("creating Postgres: %w (to add it later, run `fly postgres attach <cluster> -a %s`; if `fly postgres list` doesn't show a cluster from this launch, run `fly postgres create` first)", err, app))
@@ -59,7 +66,11 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 		if err != nil {
 			// TODO(Ali): Make error printing here better.
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Error creating Managed Postgres cluster: %s\n", err)
-			errs = append(errs, fmt.Errorf("creating Managed Postgres: %w (to add it later, run `fly mpg attach <cluster> -a %s` for a ready cluster from this launch in `fly mpg list`; if there's none, run `fly mpg create` first, after `fly mpg destroy <cluster> --yes` for one that failed)", err, app))
+			if errors.Is(err, errManagedPostgresRefused) {
+				errs = append(errs, fmt.Errorf("%w (to use an existing cluster, find a ready one with `fly mpg list --org %s` and run `fly mpg attach <cluster> -a %s`)", err, state.Plan.OrgSlug, app))
+			} else {
+				errs = append(errs, fmt.Errorf("creating Managed Postgres: %w (to add it later, run `fly mpg attach <cluster> -a %s` for a ready cluster from this launch in `fly mpg list`; if there's none, run `fly mpg create` first, after `fly mpg destroy <cluster> --yes` for one that failed)", err, app))
+			}
 		}
 	}
 
@@ -85,7 +96,7 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 	if state.Plan.Postgres.Provider() != nil && state.sourceInfo != nil && (planStep == "" || planStep == "postgres") {
 		for _, cmd := range state.sourceInfo.PostgresInitCommands {
 			if cmd.Condition {
-				if err := execInitCommand(ctx, cmd); err != nil {
+				if err := execInitCommand(ctx, state.workingDir, cmd); err != nil {
 					// Keep the provider errors and their recovery steps.
 					return errors.Join(append(errs, err)...)
 				}
@@ -129,7 +140,7 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 		if err != nil {
 			fmt.Fprintf(io.Out, "Failed attaching %s to the Postgres cluster %s: %s\n", state.Plan.AppName, pgPlan.AppName, err)
 
-			return attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName))
+			return attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName, false))
 		} else {
 			fmt.Fprintf(io.Out, "Postgres cluster %s is now attached to %s\n", pgPlan.AppName, state.Plan.AppName)
 		}
@@ -143,18 +154,11 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		err = postgres.CreateCluster(ctx, org, &region, &postgres.ClusterParams{
-			PostgresConfiguration: postgres.PostgresConfiguration{
-				Name:               pgPlan.AppName,
-				DiskGb:             pgPlan.DiskSizeGB,
-				InitialClusterSize: pgPlan.Nodes,
-				VMSize:             pgPlan.VmSize,
-				MemoryMb:           pgPlan.VmRam,
-			},
-			ScaleToZero: &pgPlan.AutoStop,
-			Autostart:   true, // TODO(Ali): Do we want this?
-			Manager:     flypg.ReplicationManager,
-		})
+		params, err := newFlyPostgresClusterParams(ctx, pgPlan, state.Plan.AppName, org.InternalNumericID)
+		if err != nil {
+			return err
+		}
+		err = postgres.CreateCluster(ctx, org, &region, params)
 		if err != nil {
 			fmt.Fprintf(io.Out, "Failed creating the Postgres cluster %s: %s\n", pgPlan.AppName, err)
 		} else {
@@ -166,7 +170,7 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 
 			if err != nil {
 				fmt.Fprintf(io.Out, "Failed attaching %s to the Postgres cluster %s: %s\n", state.Plan.AppName, pgPlan.AppName, err)
-				err = attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName))
+				err = attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName, true))
 			} else {
 				fmt.Fprintf(io.Out, "Postgres cluster %s is now attached to %s\n", pgPlan.AppName, state.Plan.AppName)
 			}
@@ -192,6 +196,92 @@ func managedPostgresClusterRequest(orgSlug string, pgPlan *plan.ManagedPostgresP
 	}
 }
 
+func managedPostgresOrgSlug(org *uiex.Organization) string {
+	if org.Slug == "personal" {
+		return org.RawSlug
+	}
+
+	return org.Slug
+}
+
+// Check the final plan before creating the app. The cluster create still
+// enforces the limit if the server is older, unreachable or the quota changes.
+func (state *launchState) checkManagedPostgresCreation(ctx context.Context, org *uiex.Organization) error {
+	pgPlan := state.Plan.Postgres.ManagedPostgres.Plan
+	checkCtx, cancel := context.WithTimeout(requestauth.WithOrganizations(ctx, org.InternalNumericID), 2*time.Second)
+	defer cancel()
+	block, err := uiexutil.ClientFromContext(ctx).GetManagedPostgresLaunchBlock(checkCtx, managedPostgresOrgSlug(org), pgPlan)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return nil
+	}
+
+	var reason, next string
+	switch block {
+	case "at_limit":
+		reason = fmt.Sprintf("organization %s has reached its Managed Postgres cluster limit", org.Slug)
+		next = fmt.Sprintf("Find a ready cluster with `fly mpg list --org %s`.", org.Slug)
+	case "plan_unavailable":
+		reason = fmt.Sprintf("organization %s can't create a Managed Postgres cluster on the %s plan", org.Slug, pgPlan)
+		next = fmt.Sprintf("Check `fly mpg plans --org %s` for a plan you can create separately.", org.Slug)
+	default:
+		return nil
+	}
+
+	// Keep the choice to launch without the cluster, but ask before
+	// creating an app that would have to be deleted on cancellation.
+	const attach = "Then run `fly mpg attach <cluster> -a <app>`."
+	io := iostreams.FromContext(ctx)
+	if io.IsInteractive() && !flag.GetYes(ctx) {
+		proceed, err := prompt.Confirm(ctx, reason+". Launch the app without the cluster?")
+		if err != nil {
+			return err
+		}
+		if proceed {
+			state.launchWithoutManagedPostgresCluster()
+			fmt.Fprintln(io.Out, next, attach)
+
+			return nil
+		}
+	}
+
+	retry := "Rerun `fly launch` with `--no-db --no-deploy` instead of `--db`."
+	if flag.GetString(ctx, "from-manifest") != "" {
+		retry = "Remove the new cluster from the manifest and relaunch with --no-deploy."
+	}
+	if flag.GetBool(ctx, "now") {
+		retry += " Also drop --now to avoid deploying before you attach."
+	}
+
+	return flyerr.GenericErr{Err: reason, Suggest: next + " " + retry + " " + attach}
+}
+
+var errManagedPostgresRefused = errors.New("Managed Postgres cluster creation refused")
+
+var freePostgresLimit = regexp.MustCompile(`^The Free plan includes [0-9]+ Managed Postgres clusters?\.`)
+
+// The create API returns these Free plan refusals without a status code
+// in the body. Other validation errors share the same HTTP status.
+func isManagedPostgresPlanRefusal(err *flaps.FlapsError) bool {
+	if err.ResponseStatusCode != http.StatusBadRequest && err.ResponseStatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+
+	var body struct {
+		Error  string `json:"error"`
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(err.ResponseBody, &body) != nil {
+		body.Error = err.ResponseBodyString()
+	}
+
+	return body.Status == "" && (freePostgresLimit.MatchString(body.Error) ||
+		strings.HasPrefix(body.Error, "Managed Postgres isn't included in the Free plan.") ||
+		strings.HasPrefix(body.Error, "The Free plan includes Managed Postgres on the Developer Postgres plan only."))
+}
+
 func (state *launchState) createManagedPostgres(ctx context.Context) error {
 	var (
 		io          = iostreams.FromContext(ctx)
@@ -215,24 +305,30 @@ func (state *launchState) createManagedPostgres(ctx context.Context) error {
 		return err
 	}
 
-	// For ui-ex request we need the real org slug
-	slug := org.Slug
-	if org.Slug == "personal" {
-		slug = org.RawSlug
-	}
-
 	ctx = requestauth.WithOrganizations(ctx, org.InternalNumericID)
 
 	// Create the cluster with retry logic for network errors.
-	input := managedPostgresClusterRequest(slug, pgPlan)
+	input := managedPostgresClusterRequest(managedPostgresOrgSlug(org), pgPlan)
 
 	fmt.Fprintf(io.Out, "Provisioning Managed Postgres cluster...\n")
 
 	var cluster flaps.ManagedPostgresCluster
+	var refusal error
 	err = retry.Do(
 		func() error {
 			var retryErr error
 			cluster, retryErr = flapsClient.CreateManagedPostgresCluster(ctx, input)
+			var apiErr *flaps.FlapsError
+			if errors.As(retryErr, &apiErr) {
+				status := apiErr.ResponseStatusCode
+				if status/100 == 4 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+					if isManagedPostgresPlanRefusal(apiErr) {
+						refusal = retryErr
+					}
+
+					return retry.Unrecoverable(retryErr)
+				}
+			}
 
 			return retryErr
 		},
@@ -244,6 +340,9 @@ func (state *launchState) createManagedPostgres(ctx context.Context) error {
 			fmt.Fprintf(io.Out, "Retrying cluster creation (attempt %d) due to: %v\n", n+1, err)
 		}),
 	)
+	if refusal != nil {
+		return fmt.Errorf("%w: %w", errManagedPostgresRefused, refusal)
+	}
 	if err != nil {
 		return fmt.Errorf("failed creating managed postgres cluster: %w", err)
 	}
@@ -380,14 +479,39 @@ func (state *launchState) attachToManagedPostgres(ctx context.Context, clusterID
 	// Get cluster details to verify it exists and get credentials
 	fmt.Fprintf(io.Out, "Attaching to existing Managed Postgres cluster %s...\n", clusterID)
 
+	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, state.Plan.AppName)
+	if err != nil {
+		return fmt.Errorf("failed retrieving app %s: %w", state.Plan.AppName, err)
+	}
+
+	appOrg, err := uiexutil.AppOrganization(ctx, app)
+	if err != nil {
+		return err
+	}
+
+	appOrgSlug := appOrg.RawSlug
+	orgMismatch := func(clusterOrgSlug string) error {
+		return fmt.Errorf("app %s is in organization %s, but cluster %s is in organization %s. They must be in the same organization to attach",
+			state.Plan.AppName, appOrgSlug, clusterID, clusterOrgSlug)
+	}
+
 	// Like `fly mpg attach`, read a v2 cluster's credentials from the v2 API:
 	// the v1 API returns none for it.
 	var clusterOrgSlug, baseUri string
-	err := retry.Do(
+	var earlyMismatch error
+	err = retry.Do(
 		func() error {
 			found, _, err := mpg.ClusterFromArgOrSelect(ctx, clusterID, "")
 			if err != nil {
 				return err
+			}
+
+			// A cluster of another organization can't be attached: say so
+			// before waiting for it to wake.
+			if slug := found.Organization.Slug; slug != "" && slug != appOrgSlug {
+				earlyMismatch = orgMismatch(slug)
+
+				return retry.Unrecoverable(earlyMismatch)
 			}
 
 			if found.Version == uiexmpg.VersionV1 {
@@ -400,7 +524,12 @@ func (state *launchState) attachToManagedPostgres(ctx context.Context, clusterID
 				return nil
 			}
 
-			cluster, err := mpgv2.ClientFromContext(ctx).GetClusterById(ctx, clusterID)
+			// A cluster paused for being idle wakes on this lookup, so wait
+			// for it. The wait is its own retry: don't repeat it.
+			cluster, err := mpgv2.GetAwakeClusterById(ctx, mpgv2.ClientFromContext(ctx), clusterID, io.Out)
+			if errors.Is(err, mpgv2.ErrClusterWaking) || errors.Is(err, mpgv2.ErrClusterPaused) {
+				return retry.Unrecoverable(err)
+			}
 			if err != nil {
 				return err
 			}
@@ -416,30 +545,21 @@ func (state *launchState) attachToManagedPostgres(ctx context.Context, clusterID
 		retry.Attempts(3),
 		retry.Delay(1*time.Second),
 		retry.DelayType(retry.BackOffDelay),
+		retry.LastErrorOnly(true),
 		retry.OnRetry(func(n uint, err error) {
 			fmt.Fprintf(io.Out, "Retrying cluster lookup (attempt %d) due to: %v\n", n+1, err)
 		}),
 	)
+	if earlyMismatch != nil {
+		return earlyMismatch
+	}
 	if err != nil {
 		return fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
 	}
 
 	// Verify the cluster and app are in the same organization
-	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, state.Plan.AppName)
-	if err != nil {
-		return fmt.Errorf("failed retrieving app %s: %w", state.Plan.AppName, err)
-	}
-
-	appOrg, err := uiexutil.AppOrganization(ctx, app)
-	if err != nil {
-		return err
-	}
-
-	appOrgSlug := appOrg.RawSlug
-
 	if appOrgSlug != clusterOrgSlug {
-		return fmt.Errorf("app %s is in organization %s, but cluster %s is in organization %s. They must be in the same organization to attach",
-			state.Plan.AppName, appOrgSlug, clusterID, clusterOrgSlug)
+		return orgMismatch(clusterOrgSlug)
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
@@ -598,20 +718,56 @@ func (state *launchState) tigrisExtensionParams(org *uiex.Organization) extensio
 	}
 }
 
-// errPostgresAttach marks a Postgres cluster that exists but isn't attached.
+// errPostgresAttach marks a cluster whose attachment was not confirmed.
 var errPostgresAttach = errors.New("attaching Postgres failed")
 
 func attachFailed(err error, retry string) error {
-	return fmt.Errorf("%w: %w (to retry, run `%s`)", errPostgresAttach, err, retry)
+	if flyerr.GetErrorSuggestion(err) != "" {
+		return fmt.Errorf("%w: %w", errPostgresAttach, err)
+	}
+
+	return fmt.Errorf("%w: %w (if DATABASE_URL is unset and there is no attachment, retry with `%s`)", errPostgresAttach, err, retry)
 }
 
 // postgresAttachRetry retries an attach that may have stopped halfway: the
 // app's database can exist (--yes) and so can its default user (a new one).
-func postgresAttachRetry(pgApp, app string) string {
-	return fmt.Sprintf("fly postgres attach --app %s %s --database-user %s --yes", app, pgApp, newPostgresUser(pgApp))
+// Preserve the original role privileges. The CLI defaults to a superuser,
+// while launch attaches to an existing cluster as a regular user.
+func postgresAttachRetry(pgApp, app string, superuser bool) string {
+	return fmt.Sprintf("fly postgres attach --app %s %s --database-user %s --superuser=%t --yes", app, pgApp, newPostgresUser(pgApp), superuser)
 }
 
 // newPostgresUser is unique enough not to collide with an existing user.
 func newPostgresUser(pgApp string) string {
 	return fmt.Sprintf("%s-%d", pgApp, time.Now().Nanosecond())
+}
+
+// newFlyPostgresClusterParams builds the cluster parameters for a Postgres
+// cluster created by launch. The cluster goes on the same private network as
+// the app it is attached to, otherwise the app couldn't reach its database.
+func newFlyPostgresClusterParams(ctx context.Context, pgPlan *plan.FlyPostgresPlan, appName string, orgID uint64) (*postgres.ClusterParams, error) {
+	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+	if err != nil {
+		return nil, fmt.Errorf("failed retrieving app %s: %w", appName, err)
+	}
+
+	// A saved launch plan can outlive the app's membership in the organization.
+	// The same network name in another organization is a different network.
+	if app == nil || app.Organization.InternalNumericID <= 0 || uint64(app.Organization.InternalNumericID) != orgID {
+		return nil, fmt.Errorf("cannot create Postgres for %s: the app must belong to the launch plan's organization", appName)
+	}
+
+	return &postgres.ClusterParams{
+		PostgresConfiguration: postgres.PostgresConfiguration{
+			Name:               pgPlan.AppName,
+			DiskGb:             pgPlan.DiskSizeGB,
+			InitialClusterSize: pgPlan.Nodes,
+			VMSize:             pgPlan.VmSize,
+			MemoryMb:           pgPlan.VmRam,
+		},
+		ScaleToZero: &pgPlan.AutoStop,
+		Autostart:   true, // TODO(Ali): Do we want this?
+		Manager:     flypg.ReplicationManager,
+		Network:     flapsutil.NetworkName(app),
+	}, nil
 }

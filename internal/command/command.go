@@ -51,6 +51,11 @@ type Runner func(context.Context) error
 const (
 	// TokenTimeout defines how long a login session is valid before requiring re-authentication
 	TokenTimeout = 30 * 24 * time.Hour // 30 days
+
+	automaticUpgradeLookupTimeout = 5 * time.Second
+
+	spritesCreateWorkflow  = "cmd.sprites.create"
+	spritesDestroyWorkflow = "cmd.sprites.destroy"
 )
 
 func New(usage, short, long string, fn Runner, p ...preparers.Preparer) *cobra.Command {
@@ -69,7 +74,6 @@ func New(usage, short, long string, fn Runner, p ...preparers.Preparer) *cobra.C
 // I don't like this, but it's shippable until someone else fixes it
 var commonPreparers = []preparers.Preparer{
 	preparers.ApplyAliases,
-	determineHostname,
 	determineWorkingDir,
 	preparers.DetermineConfigDir,
 	ensureConfigDirExists,
@@ -109,73 +113,77 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 		return nil
 	}
 
-	return func(cmd *cobra.Command, _ []string) (err error) {
+	return func(cmd *cobra.Command, _ []string) error {
 		ctx, inheritedTrace := tracing.ExtractProcessContext(cmd.Context())
 		ctx = NewContext(ctx, cmd)
 		ctx = flag.NewContext(ctx, cmd.Flags())
 
-		// run the common preparers
-		if ctx, err = prepare(ctx, commonPreparers...); err != nil {
-			return
+		ctx, err := prepare(ctx, commonPreparers...)
+		if err != nil {
+			return err
 		}
 
-		// run the preparers that perform or require authorization
-		if ctx, err = prepare(ctx, authPreparers...); err != nil {
-			return
+		// Config supplies the export credential. Start observing Sprite mutations before
+		// checking the login or resolving the Sprites token.
+		if workflow := workflowCommand(cmd); workflow == spritesCreateWorkflow || workflow == spritesDestroyWorkflow {
+			if inheritedTrace {
+				ctx = tracing.WithDeployTrace(ctx)
+			}
+			return tracing.RunWorkflow(ctx, workflow, "", func(ctx context.Context) error {
+				return runPreparedCommand(ctx, fn, preparers)
+			})
 		}
 
-		// run the preparers specific to the command
-		if ctx, err = prepare(ctx, preparers...); err != nil {
-			return
-		}
-
-		// start task manager using the prepared context
-		task.FromContext(ctx).Start(ctx)
-
-		sendOsMetric(ctx, "started")
-		task.FromContext(ctx).RunFinalizer(func(ctx context.Context) {
-			io := iostreams.FromContext(ctx)
-
-			if !metrics.IsFlushMetricsDisabled(ctx) {
-				err := metrics.FlushMetrics(ctx)
-				if err != nil {
-					fmt.Fprintln(io.ErrOut, "Error spawning metrics process: ", err)
+		return runPreparedCommand(ctx, func(ctx context.Context) error {
+			workflow := workflowCommand(cmd)
+			if inheritedTrace {
+				ctx = tracing.WithDeployTrace(ctx)
+				// These commands (and the subprocess runner) own their trace provider.
+				commandPath := strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
+				switch commandPath {
+				case "deploy", "launch", "trace run":
+				default:
+					if workflow == "" {
+						workflow = "cmd." + strings.ReplaceAll(commandPath, " ", ".")
+					}
 				}
 			}
-		})
 
-		defer func() {
-			if err == nil {
-				sendOsMetric(ctx, "successful")
+			if workflow != "" {
+				return tracing.RunWorkflow(ctx, workflow, appconfig.NameFromContext(ctx), fn)
 			}
-		}()
 
-		// run the command
-		workflow := workflowCommand(cmd)
-		if inheritedTrace {
-			ctx = tracing.WithDeployTrace(ctx)
-			// These commands (and the subprocess runner) own their trace provider.
-			commandPath := strings.TrimPrefix(cmd.CommandPath(), cmd.Root().Name()+" ")
-			switch commandPath {
-			case "deploy", "launch", "trace run":
-			default:
-				if workflow == "" {
-					workflow = "cmd." + strings.ReplaceAll(commandPath, " ", ".")
-				}
-			}
-		}
-		if workflow != "" {
-			err = tracing.RunWorkflow(ctx, workflow, appconfig.NameFromContext(ctx), fn)
-		} else {
-			err = fn(ctx)
-		}
-		if err == nil {
-			// and finally, run the finalizer
-			finalize(ctx)
-		}
+			return fn(ctx)
+		}, preparers)
+	}
+}
 
+func runPreparedCommand(ctx context.Context, run Runner, preparers []preparers.Preparer) (err error) {
+	if ctx, err = prepare(ctx, authPreparers...); err != nil {
 		return
 	}
+	if ctx, err = prepare(ctx, preparers...); err != nil {
+		return
+	}
+
+	task.FromContext(ctx).Start(ctx)
+	sendOsMetric(ctx, "started")
+	task.FromContext(ctx).RunFinalizer(func(ctx context.Context) {
+		if !metrics.IsFlushMetricsDisabled(ctx) {
+			if err := metrics.FlushMetrics(ctx); err != nil {
+				fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Error spawning metrics process: ", err)
+			}
+		}
+	})
+
+	if err = run(ctx); err == nil {
+		finalize(ctx)
+		sendOsMetric(ctx, "successful")
+	} else {
+		err = flapsutil.WithAppAuthorizationHint(ctx, err, appconfig.NameFromContext(ctx), appconfig.NameSourceFromContext(ctx))
+	}
+
+	return err
 }
 
 func prepare(parent context.Context, preparers ...preparers.Preparer) (ctx context.Context, err error) {
@@ -201,18 +209,6 @@ func finalize(ctx context.Context) {
 				Warnf("failed saving cache to %s: %v", path, err)
 		}
 	}
-}
-
-func determineHostname(ctx context.Context) (context.Context, error) {
-	h, err := os.Hostname()
-	if err != nil {
-		return nil, fmt.Errorf("failed determining hostname: %w", err)
-	}
-
-	logger.FromContext(ctx).
-		Debugf("determined hostname: %q", h)
-
-	return state.WithHostname(ctx, h), nil
 }
 
 func determineWorkingDir(ctx context.Context) (context.Context, error) {
@@ -450,12 +446,47 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 	// it's nice to be extra cautious.
 	if cfg.AutoUpdate && !env.IsCI() && update.CanUpdateThisInstallation() {
 		if versionInvalidMsg != "" || current.SignificantlyBehind(latest) {
+			latestRel, err = releaseForAutomaticUpgrade(ctx, cache, versionInvalidMsg != "", update.LatestRelease)
+			if err != nil {
+				return nil, fmt.Errorf("failed to refresh the release before updating: %w", err)
+			}
+			if latestRel == nil {
+				if !silent {
+					fmt.Fprintln(io.ErrOut, "Unable to check for a fresh flyctl release; continuing without updating.")
+				}
+
+				return ctx, nil
+			}
+			// A release may have been withdrawn since the cache was populated.
+			latest, err = version.Parse(latestRel.Version)
+			if err != nil {
+				return nil, fmt.Errorf("invalid refreshed flyctl version: %w", err)
+			}
+			if !latest.Newer(current) || (versionInvalidMsg == "" && !current.SignificantlyBehind(latest)) {
+				if versionInvalidMsg != "" {
+					return nil, errors.New("the installed flyctl version is invalid and no newer release is available")
+				}
+				cache.SetLatestRelease(cache.Channel(), latestRel)
+
+				return ctx, nil
+			}
 			if !silent {
 				fmt.Fprintln(io.ErrOut, colorize.Green(fmt.Sprintf("Automatically updating %s -> %s.", current, latestRel.Version)))
 			}
 
-			err := update.UpgradeInPlace(ctx, io, latestRel.Prerelease, silent)
+			err := update.UpgradeInPlace(ctx, io, latestRel, silent)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(err, update.ErrReleaseUnavailable) && cache.IsCurrentVersionInvalid() == "" {
+					if !silent {
+						fmt.Fprintln(io.ErrOut, "GitHub is unavailable, continuing without updating flyctl.")
+					}
+
+					return ctx, nil
+				}
+
 				return nil, fmt.Errorf("failed to update, and the current version is severely out of date: %w", err)
 			}
 			// Does not return on success
@@ -485,6 +516,32 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 	}
 
 	return ctx, nil
+}
+
+func releaseForAutomaticUpgrade(ctx context.Context, c cache.Cache, updateRequired bool, lookup func(context.Context, string) (*update.Release, error)) (*update.Release, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, automaticUpgradeLookupTimeout)
+	defer cancel()
+
+	release, err := lookup(lookupCtx, c.Channel())
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		if updateRequired {
+			return nil, err
+		}
+
+		return nil, nil
+	}
+	if release == nil {
+		if updateRequired {
+			return nil, errors.New("Fly returned no release")
+		}
+
+		return nil, nil
+	}
+
+	return release, nil
 }
 
 func killOldAgent(ctx context.Context) (context.Context, error) {
@@ -670,6 +727,9 @@ func hasExternallySuppliedToken(ctx context.Context) bool {
 	if env.First(config.AccessTokenEnvKey, config.APITokenEnvKey) != "" {
 		return true
 	}
+	if config.AccessTokenFromFile(ctx) {
+		return true
+	}
 
 	return flag.GetString(ctx, flagnames.AccessToken) != ""
 }
@@ -712,12 +772,13 @@ func handleReLogin(ctx context.Context, reason string) (context.Context, error) 
 			return nil, reloginError(reason)
 		}
 
-		// Attempt to log the user in
-		token, err := webauth.RunWebLogin(ctx, false)
-		if err != nil {
-			return nil, err
+		loginCtx, closeSession := fly.WithCLISessionClient(ctx)
+		token, err := webauth.RunWebLogin(loginCtx, false)
+		if err == nil {
+			err = webauth.SaveToken(loginCtx, token)
 		}
-		if err := webauth.SaveToken(ctx, token); err != nil {
+		closeSession()
+		if err != nil {
 			return nil, err
 		}
 
@@ -885,6 +946,7 @@ func LoadAppConfigIfPresent(ctx context.Context) (context.Context, error) {
 		switch cfg, err := appconfig.LoadConfig(path); {
 		case err == nil:
 			logger.Debugf("app config loaded from %s", path)
+			cfg.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
 			if err := cfg.SetMachinesPlatform(); err != nil {
 				logger.Warnf("WARNING the config file at '%s' is not valid: %s", path, err)
 				var typeErr *json.UnmarshalTypeError
@@ -939,29 +1001,7 @@ var ErrRequireAppName = fmt.Errorf("the config for your app is missing an app na
 // application name via command line arguments, the environment or an application
 // config file (fly.toml). It embeds LoadAppConfigIfPresent.
 func RequireAppName(ctx context.Context) (context.Context, error) {
-	ctx, err := LoadAppConfigIfPresent(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	name := flag.GetApp(ctx)
-	if name == "" {
-		// if there's no flag present, first consult with the environment
-		if name = env.First("FLY_APP"); name == "" {
-			// and then with the config file (if any)
-			if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
-				name = cfg.AppName
-			}
-		}
-	}
-
-	if name == "" {
-		return nil, ErrRequireAppName
-	}
-
-	metrics.SetAppName(name)
-
-	return appconfig.WithName(ctx, name), nil
+	return requireAppName(ctx, flag.GetApp(ctx))
 }
 
 // RequireAppNameNoFlag is a Preparer which makes sure the user has selected an
@@ -970,27 +1010,29 @@ func RequireAppName(ctx context.Context) (context.Context, error) {
 //
 // Identical to RequireAppName but does not check for the --app flag.
 func RequireAppNameNoFlag(ctx context.Context) (context.Context, error) {
+	return requireAppName(ctx, "")
+}
+
+func requireAppName(ctx context.Context, flagApp string) (context.Context, error) {
 	ctx, err := LoadAppConfigIfPresent(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	// First consult with the environment
-	name := env.First("FLY_APP")
+	name, source := flagApp, "--app"
 	if name == "" {
-		// and then with the config file (if any)
+		name, source = env.First("FLY_APP"), "FLY_APP"
+	}
+	if name == "" {
 		if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
-			name = cfg.AppName
+			name, source = cfg.AppName, "app configuration"
 		}
 	}
-
 	if name == "" {
 		return nil, ErrRequireAppName
 	}
-
 	metrics.SetAppName(name)
 
-	return appconfig.WithName(ctx, name), nil
+	return appconfig.WithNameSource(ctx, name, source), nil
 }
 
 // LoadAppNameIfPresent is a Preparer which adds app name if the user has used --app or there appConfig
@@ -1043,10 +1085,19 @@ func ChangeWorkingDirectory(ctx context.Context, wd string) (context.Context, er
 
 // Match canonical Cobra names so aliases emit the same trace root.
 func workflowCommand(cmd *cobra.Command) string {
+	if cmd.Parent() != nil && cmd.Parent().Parent() != nil &&
+		cmd.Parent().Parent().Parent() == cmd.Root() &&
+		cmd.Parent().Parent().Name() == "mpg" && cmd.Parent().Name() == "users" && cmd.Name() == "rotate-password" {
+		return "cmd.mpg.users.rotate-password"
+	}
 	if cmd.Parent() == nil || cmd.Parent().Parent() == nil || cmd.Parent().Parent().Parent() != nil {
 		return ""
 	}
 	switch cmd.Parent().Name() + " " + cmd.Name() {
+	case "sprites create":
+		return spritesCreateWorkflow
+	case "sprites destroy":
+		return spritesDestroyWorkflow
 	case "apps create":
 		return "cmd.apps.create"
 	case "apps destroy":
@@ -1092,6 +1143,8 @@ func workflowCommand(cmd *cobra.Command) string {
 		return "cmd.mpg.create"
 	case "mpg attach":
 		return "cmd.mpg.attach"
+	case "mpg connect":
+		return "cmd.mpg.connect"
 	case "secrets set":
 		return "cmd.secrets.set"
 	}

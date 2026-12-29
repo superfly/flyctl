@@ -6,26 +6,31 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/system"
-	dockerclient "github.com/docker/docker/client"
-	"github.com/docker/docker/errdefs"
-	"github.com/docker/docker/pkg/jsonmessage"
-	"github.com/docker/docker/pkg/progress"
-	"github.com/docker/docker/pkg/streamformatter"
+	"github.com/containerd/errdefs"
+	"github.com/containerd/platforms"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
+	"github.com/moby/buildkit/identity"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
+	"github.com/moby/moby/api/types/jsonstream"
+	"github.com/moby/moby/api/types/system"
+	dockerclient "github.com/moby/moby/client"
+	"github.com/moby/moby/client/pkg/jsonmessage"
+	"github.com/moby/moby/client/pkg/progress"
+	"github.com/moby/moby/client/pkg/streamformatter"
 	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/cmdfmt"
@@ -187,7 +192,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	defer func() {
 		// Don't untag images for remote builder, as people sometimes
 		// run concurrent builds from CI that end up racing with each other
-		// and one of them failing with 404 while calling docker.ImageInspectWithRaw
+		// and one of them failing with 404 while calling docker.ImageInspect
 		if dockerFactory.IsLocal() {
 			clearDeploymentTags(ctx, docker, opts.Tag)
 		}
@@ -230,12 +235,16 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		infoCtx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, fmt.Errorf("fetching Docker server info: %w", context.DeadlineExceeded))
 		defer cancel()
 
-		info, err := docker.Info(infoCtx)
+		infoCtx, infoSpan := tracing.GetTracer().Start(infoCtx, "docker.info", trace.WithAttributes(attribute.Bool("builder.remote", dockerFactory.IsRemote())))
+		defer infoSpan.End()
+		infoCtx, finishHTTP := observeBuilderHTTP(infoCtx, infoSpan)
+		info, err := docker.Info(infoCtx, dockerclient.InfoOptions{})
+		finishHTTP(err)
 		if err != nil {
 			tracing.RecordCancellation(infoCtx, span)
 		}
 
-		return info, err
+		return info.Info, err
 	}()
 	if err != nil {
 		if dockerFactory.IsRemote() {
@@ -263,8 +272,9 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 
 	build.SetBuilderMetaPart2(buildkitEnabled, serverInfo.ServerVersion, fmt.Sprintf("%s/%s/%s", serverInfo.OSType, serverInfo.Architecture, serverInfo.OSVersion))
 	if buildkitEnabled {
-		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs)
+		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote() && !dockerFactory.usedWireguard)
 		if err != nil {
+			err = withBuilderCacheRecoveryAdvice(err, dockerFactory.usesRecreatableBuilder())
 			if dockerFactory.IsRemote() {
 				metrics.SendNoData(ctx, "remote_builder_failure")
 			}
@@ -308,7 +318,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		tb.Done("Pushing image done")
 	}
 
-	img, _, err := docker.ImageInspectWithRaw(ctx, imageID)
+	img, err := docker.ImageInspect(ctx, imageID)
 	if errdefs.IsNotFound(err) && opts.Publish && dockerFactory.apiClient != nil {
 		recovered, lookupErr := resolveMissingBuildImage(ctx, dockerFactory.apiClient, opts, streams.ErrOut, imageID, pushedDigest, buildkitEnabled)
 		if lookupErr != nil {
@@ -387,11 +397,15 @@ func runClassicBuild(ctx context.Context, streams *iostreams.IOStreams, docker *
 		platform = p
 	}
 
-	options := types.ImageBuildOptions{
+	targetPlatform, err := platforms.Parse(platform)
+	if err != nil {
+		return "", errors.Wrap(err, "invalid Docker build platform")
+	}
+	options := dockerclient.ImageBuildOptions{
 		Tags:        []string{opts.Tag},
 		BuildArgs:   buildArgs,
 		AuthConfigs: authConfigs(config.Tokens(ctx).Docker()),
-		Platform:    platform,
+		Platforms:   []ocispec.Platform{targetPlatform},
 		Dockerfile:  dockerfilePath,
 		Target:      opts.Target,
 		NoCache:     opts.NoCache,
@@ -404,8 +418,8 @@ func runClassicBuild(ctx context.Context, streams *iostreams.IOStreams, docker *
 	}
 	defer resp.Body.Close() // skipcq: GO-S2307
 
-	idCallback := func(m jsonmessage.JSONMessage) {
-		var aux types.BuildResult
+	idCallback := func(m jsonstream.Message) {
+		var aux struct{ ID string }
 		if err := json.Unmarshal(*m.Aux, &aux); err != nil {
 			fmt.Fprintf(streams.Out, "failed to parse aux message: %v", err)
 		}
@@ -474,7 +488,7 @@ func solveOptFromImageOptions(opts ImageOptions, dockerfilePath string, buildArg
 	}, nil
 }
 
-func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string) (string, error) {
+func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string, remoteHTTPS bool) (string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_image",
 		trace.WithAttributes(opts.ToSpanAttributes()...),
 		trace.WithAttributes(attribute.String("type", "buildkit")),
@@ -482,19 +496,34 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	defer span.End()
 
 	// Connect to Docker Engine's embedded Buildkit.
-	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
-		return dialDockerBuildkit(ctx, docker)
+	var builderPassword func() string
+	if remoteHTTPS {
+		builderPassword = config.Tokens(ctx).Docker
 	}
-	bc, err := client.New(ctx, "", client.WithContextDialer(dialer))
+	dialer := client.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+		return dialDockerBuildkit(ctx, docker, opts.AppName, builderPassword)
+	})
+	bc, err := client.New(buildkitTracingContext(ctx), "", dialer)
 	if err != nil {
 		return "", err
 	}
 
+	// BuildKit's session and status streams can outlive the build context.
+	// Closing the client also cancels any pending gRPC connection attempt.
+	closeClient := func() { _ = bc.Close() }
+	stop := context.AfterFunc(ctx, closeClient)
+	defer func() {
+		if stop() {
+			closeClient()
+		}
+	}()
+
 	// Build the image.
 	statusCh := make(chan *client.SolveStatus)
+	buildCtx := ctx
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(newDisplay(statusCh))
-	var res *client.SolveResponse
+	var imageID string
 	eg.Go(func() error {
 		options, err := solveOptFromImageOptions(opts, dockerfilePath, buildArgs)
 		if err != nil {
@@ -514,10 +543,20 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 			secretsprovider.FromMap(secrets),
 		)
 
-		res, err = bc.Solve(ctx, nil, options, statusCh)
+		options.Ref = identity.NewID()
+		res, err := bc.Solve(withSolveContexts(ctx, buildCtx), nil, options, statusCh)
 		if err != nil {
+			if remoteHTTPS && ctx.Err() == nil && opts.ImageLabel == "" && deploymentLabel(opts.Tag) && solveDisconnected(err) {
+				imageID = completedDockerSolve(ctx, dialer, docker, options.Ref, opts.Tag)
+				span.SetAttributes(attribute.Bool("buildkit.solve.recovered", imageID != ""))
+				if imageID != "" {
+					return nil
+				}
+			}
+
 			return err
 		}
+		imageID = res.ExporterResponse[exptypes.ExporterImageDigestKey]
 
 		return nil
 	})
@@ -527,21 +566,17 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 		return "", err
 	}
 
-	return res.ExporterResponse[exptypes.ExporterImageDigestKey], nil
-}
-
-func pushToFly(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) error {
-	_, err := pushToFlyWithDigest(ctx, docker, streams, tag)
-
-	return err
+	return imageID, nil
 }
 
 func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) (pushed digest.Digest, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "push_image_to_registry", trace.WithAttributes(attribute.String("tag", tag)))
 	defer span.End()
+	phase := "daemon_request"
 
 	defer func() {
 		if err != nil {
+			span.SetAttributes(attribute.String("registry.push.failure_phase", phase))
 			tracing.RecordError(ctx, span, err, "failed to push to fly registry")
 		}
 	}()
@@ -549,29 +584,51 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 	metrics.Started(ctx, "image_push")
 	sendImgPushMetrics := metrics.StartTiming(ctx, "image_push/duration")
 
-	pushResp, err := docker.ImagePush(ctx, tag, image.PushOptions{
+	authTrace := new(pushAuthTrace)
+	pushResp, err := docker.ImagePush(context.WithValue(ctx, pushAuthKey{}, authTrace), tag, dockerclient.ImagePushOptions{
 		RegistryAuth: flyRegistryAuth(config.Tokens(ctx).Docker()),
 	})
+	authTrace.record(span)
 	metrics.Status(ctx, "image_push", err == nil)
 
 	if err != nil {
+		// Docker can also return the upload URL in an HTTP error outside the stream.
+		if message := err.Error(); uploadURL.MatchString(message) {
+			err = errors.New(uploadURL.ReplaceAllString(message, "[registry upload]"))
+		}
 		return "", errors.Wrap(err, "error pushing image to registry")
 	}
 	defer pushResp.Close() // skipcq: GO-S2307
 	sendImgPushMetrics()
 
-	err = jsonmessage.DisplayJSONMessagesStream(pushResp, streams.ErrOut, streams.StderrFd(), streams.IsStderrTTY(), func(m jsonmessage.JSONMessage) {
-		var result types.PushResult
-		if json.Unmarshal(*m.Aux, &result) == nil && result.Tag != "" && strings.HasSuffix(tag, ":"+result.Tag) {
-			if d, err := digest.Parse(result.Digest); err == nil {
-				pushed = d
-			}
-		}
-	})
+	phase = "status_stream"
+	receipt := &pushReceipt{decoder: json.NewDecoder(pushResp), tag: tag}
+	err = jsonmessage.DisplayJSONMessagesStream(receipt, streams.ErrOut, streams.StderrFd(), streams.IsStderrTTY(), nil)
 	if err != nil {
-		var msgerr *jsonmessage.JSONError
+		var msgerr *jsonstream.Error
 
 		if errors.As(err, &msgerr) {
+			phase = "daemon_report"
+			if registryPushResponseClosed(err) {
+				phase = "response_closed"
+			}
+			if registryBlobHeaderTimeout(msgerr.Message, tag) {
+				// Don't forward the upload URL (including its state) to logs or traces.
+				phase = "blob_lookup_headers"
+				if strings.HasPrefix(msgerr.Message, "failed commit on ref ") {
+					phase = "layer_commit_headers"
+				}
+				return "", ErrRegistryBlobTimeout
+			}
+			if registryLayerWriteFailed(msgerr.Message, tag) {
+				phase = "layer_write"
+				return "", ErrRegistryLayerWrite
+			}
+			if registryBlobRequest(err, tag) {
+				return "", errRegistryBlobBadGateway
+			}
+			// A rejected timeout or the second push can also carry upload state.
+			msgerr.Message = uploadURL.ReplaceAllString(msgerr.Message, "[registry upload]")
 			if msgerr.Message == "denied: requested access to the resource is denied" {
 				return "", &RegistryUnauthorizedError{Tag: tag}
 			}
@@ -580,24 +637,137 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 		return "", errors.Wrap(err, "error rendering push status stream")
 	}
 
-	return pushed, nil
+	return receipt.digest, nil
 }
 
-func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (DeploymentImage, digest.Digest, error) {
+// Docker's renderer only calls back for aux messages. Inspect one raw message
+// at a time and pass it through unchanged so Docker still renders progress
+// and reports stream errors.
+type pushReceipt struct {
+	decoder  *json.Decoder
+	pending  json.RawMessage
+	tag      string
+	digest   digest.Digest
+	conflict bool
+}
+
+func (r *pushReceipt) Read(p []byte) (int, error) {
+	if len(r.pending) == 0 {
+		if err := r.decoder.Decode(&r.pending); err != nil {
+			return 0, err
+		}
+		var m pushMessage
+		if json.Unmarshal(r.pending, &m) == nil {
+			r.observe(m)
+		}
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+
+	return n, nil
+}
+
+// Moby omits the legacy progress field. Keep it here so a progress update
+// cannot be mistaken for a completed push.
+type pushMessage struct {
+	jsonstream.Message
+	ProgressMessage string `json:"progress"`
+}
+
+// The containerd image store can send only this status, without an aux receipt.
+var pushStatus = regexp.MustCompile(`^([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}): digest: (sha256:[0-9a-f]{64}) size: ([1-9][0-9]*)$`)
+
+func (r *pushReceipt) observe(m pushMessage) {
+	var result struct {
+		Tag, Digest string
+		Size        int
+	}
+	if m.Aux != nil {
+		if json.Unmarshal(*m.Aux, &result) != nil {
+			return
+		}
+	} else {
+		match := pushStatus.FindStringSubmatch(m.Status)
+		if match == nil || m.ID != "" || m.Progress != nil || m.ProgressMessage != "" || m.Stream != "" {
+			return
+		}
+		if _, err := strconv.ParseInt(match[3], 10, 64); err != nil {
+			return
+		}
+		result.Tag, result.Digest = match[1], match[2]
+	}
+	if r.conflict || result.Tag == "" || strings.Contains(result.Tag, ":") || !strings.HasSuffix(r.tag, ":"+result.Tag) {
+		return
+	}
+	d, err := digest.Parse(result.Digest)
+	if err != nil || (r.digest != "" && r.digest != d) {
+		r.digest, r.conflict = "", true
+		return
+	}
+	r.digest = d
+}
+
+func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (result DeploymentImage, resultDigest digest.Digest, retErr error) {
 	image := DeploymentImage{Tag: opts.Tag}
 	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-	if err == nil || ctx.Err() != nil || !registryBlobRequest(err, opts.Tag) {
+	if err == nil {
+		image.pinDigest = pushed.String()
+		return image, pushed, nil
+	}
+	// The digest-pinned path can perform several operations. Summarize the
+	// recovery on the caller once, without retaining the original error text.
+	operation, recovery := "other", "ineligible"
+	defer func() {
+		trace.SpanFromContext(ctx).AddEvent("registry.push.recovery", trace.WithAttributes(
+			attribute.String("registry.push.failure", operation),
+			attribute.String("registry.push.recovery", recovery),
+			attribute.Bool("registry.push.recovered", retErr == nil),
+		))
+	}()
+	if ctx.Err() != nil {
+		recovery = "context_done"
 		return image, pushed, err
 	}
+	var reason string
+	switch {
+	case errors.Is(err, ErrRegistryBlobTimeout):
+		operation = "blob_headers"
+		reason = "Registry blob request timed out."
+	case errors.Is(err, errRegistryBlobBadGateway):
+		operation = "blob_gateway"
+		reason = "Registry returned 502 for a blob."
+	case registryCredentialExpired(err):
+		operation = "credential_expired"
+		reason = "Registry credential expired during the image push."
+	case registryPushResponseClosed(err), errors.Is(err, ErrRegistryLayerWrite):
+		operation = "response_closed"
+		if errors.Is(err, ErrRegistryLayerWrite) {
+			operation = "layer_write"
+		}
+		reason = "Registry connection closed during the image push."
+	default:
+		return image, pushed, err
+	}
+
+	recovery = "tag_ineligible"
 	switch {
 	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
-		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying image push once.")
+		fmt.Fprintln(streams.ErrOut, reason, "Retrying image push once.")
+		recovery = "retry_tag"
+		firstErr := err
 		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-	case opts.ImageLabel != "" && imageID != "":
-		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying the image built by digest.")
+		image.pinDigest = pushed.String()
+		if err != nil && IsRegistryBlobTransportError(firstErr) {
+			return image, "", fmt.Errorf("%w (retry failed: %w)", firstErr, err)
+		}
+	case opts.ImageLabel != "" && imageID == "":
+		recovery = "no_image_identity"
+	case opts.ImageLabel != "":
+		fmt.Fprintln(streams.ErrOut, reason, "Retrying the image built by digest.")
+		recovery = "digest_pinned"
 		verified, recoveryErr := pushBuiltManifest(ctx, docker, streams, opts.Tag, imageID)
 		if recoveryErr != nil {
-			return image, "", fmt.Errorf("%w (digest-pinned recovery failed: %v)", err, recoveryErr)
+			return image, "", fmt.Errorf("%w (digest-pinned recovery failed: %w)", err, recoveryErr)
 		}
 		image.Digest = verified.String()
 		image.Tag += "@" + image.Digest
@@ -606,6 +776,108 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 	}
 
 	return image, pushed, err
+}
+
+// ErrRegistryBlobTimeout identifies a push failure after the image was built.
+// Switching builder transports must not restart the build or the retry budget.
+var ErrRegistryBlobTimeout = errors.New("registry blob request timed out awaiting response headers")
+
+// ErrRegistryLayerWrite marks a closed connection while uploading a built layer.
+var ErrRegistryLayerWrite = errors.New("registry connection closed while writing an image layer")
+
+// IsRegistryBlobTransportError identifies failures that must not restart the
+// build or fall back to a different image after the push attempt.
+func IsRegistryBlobTransportError(err error) bool {
+	return errors.Is(err, ErrRegistryBlobTimeout) || errors.Is(err, ErrRegistryLayerWrite)
+}
+
+var errRegistryBlobBadGateway = errors.New("registry returned 502 for a blob")
+var uploadURL = regexp.MustCompile(`(?i)https?://[^"\\\s]+(?:/blobs/uploads/|\?_state=)[^"\\\s]*`)
+
+// Docker reports the upload digest as a query parameter, usually URL-escaped.
+var layerUpload = regexp.MustCompile(`^[a-zA-Z0-9_-]+\?(?:_state=[a-zA-Z0-9_-]+(?:=|%3[Dd]){0,2}&)?digest=sha256(?::|%3[Aa])([a-f0-9]{64})$`)
+
+func registryBlobHeaderTimeout(message, tag string) bool {
+	request, ok := strings.CutSuffix(message, `": net/http: timeout awaiting response headers`)
+	if !ok {
+		return false
+	}
+	ref, err := name.NewTag(tag, name.StrictValidation)
+	if err != nil || ref.RegistryStr() != registryAuth("").ServerAddress {
+		return false
+	}
+	base := "https://" + ref.RegistryStr() + "/v2/" + ref.RepositoryStr() + "/blobs/"
+	if blob, ok := strings.CutPrefix(request, `failed to do request: Head "`+base); ok {
+		d, err := digest.Parse(blob)
+		return err == nil && d.Algorithm() == digest.SHA256
+	}
+
+	commit, ok := strings.CutPrefix(request, `failed commit on ref "layer-`)
+	if !ok {
+		return false
+	}
+	layer, upload, ok := strings.Cut(commit, `": failed to do request: Put "`+base+"uploads/")
+	if !ok {
+		return false
+	}
+	match := layerUpload.FindStringSubmatch(upload)
+
+	return match != nil && layer == "sha256:"+match[1]
+}
+
+func registryLayerWriteFailed(message, tag string) bool {
+	request, connection, ok := strings.Cut(message, `": write tcp `)
+	if !ok {
+		return false
+	}
+	endpoints, cause, ok := strings.Cut(connection, ": ")
+	if !ok {
+		return false
+	}
+	switch cause {
+	case "write: broken pipe", "write: connection reset by peer", "use of closed network connection":
+	default:
+		return false
+	}
+	local, peer, ok := strings.Cut(endpoints, "->")
+	if !ok {
+		return false
+	}
+	for _, endpoint := range []string{local, peer} {
+		addr, err := netip.ParseAddrPort(endpoint)
+		if err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" {
+			return false
+		}
+	}
+	ref, err := name.NewTag(tag, name.StrictValidation)
+	if err != nil || ref.RegistryStr() != registryAuth("").ServerAddress {
+		return false
+	}
+	base := "https://" + ref.RegistryStr() + "/v2/" + ref.RepositoryStr() + "/blobs/uploads/"
+	upload, ok := strings.CutPrefix(request, `failed to copy: failed to do request: Put "`+base)
+
+	return ok && layerUpload.MatchString(upload)
+}
+
+func registryCredentialExpired(err error) bool {
+	var msg *jsonstream.Error
+	if !errors.As(err, &msg) {
+		return false
+	}
+
+	return msg.Message == "unauthorized: token expired"
+}
+
+func registryPushResponseClosed(err error) bool {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var msg *jsonstream.Error
+	if !errors.As(err, &msg) {
+		return false
+	}
+
+	return msg.Message == "EOF" || msg.Message == "unexpected EOF"
 }
 
 func deploymentLabel(tag string) bool {
@@ -620,7 +892,7 @@ func deploymentLabel(tag string) bool {
 	return err == nil
 }
 func registryBlobRequest(err error, tag string) bool {
-	var msg *jsonmessage.JSONError
+	var msg *jsonstream.Error
 	if !errors.As(err, &msg) {
 		return false
 	}

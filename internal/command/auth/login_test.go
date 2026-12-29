@@ -42,7 +42,6 @@ func loginTestContext(t *testing.T, dir, apiBaseURL, code string) (context.Conte
 		Tokens:     new(tokens.Tokens),
 	})
 	ctx = state.WithConfigDirectory(ctx, dir)
-	ctx = state.WithHostname(ctx, "test-host")
 	ctx = iostreams.NewContext(ctx, streams)
 	ctx = logger.NewContext(ctx, logger.New(stderr, logger.Info, false))
 

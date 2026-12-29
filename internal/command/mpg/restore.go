@@ -21,9 +21,14 @@ new cluster, leaving the source cluster unchanged. The restored cluster is
 provisioned asynchronously in the same organization and billed separately.
 
 Pass exactly one of --backup-id or --pitr-time. Point-in-time restore is
-not available for v1 clusters. Find backup IDs with
+not available for v1 clusters or clusters on the Developer plan; restore
+those from a backup instead. Find backup IDs with
 ` + "`fly mpg backup list`" + `, adding --all for backups older than 24 hours. The command returns once the restore starts
 and prints the new cluster's ID; check on it with ` + "`fly mpg status`" + `.
+
+For v2 clusters, use --region to choose where to restore. The API determines
+which regions are available and picks one if you omit --region. The command
+prints the new cluster's region. v1 clusters don't support --region.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -36,10 +41,14 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg restore <CLUSTER_ID> --backup-id <BACKUP_ID>
+  fly mpg restore <CLUSTER_ID> --pitr-time <RFC3339_TIME> --name my-db-restored
+  fly mpg restore <CLUSTER_ID> --backup-id <BACKUP_ID> --region iad`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,
+		flag.Region(),
 		flag.String{
 			Name:        "backup-id",
 			Description: "The backup ID to restore from",
@@ -63,6 +72,7 @@ func runRestore(ctx context.Context) error {
 	backupID := flag.GetString(ctx, "backup-id")
 	pitrTime := flag.GetString(ctx, "pitr-time")
 	name := flag.GetString(ctx, "name")
+	region := flag.GetRegion(ctx)
 	if backupID == "" && pitrTime == "" {
 		return fmt.Errorf("one of --backup-id or --pitr-time is required")
 	}
@@ -82,12 +92,15 @@ func runRestore(ctx context.Context) error {
 	if pitrTime != "" && cluster.Version == mpg.VersionV1 {
 		return fmt.Errorf("point-in-time restore is not supported for this cluster")
 	}
+	if region != "" && cluster.Version == mpg.VersionV1 {
+		return fmt.Errorf("--region is not supported for this cluster")
+	}
 
 	return tracing.WorkflowPhase(ctx, "request_restore", func(ctx context.Context) error {
 		if cluster.Version == mpg.VersionV1 {
 			return cmdv1.RunRestore(ctx, cluster.Id, backupID, name)
 		}
 
-		return cmdv2.RunRestore(ctx, cluster.Id, backupID, name, pitrTime)
+		return cmdv2.RunRestore(ctx, cluster.Id, backupID, name, pitrTime, region)
 	})
 }

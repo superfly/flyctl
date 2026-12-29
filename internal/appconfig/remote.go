@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -34,7 +35,7 @@ func FromRemoteAppForGroups(ctx context.Context, appName string, groups []string
 		return nil, err
 	}
 	if err := cfg.SetMachinesPlatform(); err != nil {
-		return nil, err
+		return nil, tracing.MachineFailureSite(ctx, "config.platform", err)
 	}
 	cfg.AppName = appName
 
@@ -44,7 +45,7 @@ func FromRemoteAppForGroups(ctx context.Context, appName string, groups []string
 func fallbackConfigForGroups(ctx context.Context, client flyutil.Client, appName string, groups []string, releaseErr error) (*Config, error) {
 	activeMachines, err := machine.ListActive(ctx, appName)
 	if err != nil {
-		return nil, fmt.Errorf("error listing active machines for %s app: %w", appName, err)
+		return nil, tracing.MachineFailureSite(ctx, "config.list", fmt.Errorf("error listing active machines for %s app: %w", appName, err))
 	}
 	if len(groups) > 0 && len(activeMachines) == 0 && transientReleaseError(releaseErr) {
 		return recoverReleaseConfig(ctx, client, appName, groups[0], "there are no active Machines", releaseErr)
@@ -55,7 +56,7 @@ func fallbackConfigForGroups(ctx context.Context, client flyutil.Client, appName
 	machines := machine.NewMachineSet(flapsClient, io, appName, activeMachines, true)
 	cfg, warnings, err := FromAppAndMachineSet(ctx, appName, machines)
 	if err != nil {
-		return nil, fmt.Errorf("failed to grab app config from existing machines, error: %w", err)
+		return nil, tracing.MachineFailureSite(ctx, "config.rebuild", fmt.Errorf("failed to grab app config from existing machines, error: %w", err))
 	}
 	names := cfg.ProcessNames()
 	for _, group := range groups {
@@ -79,10 +80,12 @@ func recoverReleaseConfig(ctx context.Context, client flyutil.Client, appName, g
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, tracing.MachineFailureSite(ctx, "config.recovery", ctx.Err())
 	}
+	site := "config.release_missing"
 	reason := "the release has no stored config"
 	if releaseErr != nil {
+		site = "config.release_error"
 		reason = "the release config could not be loaded"
 		var httpErr *graphql.HTTPError
 		if errors.As(releaseErr, &httpErr) {
@@ -90,7 +93,7 @@ func recoverReleaseConfig(ctx context.Context, client flyutil.Client, appName, g
 		}
 	}
 
-	return nil, fmt.Errorf("could not verify process group %q: %s and %s", group, reason, fallbackReason)
+	return nil, tracing.MachineFailureSite(ctx, site, fmt.Errorf("could not verify process group %q: %s and %s", group, reason, fallbackReason))
 }
 
 func transientReleaseError(err error) bool {

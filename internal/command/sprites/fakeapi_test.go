@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,30 @@ type spritesAPI struct {
 	failExec       int
 	failExecStatus int
 
+	// refuseExec, if set, reports whether to refuse a command with a 429
+	// before it starts.
+	refuseExec func(args []string) bool
+
+	// failFSWrite makes that many filesystem writes fail with this status first.
+	failFSWrite       int
+	failFSWriteStatus int
+	failFSWriteBody   string
+	fsWriteAttempts   int
+
+	// mountedDir, if set, is a directory commands see a mounted filesystem at.
+	// The file API writes under the mount, which underMount collects.
+	mountedDir string
+	underMount []string
+
+	// onFSWrite, if set, is called once each filesystem write has been read.
+	// Only then does the request's context end if the client goes away.
+	onFSWrite func(r *http.Request)
+
+	// startDelay holds up the first filesystem write or exec connection, as
+	// for a sprite that has to start.
+	startDelay time.Duration
+	start      sync.Once
+
 	// tcp handles a proxied TCP connection to a port in the sprite. The
 	// default echoes.
 	tcp func(port int, conn io.ReadWriter)
@@ -51,6 +76,9 @@ type fakeSprite struct {
 	checkpoints []map[string]any
 	sessions    []map[string]any
 	killed      []string
+	// keepSessions keeps a session listed after it is signalled, as for a
+	// command that ignores the signal.
+	keepSessions bool
 
 	// unreadable paths list as files but fail to read, as symlinks to
 	// directories and dangling symlinks do.
@@ -232,6 +260,10 @@ func (a *spritesAPI) serveCollection(w http.ResponseWriter, r *http.Request) {
 func (a *spritesAPI) serveSprite(w http.ResponseWriter, r *http.Request, name string, sp *fakeSprite, parts []string) {
 	route := strings.Join(parts, "/")
 
+	if parts := strings.Join(parts, "/"); parts == "exec" || parts == "fs/write" {
+		a.start.Do(func() { time.Sleep(a.startDelay) })
+	}
+
 	switch {
 	case route == "" && r.Method == http.MethodGet:
 		a.mu.Lock()
@@ -245,12 +277,18 @@ func (a *spritesAPI) serveSprite(w http.ResponseWriter, r *http.Request, name st
 
 		w.WriteHeader(http.StatusNoContent)
 	case route == "" && r.Method == http.MethodPut:
+		// As the v1 API does: labels replace the sprite's, and a request
+		// needs url_settings or labels.
 		var req struct {
 			URLSettings map[string]any `json:"url_settings"`
-			Labels      []string       `json:"labels"`
-			ClearLabels bool           `json:"clear_labels"`
+			Labels      *[]string      `json:"labels"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		if req.URLSettings == nil && req.Labels == nil {
+			jsonReply(w, http.StatusBadRequest, map[string]any{"error": "request must include url_settings or labels"})
+			return
+		}
 
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -259,12 +297,8 @@ func (a *spritesAPI) serveSprite(w http.ResponseWriter, r *http.Request, name st
 			sp.info["url_settings"] = req.URLSettings
 		}
 
-		if req.ClearLabels {
-			delete(sp.info, "labels")
-		}
-
-		if len(req.Labels) > 0 {
-			sp.info["labels"] = req.Labels
+		if req.Labels != nil {
+			sp.info["labels"] = *req.Labels
 		}
 
 		jsonReply(w, http.StatusOK, sp.info)
@@ -439,7 +473,48 @@ func (a *spritesAPI) serveFS(w http.ResponseWriter, r *http.Request, sp *fakeSpr
 			_, _ = w.Write(file.data)
 		}
 	case "write":
+		if a.mountedDir != "" && path.Dir(abs) == a.mountedDir {
+			a.underMount = append(a.underMount, path.Base(abs))
+			jsonReply(w, http.StatusOK, map[string]any{"path": abs})
+
+			return
+		}
+
+		// The empty file a large push sends first. The hooks below are about
+		// the writes that carry data.
+		if strings.HasSuffix(abs, ".probe") {
+			sp.putFile(abs, "", "600")
+			jsonReply(w, http.StatusOK, map[string]any{"path": abs})
+
+			return
+		}
+
+		a.fsWriteAttempts++
+		if a.failFSWrite > 0 {
+			a.failFSWrite--
+
+			// No status means the connection drops.
+			if a.failFSWriteStatus == 0 {
+				panic(http.ErrAbortHandler)
+			}
+
+			w.Header().Set("Fly-Request-Id", "req-write")
+			w.WriteHeader(a.failFSWriteStatus)
+			_, _ = w.Write([]byte(a.failFSWriteBody))
+
+			return
+		}
+
 		data, _ := io.ReadAll(r.Body)
+		if a.onFSWrite != nil {
+			a.onFSWrite(r)
+		}
+
+		if sp.info["backend"] == "sprites_2" && int64(len(data)) > maxFileWrite {
+			jsonReply(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "file_too_large"})
+			return
+		}
+
 		mode, _ := strconv.ParseUint(query.Get("mode"), 8, 32)
 		sp.putFile(abs, string(data), fmt.Sprintf("%o", mode))
 
@@ -456,6 +531,10 @@ func (a *spritesAPI) serveExec(w http.ResponseWriter, r *http.Request, sp *fakeS
 	if len(parts) == 2 && parts[1] == "kill" && r.Method == http.MethodPost {
 		a.mu.Lock()
 		sp.killed = append(sp.killed, parts[0]+" "+r.URL.RawQuery)
+		// A signalled session ends, unless a test keeps it with keepSessions.
+		if !sp.keepSessions {
+			sp.sessions = slices.DeleteFunc(sp.sessions, func(s map[string]any) bool { return s["id"] == parts[0] })
+		}
 		a.mu.Unlock()
 
 		ndjson(w,
@@ -494,6 +573,9 @@ func (a *spritesAPI) serveExec(w http.ResponseWriter, r *http.Request, sp *fakeS
 	}
 
 	status, handler := a.failExecStatus, a.exec
+	if a.refuseExec != nil && a.refuseExec(query["cmd"]) {
+		fail, status = true, http.StatusTooManyRequests
+	}
 	a.mu.Unlock()
 
 	if fail {

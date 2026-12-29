@@ -146,7 +146,7 @@ func TestRunStatusHuman(t *testing.T) {
 				},
 			})
 
-			err := RunStatus(ctx, "mpg-123")
+			err := RunStatus(ctx, &mpg.Cluster{Id: "mpg-123"})
 			if test.wantErr != "" {
 				require.ErrorContains(t, err, test.wantErr)
 				require.Equal(t, 1, publicCalls)
@@ -223,7 +223,7 @@ func TestRunStatusJSON(t *testing.T) {
 				},
 			})
 
-			err := RunStatus(ctx, "mpg-123")
+			err := RunStatus(ctx, &mpg.Cluster{Id: "mpg-123"})
 			require.Equal(t, 1, legacyCalls)
 			if test.wantErr != "" {
 				require.ErrorContains(t, err, test.wantErr)

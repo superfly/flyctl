@@ -3,7 +3,10 @@ package cmdv2
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -12,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -62,11 +66,14 @@ func samplePlan() *CreatePlanDisplay {
 
 // sampleRegions returns the region list returned by the mocked GetRegions
 // call. Codes here drive the explicit --region validation, the empty-list
-// short-circuit, and the interactive-prompt option list.
+// short-circuit, and the interactive-prompt option list. ord is deprecated
+// and sfo has no MPG, so neither is ever offered.
 func sampleRegions() []fly.Region {
 	return []fly.Region{
 		{Code: "iad", Name: "Ashburn, Virginia (US)", MPGAvailable: true},
 		{Code: "lax", Name: "Los Angeles, California (US)", MPGAvailable: true},
+		{Code: "ord", Name: "Chicago, Illinois (US)", MPGAvailable: true, Deprecated: true},
+		{Code: "sfo", Name: "San Francisco, California (US)"},
 	}
 }
 
@@ -122,10 +129,16 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 			wantCreateHit: true,
 		},
 		{
+			name:          "explicit deprecated MPG region is left to the server",
+			regionFlag:    "ord",
+			regions:       sampleRegions(),
+			wantCreateHit: true,
+		},
+		{
 			name:       "explicit invalid region returns error with available codes from the same call",
 			regionFlag: "sfo",
 			regions:    sampleRegions(),
-			wantErr:    "region sfo is not available for Managed Postgres. Available regions: [iad lax]",
+			wantErr:    "region sfo is not available for Managed Postgres. Available regions: [iad lax] (fly platform regions shows them in its MPG column)",
 		},
 		{
 			name:    "empty region list returns legacy error unchanged",
@@ -158,7 +171,7 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 					require.Equal(t, "16", req.PGMajorVersion)
 					require.Equal(t, 10, req.DiskSizeGB)
 					require.Equal(t, "my-cluster", req.Name)
-					require.Equal(t, "lax", req.Region)
+					require.Equal(t, test.regionFlag, req.Region)
 					require.True(t, req.PostGISEnabled)
 
 					return flaps.ManagedPostgresCluster{ID: "mpg-123", Region: req.Region, DiskSizeGB: req.DiskSizeGB, PostGISEnabled: req.PostGISEnabled}, nil
@@ -184,7 +197,7 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 }
 
 // TestRunCreate_InteractivePromptRegion verifies that when --region is not
-// set, the region options are built from mpgutil.AvailableRegions (so the
+// set, the region options are built from mpgutil.OpenRegions (so the
 // prompt path is wired to the same data source as the explicit path). Without
 // a terminal the prompt can't run, so the error has to name --region and list
 // those regions instead of a bare "prompt: non interactive".
@@ -416,11 +429,17 @@ func TestRunCreate_Credentials(t *testing.T) {
 		wantCredsCalls int
 	}{
 		{
-			name:           "happy path prints pooler-based URI",
-			plan:           "basic",
-			password:       "secret",
-			credsUsername:  "fly-user",
-			wantInOutput:   []string{"postgres://fly-user:secret@pooler.example.test:6432/fly-db", "Connection string: "},
+			name:          "happy path prints pooler-based URI",
+			plan:          "basic",
+			password:      "secret",
+			credsUsername: "fly-user",
+			wantInOutput: []string{
+				"postgres://fly-user:secret@pooler.example.test:6432/fly-db",
+				"Connection string: ",
+				"works only from your organization's private network",
+				"fly mpg proxy ",
+				"postgres://fly-user:secret@127.0.0.1:16380/fly-db",
+			},
 			wantNotInOut:   []string{"direct.example.test"},
 			wantCredsCalls: 1,
 		},
@@ -531,6 +550,120 @@ func TestRunCreate_Credentials(t *testing.T) {
 	}
 }
 
+// TestRunCreate_JSON checks that --json prints only the result on stdout,
+// with the private connection string and a localhost string for fly mpg
+// proxy, and sends the progress text to stderr.
+func TestRunCreate_JSON(t *testing.T) {
+	io, _, stdout, stderr := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), io)
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("region", "", "")
+	require.NoError(t, flags.Set("region", "iad"))
+	ctx = flagctx.NewContext(ctx, flags)
+
+	params := sampleParams()
+	params.OrgID = 7
+	params.JSONOutput = true
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+			return &flaps.RegionData{Regions: sampleRegions()}, nil
+		},
+		CreateManagedPostgresClusterFunc: func(context.Context, flaps.CreateManagedPostgresClusterRequest) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: "mpg-123", Region: "iad", DiskSizeGB: 10, PostGISEnabled: true}, nil
+		},
+		GetManagedPostgresClusterFunc: func(context.Context, string) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: "mpg-123", Status: flaps.ManagedPostgresStatusReady, Plan: "basic", Endpoints: clusterEndpoints()}, nil
+		},
+		GetManagedPostgresUserCredentialsFunc: func(context.Context, string, string) (flaps.ManagedPostgresUserCredentials, error) {
+			return flaps.ManagedPostgresUserCredentials{Username: "fly-user", Password: "p@ss"}, nil
+		},
+	})
+	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{})
+
+	require.NoError(t, RunCreate(ctx, "my-org", params, samplePlan()))
+
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got), "stdout must be only JSON\nstdout: %s", stdout.String())
+	require.Equal(t, map[string]any{
+		"id":                      "mpg-123",
+		"name":                    "my-cluster",
+		"organization":            "my-org",
+		"region":                  "iad",
+		"plan":                    "basic",
+		"volume_size_gb":          float64(10),
+		"postgis":                 true,
+		"connection_string":       "postgres://fly-user:p%40ss@pooler.example.test:6432/fly-db",
+		"proxy_command":           "fly mpg proxy mpg-123 --local-port 16380",
+		"proxy_connection_string": "postgres://fly-user:p%40ss@127.0.0.1:16380/fly-db",
+		"dashboard_url":           "https://fly.io/dashboard/my-org/managed_postgres/mpg-123",
+	}, got)
+	require.Contains(t, stderr.String(), "Waiting for cluster my-cluster (mpg-123) to be ready")
+	require.NotContains(t, stderr.String(), "Connection string")
+}
+
+// TestRunCreate_TextOutput pins the output without --json: every progress
+// line and the result stay on stdout, nothing goes to stderr, and stdout is
+// not JSON.
+func TestRunCreate_TextOutput(t *testing.T) {
+	io, _, stdout, stderr := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), io)
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("region", "", "")
+	require.NoError(t, flags.Set("region", "iad"))
+	ctx = flagctx.NewContext(ctx, flags)
+
+	params := sampleParams()
+	params.OrgID = 7
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+			return &flaps.RegionData{Regions: sampleRegions()}, nil
+		},
+		CreateManagedPostgresClusterFunc: func(context.Context, flaps.CreateManagedPostgresClusterRequest) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: "mpg-123", Region: "iad", DiskSizeGB: 10, PostGISEnabled: true}, nil
+		},
+		GetManagedPostgresClusterFunc: func(context.Context, string) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: "mpg-123", Status: flaps.ManagedPostgresStatusReady, Plan: "basic", Endpoints: clusterEndpoints()}, nil
+		},
+		GetManagedPostgresUserCredentialsFunc: func(context.Context, string, string) (flaps.ManagedPostgresUserCredentials, error) {
+			return flaps.ManagedPostgresUserCredentials{Username: "fly-user", Password: "secret"}, nil
+		},
+	})
+	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{})
+
+	require.NoError(t, RunCreate(ctx, "my-org", params, samplePlan()))
+
+	require.Equal(t, `Selected Plan: Basic
+  CPU: 1
+  Memory: 256MB
+  Price: $5 per month
+
+Waiting for cluster my-cluster (mpg-123) to be ready...
+You can view the cluster in the UI at: https://fly.io/dashboard/my-org/managed_postgres/mpg-123
+You can cancel this wait with Ctrl+C - the cluster will continue provisioning in the background.
+Once ready, you can connect to the database with: fly mpg connect mpg-123
+
+
+Managed Postgres cluster created successfully!
+  ID: mpg-123
+  Name: my-cluster
+  Organization: my-org
+  Region: iad
+  Plan: basic
+  Volume Size: 10GB
+  PostGIS: true
+  Connection string: postgres://fly-user:secret@pooler.example.test:6432/fly-db
+
+The connection string works only from your organization's private network,
+such as your Fly apps (use `+"`fly mpg attach`"+` to give one to an app).
+From this machine:
+  fly mpg connect mpg-123                # open psql
+  fly mpg connect mpg-123 -f schema.sql  # run a SQL file
+  fly mpg proxy mpg-123                  # then connect any client to:
+    postgres://fly-user:secret@127.0.0.1:16380/fly-db
+`, stdout.String())
+	require.Empty(t, stderr.String())
+}
+
 // TestBuildConnectionURI is a focused unit test for the URL-construction
 // helper. It pins down the exact escape behavior so a regression in
 // url.UserPassword's output (or a switch away from it) is caught even if
@@ -608,4 +741,26 @@ func TestBuildConnectionURI(t *testing.T) {
 			require.Equal(t, test.want, got)
 		})
 	}
+}
+
+// TestRunCreate_ServerRefusesClosingRegion checks, through a real flaps
+// client, that the server's refusal text reaches the user.
+func TestRunCreate_ServerRefusesClosingRegion(t *testing.T) {
+	const refusal = "Region ord is closing and no longer accepts new Managed Postgres clusters. Please use iad instead."
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(flaps.RegionData{Regions: sampleRegions()})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": refusal})
+	}))
+	defer server.Close()
+	t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Tokens: tokens.Parse("FlyV1 fake")})
+	require.NoError(t, err)
+
+	ctx, _ := createTestContext(t, "ord")
+	err = RunCreate(flapsutil.NewContextWithClient(ctx, client), "my-org", sampleParams(), samplePlan())
+	require.ErrorContains(t, err, refusal)
 }

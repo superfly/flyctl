@@ -2,10 +2,10 @@ package sprites
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,9 +17,6 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-// watchInterval is how often `list --watch` refreshes.
-const watchInterval = 2 * time.Second
-
 func newList() *cobra.Command {
 	const (
 		short = "List sprites"
@@ -29,6 +26,10 @@ func newList() *cobra.Command {
 In a terminal this prints a table. When the output is piped, or with --quiet,
 it prints one sprite name per line, for use in scripts. Use --json for full
 details.
+
+--watch redraws the table as sprites change, until you interrupt it (Ctrl-C).
+It follows the organization's change feed, or lists the sprites again every
+2 seconds where the feed is not available. It runs only in a terminal.
 `
 	)
 
@@ -49,7 +50,7 @@ details.
 		flag.Bool{
 			Name:        "watch",
 			Shorthand:   "w",
-			Description: "Refresh the list until interrupted",
+			Description: "Keep the list up to date as sprites change, until interrupted. Needs a terminal",
 		},
 		flag.Bool{
 			Name:        "quiet",
@@ -77,6 +78,7 @@ type spriteJSON struct {
 	LastWarmingAt *time.Time           `json:"last_warming_at,omitempty"`
 	BucketName    string               `json:"bucket_name,omitempty"`
 	PrimaryRegion string               `json:"primary_region,omitempty"`
+	StopReason    *sprites.StopReason  `json:"stop_reason,omitempty"`
 }
 
 type listJSON struct {
@@ -107,14 +109,13 @@ func spriteToJSON(sprite *sprites.Sprite) spriteJSON {
 		LastWarmingAt: sprite.LastWarmingAt,
 		BucketName:    sprite.BucketName,
 		PrimaryRegion: sprite.PrimaryRegion,
+		StopReason:    sprite.StopReason,
 	}
 }
 
+// writeJSON prints a command's --json result the way other fly commands do.
 func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-
-	return enc.Encode(v)
+	return render.JSON(w, v)
 }
 
 func runList(ctx context.Context, s *session) error {
@@ -122,7 +123,7 @@ func runList(ctx context.Context, s *session) error {
 
 	var (
 		prefix  = flag.GetString(ctx, "prefix")
-		jsonOut = flag.GetBool(ctx, "json")
+		jsonOut = jsonOutput(ctx)
 		watch   = flag.GetBool(ctx, "watch")
 		quiet   = flag.GetBool(ctx, "quiet")
 	)
@@ -143,7 +144,7 @@ func runList(ctx context.Context, s *session) error {
 		return watchList(ctx, s, prefix)
 	}
 
-	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
+	result, err := listSprites(ctx, s, prefix)
 	if err != nil {
 		return listError(err)
 	}
@@ -172,7 +173,67 @@ func runList(ctx context.Context, s *session) error {
 		return nil
 	}
 
+	for _, sprite := range result.Sprites {
+		sprite.Status = statusText(sprite.Status, sprite.StopReason)
+	}
+
 	return renderList(io, s, result, prefix)
+}
+
+// listSprites lists the organization's sprites whose names start with prefix,
+// following continuation tokens, with the first page's organization totals.
+// It stands in for the SDK's ListAllSpritesResult, which drops each sprite's
+// labels.
+func listSprites(ctx context.Context, s *session, prefix string) (*sprites.ListResult, error) {
+	result := &sprites.ListResult{}
+	token := ""
+
+	for {
+		query := url.Values{"max_results": {"100"}}
+		if prefix != "" {
+			query.Set("prefix", prefix)
+		}
+		if token != "" {
+			query.Set("continuation_token", token)
+		}
+
+		var page sprites.SpriteList
+		if err := s.getJSON(ctx, "/v1/sprites?"+query.Encode(), &page); err != nil {
+			return nil, err
+		}
+
+		if result.Org == nil {
+			result.Org = page.Org
+		}
+
+		for _, info := range page.Sprites {
+			// Only a handle: the session's client has control connections
+			// off, so this makes no request.
+			sprite := s.Client.Sprite(info.Name)
+			sprite.ID = info.ID
+			sprite.OrganizationName = info.Organization
+			sprite.Status = info.Status
+			sprite.Config = info.Config
+			sprite.Environment = info.Environment
+			sprite.CreatedAt = info.CreatedAt
+			sprite.UpdatedAt = info.UpdatedAt
+			sprite.BucketName = info.BucketName
+			sprite.PrimaryRegion = info.PrimaryRegion
+			sprite.URL = info.URL
+			sprite.URLSettings = info.URLSettings
+			sprite.Labels = info.Labels
+			sprite.LastRunningAt = info.LastRunningAt
+			sprite.LastWarmingAt = info.LastWarmingAt
+			sprite.StopReason = info.StopReason
+			result.Sprites = append(result.Sprites, sprite)
+		}
+
+		if !page.HasMore || page.NextContinuationToken == "" {
+			return result, nil
+		}
+
+		token = page.NextContinuationToken
+	}
 }
 
 func renderList(io *iostreams.IOStreams, s *session, result *sprites.ListResult, prefix string) error {
@@ -252,44 +313,6 @@ func listSummary(s *session, result *sprites.ListResult) string {
 
 	return fmt.Sprintf("%s: %d / %d running, %d / %d warm (%d total)",
 		name, org.Running, org.RunningLimit, org.Warm, org.WarmLimit, org.Running+org.Warm+org.Cold)
-}
-
-// watchList lists the sprites again every watchInterval until the context is
-// cancelled.
-func watchList(ctx context.Context, s *session, prefix string) error {
-	io := iostreams.FromContext(ctx)
-
-	ticker := time.NewTicker(watchInterval)
-	defer ticker.Stop()
-
-	for {
-		result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-
-			return listError(err)
-		}
-
-		// Redraw in place on a terminal. Anywhere else, such as a pipe to
-		// tee, each listing follows the last.
-		if io.IsStdoutTTY() {
-			fmt.Fprint(io.Out, "\033[H\033[2J")
-		}
-
-		if err := renderList(io, s, result, prefix); err != nil {
-			return err
-		}
-
-		fmt.Fprintf(io.Out, "\nUpdated %s. Press Ctrl+C to stop.\n", time.Now().Format("15:04:05"))
-
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
 }
 
 // formatAge renders a duration at the precision a list needs.

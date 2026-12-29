@@ -41,3 +41,18 @@ func TestCanPromptSubprocess(t *testing.T) {
 		})
 	}
 }
+
+func TestProgressIndicatorLifecycle(t *testing.T) {
+	ios, _, _, _ := Test()
+	assert.False(t, ios.HasProgressIndicator())
+
+	ios.StartProgressIndicatorMsg("disabled")
+	assert.False(t, ios.HasProgressIndicator())
+
+	ios.SetProgressIndicatorEnabled(true)
+	ios.StartProgressIndicatorMsg("working")
+	assert.True(t, ios.HasProgressIndicator())
+
+	ios.StopProgressIndicator()
+	assert.False(t, ios.HasProgressIndicator())
+}

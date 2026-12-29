@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/docker/docker/api/types/image"
-	dockerclient "github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/image"
+	dockerclient "github.com/moby/moby/client"
 	dockerparser "github.com/novln/docker-parser"
 	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
@@ -57,7 +57,8 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 	}
 	defer docker.Close() // skipcq: GO-S2307
 
-	serverInfo, err := docker.Info(ctx)
+	result, err := docker.Info(ctx, dockerclient.InfoOptions{})
+	serverInfo := result.Info
 	if err != nil {
 		span.AddEvent(fmt.Sprintf("error fetching docker server info:%s", err.Error()))
 		terminal.Debug("error fetching docker server info:", err)
@@ -91,9 +92,10 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 
 	span.SetAttributes(attribute.String("image.id", img.ID))
 
+	pushedImage := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
 		build.PushStart()
-		err = docker.ImageTag(ctx, img.ID, opts.Tag)
+		_, err = docker.ImageTag(ctx, dockerclient.ImageTagOptions{Source: img.ID, Target: opts.Tag})
 		if err != nil {
 			build.PushFinish()
 			tracing.RecordError(ctx, span, err, "failed to tag image")
@@ -105,24 +107,22 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 
 		cmdfmt.PrintBegin(streams.ErrOut, "Pushing image to fly")
 
-		if err := pushToFly(ctx, docker, streams, opts.Tag); err != nil {
+		pushedImage, _, err = pushDeploymentImage(ctx, docker, streams, ImageOptions{Tag: opts.Tag, ImageLabel: opts.ImageLabel}, img.ID)
+		if err != nil {
 			build.PushFinish()
 
 			return nil, "", err
 		}
 
+		pushedImage.PushedLocalImage = true
 		cmdfmt.PrintDone(streams.ErrOut, "Pushing image done")
 	}
 
-	di := &DeploymentImage{
-		ID:   img.ID,
-		Tag:  opts.Tag,
-		Size: img.Size,
-	}
+	pushedImage.ID = img.ID
+	pushedImage.Size = img.Size
+	span.SetAttributes(pushedImage.ToSpanAttributes()...)
 
-	span.SetAttributes(di.ToSpanAttributes()...)
-
-	return di, "", nil
+	return &pushedImage, "", nil
 }
 
 var imageIDPattern = regexp.MustCompile("[a-f0-9]")
@@ -133,7 +133,7 @@ func findTaggedBuildImage(ctx context.Context, docker *dockerclient.Client, api 
 		return nil, err
 	}
 	if img != nil {
-		return &DeploymentImage{ID: img.ID, Tag: opts.Tag, Size: img.Size}, nil
+		return &DeploymentImage{ID: img.ID, Tag: opts.Tag, Size: img.Size, pinDigest: pushed.String()}, nil
 	}
 	if pushed != "" && api != nil {
 		// Web can cache even tag@digest. Check the live tag through the daemon
@@ -173,7 +173,7 @@ func findImageWithDocker(ctx context.Context, d *dockerclient.Client, imageName 
 
 	isID := imageIDPattern.MatchString(imageName)
 
-	images, err := d.ImageList(ctx, image.ListOptions{})
+	images, err := d.ImageList(ctx, dockerclient.ImageListOptions{})
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to list images")
 
@@ -181,7 +181,7 @@ func findImageWithDocker(ctx context.Context, d *dockerclient.Client, imageName 
 	}
 
 	if isID {
-		for _, img := range images {
+		for _, img := range images.Items {
 			if len(img.ID) < len(imageName)+7 {
 				continue
 			}
@@ -206,7 +206,7 @@ func findImageWithDocker(ctx context.Context, d *dockerclient.Client, imageName 
 
 	span.SetAttributes(attribute.StringSlice("search_terms", searchTerms))
 
-	for _, img := range images {
+	for _, img := range images.Items {
 		for _, tag := range img.RepoTags {
 			// skip <none>:<none>
 			if strings.HasPrefix(tag, "<none>") {

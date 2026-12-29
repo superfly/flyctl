@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -48,9 +49,11 @@ type platformRegion struct {
 	Deprecated       bool   `json:"deprecated"`
 }
 
-// getUsableRegions fetches platform regions and returns the first N usable
-// regions: not deprecated, not paid-only, and with a gateway.
-func getUsableRegions(count int) ([]string, error) {
+// getUsableRegions fetches platform regions and returns N usable regions,
+// rotated by offset so concurrent preflight shards do not all target the same
+// Machines capacity. Usable regions are not deprecated or paid-only and have
+// a gateway.
+func getUsableRegions(count, offset int) ([]string, error) {
 	flyctlBin := currentRepoFlyctl()
 
 	cmd := exec.Command(flyctlBin, "platform", "regions", "--json")
@@ -86,12 +89,24 @@ func getUsableRegions(count int) ([]string, error) {
 		count = len(usable)
 	}
 
-	result := make([]string, count)
-	for i := 0; i < count; i++ {
-		result[i] = usable[i].Code
+	return regionCodesAtOffset(usable, count, offset), nil
+}
+
+func regionCodesAtOffset(regions []platformRegion, count, offset int) []string {
+	if count > len(regions) {
+		count = len(regions)
+	}
+	if count == 0 {
+		return nil
 	}
 
-	return result, nil
+	offset %= len(regions)
+	result := make([]string, count)
+	for i := range count {
+		result[i] = regions[(offset+i)%len(regions)].Code
+	}
+
+	return result
 }
 
 func primaryRegionFromEnv() string {
@@ -115,7 +130,17 @@ func selectRegionsFromEnv() selectedRegions {
 			return
 		}
 
-		usable, err := getUsableRegions(2)
+		offset := 0
+		if value := os.Getenv("FLY_PREFLIGHT_TEST_REGION_OFFSET"); value != "" {
+			var err error
+			offset, err = strconv.Atoi(value)
+			if err != nil || offset < 0 {
+				terminal.Warnf("invalid FLY_PREFLIGHT_TEST_REGION_OFFSET %q, using 0", value)
+				offset = 0
+			}
+		}
+
+		usable, err := getUsableRegions(2, offset)
 		if err == nil && len(usable) > 0 {
 			regionSelection.primary = usable[0]
 			if len(usable) > 1 {

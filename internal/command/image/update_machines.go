@@ -36,14 +36,16 @@ func updateImageForMachines(ctx context.Context, app *flaps.App) error {
 
 	// Loop through machines and compare/confirm changes.
 	for _, machine := range machines {
-		machineConf := mach.CloneConfig(machine.Config)
-		machineConf.Image = machine.FullImageRef()
-
 		image, err := resolveImage(ctx, *machine)
 		if err != nil {
 			return err
 		}
 
+		if autoConfirm && imageAlreadyCurrent(machine.ImageRef, image) {
+			continue
+		}
+
+		machineConf := mach.CloneConfig(machine.Config)
 		machineConf.Image = image
 
 		if !autoConfirm {
@@ -287,6 +289,22 @@ func machineRole(machine *fly.Machine) (role string) {
 	}
 
 	return role
+}
+
+// A tag alone can move. When a digest is pinned, honor an explicit tag
+// change too, since resolveImage uses the tag for future lookups.
+func imageAlreadyCurrent(ref fly.MachineImageRef, image string) bool {
+	name, digest, ok := strings.Cut(image, "@")
+	if !ok || digest == "" || digest != ref.Digest {
+		return false
+	}
+
+	repository := ref.Repository
+	if ref.Registry != "" {
+		repository = ref.Registry + "/" + repository
+	}
+
+	return name == repository || (ref.Tag != "" && name == repository+":"+ref.Tag)
 }
 
 func resolveImage(ctx context.Context, machine fly.Machine) (string, error) {

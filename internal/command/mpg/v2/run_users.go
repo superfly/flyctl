@@ -16,6 +16,8 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/tracing"
+	uiexmpg "github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -274,7 +276,6 @@ func RunUsersList(ctx context.Context, clusterID string) error {
 
 func RunUsersCreate(ctx context.Context, clusterID string) error {
 	out := iostreams.FromContext(ctx).Out
-	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	username := flag.GetString(ctx, "username")
 	if username == "" {
@@ -312,38 +313,18 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 
 	fmt.Fprintf(out, "Creating user %s with role %s in cluster %s...\n", username, role, clusterID)
 
-	input := flaps.CreateManagedPostgresUserRequest{
-		Username:  username,
-		Role:      role,
-		Databases: databases,
-	}
-
-	response, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, input)
-	// postgresv2 is only a fallback for users with every database: a server
-	// that drops the list there would create an unlimited user.
-	if errors.Is(err, flaps.ErrFlapsNotFound) && databases == nil {
-		legacyInput := mpgv2.CreateUserWithRoleInput{Username: input.Username, Role: input.Role}
-		legacyResponse, legacyErr := mpgv2.ClientFromContext(ctx).CreateUserWithRole(ctx, clusterID, legacyInput)
-		if legacyErr != nil {
-			return fmt.Errorf("failed to create user: %w", legacyErr)
-		}
-		response = flaps.ManagedPostgresUser{
-			Username: legacyResponse.Data.Name,
-			Role:     flaps.ManagedPostgresUserRole(legacyResponse.Data.Role),
-		}
-	} else if errors.Is(err, flaps.ErrFlapsNotFound) {
-		return flyerr.WithSuggestion(
-			fmt.Errorf("failed to create user: limiting a user to databases isn't available yet: %w", err),
-			"Leave out --database to give the user every database, or try again later.",
-		)
-	} else if err != nil {
+	user, err := createUserPublicFirst(ctx, flapsutil.ClientFromContext(ctx), mpgv2.ClientFromContext(ctx), clusterID, username, role, databases)
+	if err != nil {
 		return fmt.Errorf("failed to create user: %w", withClusterUpdateHint(err))
+	}
+	if user.Name == "" {
+		return fmt.Errorf("failed to create user: %w", uiexmpg.NoUserError(clusterID, 0, nil))
 	}
 
 	fmt.Fprintf(out, "User created successfully!\n")
-	fmt.Fprintf(out, "  Name: %s\n", response.Username)
-	fmt.Fprintf(out, "  Role: %s\n", string(response.Role))
-	fmt.Fprintf(out, "  Databases: %s\n", userDatabasesCell(response.DatabasesLimited, response.Databases, string(response.Role)))
+	fmt.Fprintf(out, "  Name: %s\n", user.Name)
+	fmt.Fprintf(out, "  Role: %s\n", user.Role)
+	fmt.Fprintf(out, "  Databases: %s\n", userDatabasesCell(user.DatabasesLimited, user.Databases, user.Role))
 	if isCustom {
 		fmt.Fprintln(out, "custom users can't read or write anything until an admin user grants access with SQL.")
 	}
@@ -768,8 +749,10 @@ func RunUsersRotatePassword(ctx context.Context, clusterID string) error {
 		fmt.Fprintf(out, "Rotating password for user %s in cluster %s...\n", username, clusterID)
 	}
 
-	creds, err := flapsClient.RotateManagedPostgresUserPassword(ctx, clusterID, username, flaps.RotateManagedPostgresUserPasswordRequest{
-		KillSessions: killSessions,
+	creds, err := tracing.WorkflowStep(ctx, "rotate_password", func(ctx context.Context) (flaps.ManagedPostgresUserCredentials, error) {
+		return flapsClient.RotateManagedPostgresUserPassword(ctx, clusterID, username, flaps.RotateManagedPostgresUserPasswordRequest{
+			KillSessions: killSessions,
+		})
 	})
 	if err != nil {
 		var flapsErr *flaps.FlapsError

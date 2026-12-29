@@ -29,6 +29,7 @@ exist, none are set, and the values are printed for you to set yourself.`
 	)
 
 	cmd = command.New("create", short, long, runSentryCreate, command.RequireSession, command.RequireAppName)
+	cmd.Deprecated = "Sentry is no longer accepting new Fly.io extension integrations; sign up at https://sentry.io/signup/ instead."
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),

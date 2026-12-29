@@ -36,6 +36,13 @@ func (s *pollingStream) Err() error {
 }
 
 func Poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogOptions) error {
+	return PollWithHandoff(ctx, ctx, out, client, opts)
+}
+
+// PollWithHandoff stops fetching pages when pollCtx is canceled. During
+// handoff to live logs, finish sending the current page unless the command
+// itself stops. pollCtx must be derived from ctx.
+func PollWithHandoff(ctx, pollCtx context.Context, out chan<- LogEntry, client WebClient, opts *LogOptions) error {
 	const (
 		minWait = time.Millisecond << 6
 		maxWait = minWait << 6
@@ -49,10 +56,14 @@ func Poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogO
 
 	for {
 		if waitFor > minWait {
-			pause.For(ctx, waitFor)
+			pause.For(pollCtx, waitFor)
 		}
 
-		entries, token, err := client.GetAppLogs(ctx, opts.AppName, nextToken, opts.RegionCode, opts.VMID)
+		if err := pollCtx.Err(); err != nil {
+			return err
+		}
+
+		entries, token, err := client.GetAppLogs(pollCtx, opts.AppName, nextToken, opts.RegionCode, opts.VMID)
 		if err != nil {
 			switch errorCount++; {
 			default:
@@ -86,13 +97,17 @@ func Poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogO
 		}
 
 		for _, entry := range entries {
-			out <- LogEntry{
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case out <- LogEntry{
 				Instance:  entry.Instance,
 				Level:     entry.Level,
 				Message:   entry.Message,
 				Region:    entry.Region,
 				Timestamp: entry.Timestamp,
 				Meta:      entry.Meta,
+			}:
 			}
 		}
 

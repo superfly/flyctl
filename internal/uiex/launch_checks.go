@@ -26,6 +26,20 @@ type MachineQuotaCheck struct {
 	Limit   *int `json:"limit"`
 }
 
+// GetManagedPostgresLaunchBlock asks fly.io about a new cluster. The same
+// path on api.fly.io only returns the Machine quota.
+func (c *Client) GetManagedPostgresLaunchBlock(ctx context.Context, orgSlug, plan string) (string, error) {
+	var response struct {
+		Data struct {
+			Block string `json:"managed_postgres_block"`
+		} `json:"data"`
+	}
+	path := "/api/v1/organizations/" + neturl.PathEscape(orgSlug) + "/launch-checks?managed_postgres_plan=" + neturl.QueryEscape(plan)
+	err := c.billingDo(ctx, http.MethodGet, path, nil, &response)
+
+	return response.Data.Block, err
+}
+
 func (c *Client) GetLaunchChecks(ctx context.Context, orgSlug string) (*LaunchChecks, error) {
 	var response struct {
 		Data LaunchChecks `json:"data"`

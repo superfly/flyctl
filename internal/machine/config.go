@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/go-cmp/cmp"
@@ -13,6 +14,10 @@ import (
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+// ExplicitImagePinKey records a user-supplied pin separately from the
+// guest image name. A build receipt or release-selected pin is not one.
+const ExplicitImagePinKey = "fly_explicit_image_pin"
 
 type ErrNoConfigChangesFound struct{}
 
@@ -56,6 +61,25 @@ func ConfirmConfigChanges(ctx context.Context, machine *fly.Machine, targetConfi
 	}
 
 	return true, nil
+}
+
+// ApplyFileOverrides replaces all entries for each flagged guest path at the
+// first match. An empty flag value removes the path even if it was duplicated.
+func ApplyFileOverrides(files, overrides []*fly.File) []*fly.File {
+	for _, override := range overrides {
+		matches := func(f *fly.File) bool { return f != nil && f.GuestPath == override.GuestPath }
+		i := slices.IndexFunc(files, matches)
+		if i < 0 {
+			i = len(files)
+		} else {
+			files = slices.DeleteFunc(files, matches)
+		}
+		if override.RawValue != nil || override.SecretName != nil || override.ImageConfig != nil {
+			files = slices.Insert(files, i, override)
+		}
+	}
+
+	return files
 }
 
 // CloneConfig deep-copies a MachineConfig.

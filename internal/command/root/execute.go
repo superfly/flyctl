@@ -15,6 +15,7 @@ import (
 // arguments, so the help function is wrapped for this call: it reads the
 // arguments Cobra has already parsed and does not parse flags itself.
 func ExecuteContextC(ctx context.Context, cmd *cobra.Command) (*cobra.Command, error) {
+	flagWarningsToStderr(cmd)
 	help := cmd.HelpFunc()
 	var unknown error
 	cmd.SetHelpFunc(func(target *cobra.Command, argv []string) {
@@ -52,4 +53,14 @@ func ExecuteContextC(ctx context.Context, cmd *cobra.Command) (*cobra.Command, e
 	}
 
 	return target, err
+}
+
+// Cobra normally buffers pflag's deprecation warnings and prints them through
+// the command's output writer, which the CLI sets to stdout. Send them directly
+// to stderr so deprecated flags don't corrupt JSON or other piped output.
+func flagWarningsToStderr(cmd *cobra.Command) {
+	cmd.Flags().SetOutput(cmd.ErrOrStderr())
+	for _, child := range cmd.Commands() {
+		flagWarningsToStderr(child)
+	}
 }

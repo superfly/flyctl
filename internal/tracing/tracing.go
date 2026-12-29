@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/go-logr/logr"
+	clientsignals "github.com/superfly/client-signals/go"
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/env"
@@ -67,6 +68,7 @@ func RecordError(ctx context.Context, span trace.Span, err error, description st
 	if err == nil {
 		return
 	}
+	recordReturnedError(ctx, span, err)
 	RecordErrorEvent(ctx, span, err)
 	span.SetStatus(codes.Error, description)
 }
@@ -97,7 +99,7 @@ func CMDSpan(ctx context.Context, spanName string, opts ...trace.SpanStartOption
 
 	startOpts = append(startOpts, opts...)
 
-	return GetTracer().Start(ctx, spanName, startOpts...)
+	return GetTracer().Start(withErrorObservations(ctx, spanName), spanName, startOpts...)
 }
 
 func getToken(ctx context.Context) string {
@@ -149,6 +151,7 @@ func InitTraceProvider(ctx context.Context, appName string) (*sdktrace.TracerPro
 		attribute.String("build.info.arch", buildinfo.Arch()),
 		attribute.String("build.info.commit", buildinfo.Commit()),
 		attribute.Bool("is_ci", env.IsCI()),
+		attribute.String("fly.client.operator", clientsignals.DetectOnce().Operator()),
 	}
 
 	if appName != "" {

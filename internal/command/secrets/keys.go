@@ -28,8 +28,8 @@ func newKeys() *cobra.Command {
 /.fly/api socket (root only). The /.fly/kms filesystem is not mounted on Machines
 by default, so don't look for keys there. The decrypt, sign and verify routes sit
 next to the encrypt route shown in the example. From outside a Machine,
-https://api.machines.dev serves the same paths, but refuses encrypt, decrypt and
-sign. Names are case sensitive and stored as-is. Names optionally include version
+https://api.machines.dev serves the same paths, but refuses encrypt, decrypt,
+sign and verify. Names are case sensitive and stored as-is. Names optionally include version
 information with a "vN" suffix; the API needs the full label, including the version.
 `
 

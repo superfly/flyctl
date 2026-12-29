@@ -14,8 +14,8 @@ func New() *cobra.Command {
 		long  = `Prepare this computer so AI coding agents (such as Claude Code, Codex or
 Cursor) can work with Fly.io.
 
-` + "`fly setup agent`" + ` installs the Fly agent skills and adds the hosted Fly
-MCP server to every coding agent it detects. Here "agent" means an AI coding
+` + "`fly setup agent`" + ` installs the Fly agent skills and helps configure the
+hosted Fly MCP server for supported agents. Here "agent" means an AI coding
 agent, not the background WireGuard process managed by ` + "`fly agent`" + `.`
 	)
 

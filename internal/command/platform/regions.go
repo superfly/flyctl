@@ -18,8 +18,6 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-const RegionsCommandDesc = `View a list of regions where Fly has datacenters.`
-
 func newRegions() (cmd *cobra.Command) {
 	const (
 		short = "List regions"

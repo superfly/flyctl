@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/curve25519"
+	oldws "golang.org/x/net/websocket"
 )
 
 func testKeypair(t *testing.T) (pub, priv string) {
@@ -39,6 +42,8 @@ func testKeypair(t *testing.T) (pub, priv string) {
 // an "ok" answer is followed by draining the relay until the gateway is
 // told to drop the connection or the test ends.
 type fakeTokenGateway struct {
+	wireguard    net.Conn // optional UDP connection to a loopback WireGuard device
+	active       atomic.Int32
 	t            *testing.T
 	srv          *httptest.Server
 	pubkeys      []string
@@ -64,7 +69,14 @@ type fakeTokenGateway struct {
 func newFakeTokenGateway(t *testing.T, pubkeys []string, answers []tokenResult) *fakeTokenGateway {
 	t.Helper()
 
-	g := &fakeTokenGateway{t: t, pubkeys: pubkeys, answers: answers, ready: make(chan struct{}, 16), refreshed: make(chan struct{}, 16)}
+	return startTokenGateway(t, &fakeTokenGateway{pubkeys: pubkeys, answers: answers})
+}
+
+func startTokenGateway(t *testing.T, g *fakeTokenGateway) *fakeTokenGateway {
+	t.Helper()
+	g.t = t
+	g.ready = make(chan struct{}, 16)
+	g.refreshed = make(chan struct{}, 16)
 	g.srv = httptest.NewServer(http.HandlerFunc(g.handle))
 	t.Cleanup(g.srv.Close)
 
@@ -122,6 +134,8 @@ func (g *fakeTokenGateway) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	g.active.Add(1)
+	defer g.active.Add(-1)
 	g.ready <- struct{}{}
 
 	if g.answers[n].Type != "ok" {
@@ -142,6 +156,21 @@ func (g *fakeTokenGateway) handle(w http.ResponseWriter, r *http.Request) {
 
 // relay drains a session's frames, answering refresh packets.
 func (g *fakeTokenGateway) relay(conn net.Conn) {
+	if g.wireguard != nil {
+		go func() {
+			var packet [2048]byte
+			for {
+				n, err := g.wireguard.Read(packet[4:])
+				if err != nil {
+					return
+				}
+				binary.BigEndian.PutUint32(packet[:4], uint32(n))
+				if _, err = conn.Write(packet[:4+n]); err != nil {
+					return
+				}
+			}
+		}()
+	}
 	pbuf := make([]byte, 2000)
 
 	for {
@@ -151,6 +180,12 @@ func (g *fakeTokenGateway) relay(conn net.Conn) {
 		}
 
 		if !isControlFrame(pkt) {
+			if g.wireguard != nil {
+				if _, err := g.wireguard.Write(pkt); err != nil {
+					return
+				}
+			}
+
 			continue
 		}
 
@@ -872,4 +907,147 @@ func TestConnectTokenReconnectsToDirectIP(t *testing.T) {
 		t.Fatalf("tunnel died: %v", tunnel.Err())
 	default:
 	}
+}
+
+func TestDialWebsocketNegotiatesTokenFraming(t *testing.T) {
+	for _, tc := range []struct {
+		name, token string
+		binary      bool
+	}{
+		{"binary gateway", "token", true}, {"historical gateway", "token", false}, {"legacy peer", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hello := []byte{0, 0, 0, 1, '{'}
+			packet := []byte{0, 0, 0, 1, 0x88}
+			server := httptest.NewTLSServer(oldws.Handler(func(ws *oldws.Conn) {
+				if tc.token != "" {
+					assert.Equal(t, []string{"wswg-binary"}, ws.Config().Protocol)
+					if tc.binary {
+						ws.PayloadType = oldws.BinaryFrame
+					}
+					if _, err := ws.Write(hello); !assert.NoError(t, err) {
+						return
+					}
+				} else {
+					assert.Empty(t, ws.Config().Protocol)
+				}
+				codec := oldws.Codec{Unmarshal: func(data []byte, typ byte, _ any) error {
+					assert.Equal(t, ws.PayloadType, typ)
+					assert.Equal(t, packet, data)
+					return nil
+				}}
+				if assert.NoError(t, codec.Receive(ws, nil)) {
+					_, err := ws.Write(packet)
+					assert.NoError(t, err)
+				}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			conn, err := dialGatewayWebsocket(ctx, ctx, server.Listener.Addr().String(), "", false, tc.token)
+			require.NoError(t, err)
+			defer conn.Close()
+			if tc.token != "" {
+				buf := make([]byte, len(hello))
+				_, err = io.ReadFull(conn, buf)
+				require.NoError(t, err)
+				require.Equal(t, hello, buf)
+			}
+			_, err = conn.Write(packet)
+			require.NoError(t, err)
+			reply := make([]byte, len(packet))
+			_, err = io.ReadFull(conn, reply)
+			require.NoError(t, err)
+			require.Equal(t, packet, reply)
+		})
+	}
+}
+
+// Ensure the gateway hello is measured even when negotiation falls back to the opcode.
+func TestTokenDialWithoutResponseSubprotocol(t *testing.T) {
+	hello := []byte{0, 0, 0, 1, '{'}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, wsBinarySubprotocol, r.Header.Get("Sec-WebSocket-Protocol"))
+		ws, err := websocket.Accept(w, r, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer ws.CloseNow()
+		assert.NoError(t, ws.Write(r.Context(), websocket.MessageBinary, hello))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, tr := WithTunnelTrace(ctx, testTraceparent)
+	conn, err := dialGatewayWebsocket(ctx, ctx, server.Listener.Addr().String(), "", false, "token")
+	require.NoError(t, err)
+	require.NotZero(t, tr.GatewayHello.Start)
+	require.False(t, tr.GatewayHello.Failed)
+	defer conn.Close()
+	buf := make([]byte, len(hello))
+	_, err = io.ReadFull(conn, buf)
+	require.NoError(t, err)
+	require.Equal(t, hello, buf)
+}
+
+// Ensure a silent token gateway fails after the upgrade and before authentication.
+func TestTokenDialSilentGateway(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{wsBinarySubprotocol}})
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer ws.CloseNow()
+		_, _, _ = ws.Read(r.Context())
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), tokenHelloTimeout+3*time.Second)
+	defer cancel()
+	ctx, tr := WithTunnelTrace(ctx, testTraceparent)
+	conn, err := dialGatewayWebsocket(ctx, ctx, server.Listener.Addr().String(), "", false, "token")
+	if conn != nil {
+		defer conn.Close()
+	}
+	require.ErrorIs(t, err, ErrNoHello)
+	require.NoError(t, ctx.Err())
+	require.NotZero(t, tr.Upgrade.Start)
+	require.False(t, tr.Upgrade.Failed)
+	require.True(t, tr.GatewayHello.Failed)
+	require.Zero(t, tr.GatewayAuth)
+}
+
+// Ensure cancellation after the hello is attributed to authentication.
+func TestTokenConnectCanceledAwaitingResult(t *testing.T) {
+	dialCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer ws.CloseNow()
+		conn := websocket.NetConn(r.Context(), ws, websocket.MessageText)
+		if !assert.NoError(t, writeJSONFrame(conn, &tokenHello{Type: "hello", Version: tokenProtoVersion, Pubkey: testGatewayPubkey})) {
+			return
+		}
+		var auth tokenAuthPacket
+		if !assert.NoError(t, readJSONFrame(conn, &auth)) {
+			return
+		}
+		cancel()
+		_, _, _ = ws.Read(r.Context())
+	}))
+	defer server.Close()
+	lifetime, cancelLifetime := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelLifetime()
+	dialCtx, tr := WithTunnelTrace(dialCtx, testTraceparent)
+	proxy, err := websocketConnectAuth(dialCtx, lifetime, server.Listener.Addr().String(), &TokenAuth{Token: func() string { return "test-token" }})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, proxy)
+	require.NoError(t, lifetime.Err())
+	require.NotZero(t, tr.ProxyListen.Start)
+	require.False(t, tr.ProxyListen.Failed)
+	require.True(t, tr.GatewayAuth.Failed)
+	require.Zero(t, tr.GatewayInit)
+	require.Zero(t, tr.DeviceUp)
 }

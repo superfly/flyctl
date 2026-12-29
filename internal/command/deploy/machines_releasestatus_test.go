@@ -1,13 +1,23 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/uiex"
 )
 
@@ -104,4 +114,79 @@ func TestStatusErrorRetryable(t *testing.T) {
 	assert.False(t, (&uiex.StatusError{StatusCode: 499}).Retryable())
 	assert.True(t, (&uiex.StatusError{StatusCode: 500}).Retryable())
 	assert.True(t, (&uiex.StatusError{StatusCode: 599}).Retryable())
+}
+
+type stalledReleaseBody struct{ ctx context.Context }
+
+func (b stalledReleaseBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+
+	return 0, context.Cause(b.ctx)
+}
+
+func TestReleaseStatusAttemptTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		stalls        int
+		bodyStatus    int
+		parentTimeout time.Duration
+		cancelAfter   time.Duration
+		wantCalls     int
+		wantElapsed   time.Duration
+		wantErr       error
+	}{
+		{name: "stalled request recovers", stalls: 1, wantCalls: 2, wantElapsed: 30_500 * time.Millisecond},
+		{name: "stalled body recovers", stalls: 1, bodyStatus: http.StatusOK, wantCalls: 2, wantElapsed: 30_500 * time.Millisecond},
+		{name: "stalled 422 body", stalls: 1, bodyStatus: http.StatusUnprocessableEntity, wantCalls: 1, wantElapsed: 30 * time.Second, wantErr: context.DeadlineExceeded},
+		{name: "exhausted", stalls: 3, wantCalls: 3, wantElapsed: 91_500 * time.Millisecond, wantErr: context.DeadlineExceeded},
+		{name: "parent deadline", stalls: 1, parentTimeout: time.Second, wantCalls: 1, wantElapsed: time.Second, wantErr: context.DeadlineExceeded},
+		{name: "parent canceled", stalls: 1, cancelAfter: time.Second, wantCalls: 1, wantElapsed: time.Second, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+				ctx, cancel := context.WithTimeout(ctx, cmp.Or(tc.parentTimeout, 2*time.Minute))
+				defer cancel()
+				if tc.cancelAfter > 0 {
+					time.AfterFunc(tc.cancelAfter, cancel)
+				}
+				calls := 0
+				client, err := uiex.NewWithOptions(ctx, uiex.NewClientOpts{
+					BaseURL: &url.URL{Scheme: "https", Host: "api.test"},
+					Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						calls++
+						require.Equal(t, http.MethodPatch, req.Method)
+						require.Equal(t, "/api/v1/releases/rel_test", req.URL.Path)
+						require.NoError(t, req.Context().Err())
+						if calls > tc.stalls {
+							return machineResponse(req, "{}"), nil
+						}
+						if tc.bodyStatus != 0 {
+							return &http.Response{
+								StatusCode: tc.bodyStatus,
+								Header:     make(http.Header),
+								Body:       io.NopCloser(stalledReleaseBody{req.Context()}),
+								Request:    req,
+							}, nil
+						}
+						<-req.Context().Done()
+
+						return nil, fmt.Errorf("waiting for response: %w", req.Context().Err())
+					}),
+				})
+				require.NoError(t, err)
+				md := &machineDeployment{app: &flaps.App{}, releaseId: "rel_test", uiexClient: client}
+				start := time.Now()
+				err = md.updateReleaseInBackend(ctx, "running", nil)
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, tc.wantCalls, calls)
+				require.Equal(t, tc.wantElapsed, time.Since(start))
+				if tc.bodyStatus == http.StatusUnprocessableEntity {
+					var statusErr *uiex.StatusError
+					require.ErrorAs(t, err, &statusErr)
+					require.Equal(t, tc.bodyStatus, statusErr.StatusCode)
+				}
+			})
+		})
+	}
 }

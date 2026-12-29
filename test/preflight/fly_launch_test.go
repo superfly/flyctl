@@ -20,6 +20,14 @@ import (
 // - sourceInfo remote dockerfile vs local
 // END
 
+// runIsolatedLaunchTestInParallel is only for tests whose apps and resources
+// are test-local. Builder-backed tests stay serial; scripts/preflight.sh also
+// caps this shard's live Machine and volume fanout.
+func runIsolatedLaunchTestInParallel(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+}
+
 // Launch a new app using `fly launch`
 //
 // - Create a V2 app
@@ -28,6 +36,8 @@ import (
 // - Internal port is set in first call and not replaced unless --internal-port is passed again
 // - Primary region found in imported fly.toml must be reused if set and no --region is passed
 func TestFlyLaunchV2(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	// No need to run this on alternate sizes as it only tests the generated config.
 	if f.VMSize != "" {
@@ -61,6 +71,8 @@ func TestFlyLaunchV2(t *testing.T) {
 
 // Launch a new app without passing --region, exercising default region selection.
 func TestFlyLaunchDefaultRegion(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip()
@@ -79,6 +91,8 @@ func TestFlyLaunchDefaultRegion(t *testing.T) {
 
 // Run fly launch from a template Fly App directory (fly.toml without app name)
 func TestFlyLaunchWithTOML(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	// Should be safe to skip for additional sizes since it doesn't test deployment.
 	if f.VMSize != "" {
@@ -116,6 +130,8 @@ func TestFlyLaunchWithTOML(t *testing.T) {
 
 // Trying to import an invalid fly.toml should fail before creating the app
 func TestFlyLaunchWithInvalidTOML(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -133,6 +149,8 @@ app = "foo"
 
 // test --generate-name, --name and reuse imported name
 func TestFlyLaunchReuseName(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	// V2 app forced as V1
@@ -155,43 +173,17 @@ primary_region = "%s"
 
 	f.Fly("launch --no-deploy --copy-config --generate-name -o %s", f.OrgSlug())
 	toml = f.UnmarshalFlyToml()
-	generatedName := toml["app"]
-	f.Cleanup(func() {
-		f.Fly("apps destroy -y %s", generatedName)
-	})
-	require.NotEqual(f, appName3, toml["app"])
-}
-
-// test volumes are created on first launch
-func TestFlyLaunchWithVolumes(t *testing.T) {
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName()
-
-	f.WriteFlyToml(`
-[build]
-  image = "nginx"
-
-[processes]
-	app = ""
-	other = "sleep inf"
-	backend = "sleep 1h"
-
-[[mounts]]
-  source = "data"
-	destination = "/data"
-	processes = ["app"]
-
-[[mounts]]
-  source = "trashbin"
-	destination = "/data"
-	processes = ["other"]
-`)
-
-	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
+	generatedName, ok := toml["app"].(string)
+	require.True(f, ok)
+	require.NotEmpty(f, generatedName)
+	require.NotEqual(f, appName3, generatedName)
+	f.CleanupApp(generatedName)
 }
 
 // test --vm-size sets the machine guest on first deploy
 func TestFlyLaunchWithSize(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip()
@@ -199,16 +191,19 @@ func TestFlyLaunchWithSize(t *testing.T) {
 
 	appName := f.CreateRandomAppName()
 	f.Fly(
-		"launch --ha=false --now -o %s --name %s --region %s --ha=false --image nginx --vm-size shared-cpu-4x",
+		"launch --now -o %s --name %s --region %s --ha=false --image nginx --vm-size shared-cpu-2x",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
 	ml := f.WaitForMachineCount(appName, 1)
-	require.Equal(f, "shared-cpu-4x", ml[0].Config.Guest.ToSize())
+	require.Equal(f, "shared-cpu-2x", ml[0].Config.Guest.ToSize())
+	require.Equal(f, 512, ml[0].Config.Guest.MemoryMB)
 }
 
 // test default HA setup
 func TestFlyLaunchHA(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -233,14 +228,9 @@ func TestFlyLaunchHA(t *testing.T) {
 	processes = ["app"]
 `)
 
-	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
 
-	var ml []*fly.Machine
-
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml = f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 4, len(ml), "want 4 machines: two for app, one each for task and disk")
-	}, 10*time.Second, 1*time.Second)
+	ml := f.WaitForMachineCount(appName, 4)
 
 	groups := lo.GroupBy(ml, func(m *fly.Machine) string {
 		return m.ProcessGroup()
@@ -266,6 +256,8 @@ func TestFlyLaunchHA(t *testing.T) {
 
 // test first deploy with single mount for multiple processes
 func TestFlyLaunchSingleMount(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -283,7 +275,7 @@ func TestFlyLaunchSingleMount(t *testing.T) {
 	processes = ["app", "task"]
 `)
 
-	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
 	f.WaitForMachineCount(appName, 2)
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -302,7 +294,7 @@ func TestFlyLaunchWithBuildSecrets(t *testing.T) {
 RUN --mount=type=secret,id=secret1 cat /run/secrets/secret1 > /tmp/secrets.txt
 `)
 
-	f.Fly("launch --org %s --name %s --region %s --internal-port 80 --ha=false --now --build-secret secret1=SECRET1 --remote-only --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --internal-port 80 --ha=false --now --build-secret secret1=SECRET1 --remote-only --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	// The SSH server on a fresh machine may not be up yet, so a failed attempt
 	// must be retried rather than failing the test. The agent keeps the

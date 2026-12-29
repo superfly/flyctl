@@ -2,14 +2,28 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
+	"github.com/distribution/reference"
 	"github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 	"go.opentelemetry.io/otel/trace"
 )
+
+var ErrInvalidImageReference = errors.New("invalid image reference")
+
+// ValidateRemoteImageReference checks registry syntax without rewriting the caller's reference.
+func ValidateRemoteImageReference(ref string) error {
+	if _, err := reference.ParseNormalizedNamed(ref); err != nil {
+		return fmt.Errorf("%w %q: %w", ErrInvalidImageReference, ref, err)
+	}
+
+	return nil
+}
 
 type flyClient interface {
 	ResolveImageForApp(ctx context.Context, appName, imageRef string) (*fly.Image, error)
@@ -27,9 +41,16 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 	ctx, span := tracing.GetTracer().Start(ctx, "remote_image_resolver", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
 
+	build.BuildStart()
+	if err := ValidateRemoteImageReference(opts.ImageRef); err != nil {
+		build.BuildFinish()
+		tracing.RecordError(ctx, span, err, "invalid image reference")
+
+		return nil, "", err
+	}
+
 	fmt.Fprintf(streams.ErrOut, "Searching for image '%s' remotely...\n", opts.ImageRef)
 
-	build.BuildStart()
 	img, err := resolveImageWithRetry(ctx, s.flyApi, opts.AppName, opts.ImageRef, defaultImageWait, streams.ErrOut)
 	build.BuildFinish()
 	if err != nil {
@@ -52,11 +73,14 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 		return nil, "", err
 	}
 
+	_, requestedDigest, _ := strings.Cut(opts.ImageRef, "@")
 	di := &DeploymentImage{
-		ID:     img.ID,
-		Tag:    img.Ref,
-		Digest: img.Digest,
-		Size:   int64(size),
+		pinDigest:   requestedDigest,
+		ExplicitPin: requestedDigest != "",
+		ID:          img.ID,
+		Tag:         img.Ref,
+		Digest:      img.Digest,
+		Size:        int64(size),
 	}
 
 	if img.Manifest != nil && img.Manifest.Annotations != nil {

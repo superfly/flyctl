@@ -120,12 +120,16 @@ var (
 	tokenRefreshRetry = 15 * time.Second
 )
 
+const wsBinarySubprotocol = "wswg-binary"
+
 // dialWebsocket dials the gateway's wswg endpoint and wraps it as a
 // net.Conn bound to lifetimeCtx. A non-empty authorization goes out as the
 // upgrade request's Authorization header. A non-empty serverName is the name
 // TLS verifies the gateway's certificate against, for when endpoint is an IP.
 // A variable so tests can point it at a plain-text local server.
-var dialWebsocket = func(dialCtx, lifetimeCtx context.Context, endpoint, serverName string, verifyTLS bool, authorization string) (net.Conn, error) {
+var dialWebsocket = dialGatewayWebsocket
+
+func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, serverName string, verifyTLS bool, authorization string) (net.Conn, error) {
 	rurl := websocketURL(endpoint)
 
 	log.Printf("(re-)connecting to %s", rurl)
@@ -133,11 +137,18 @@ var dialWebsocket = func(dialCtx, lifetimeCtx context.Context, endpoint, serverN
 	header := http.Header{
 		"Origin": []string{rurl},
 	}
+	var subprotocols []string
 	if authorization != "" {
 		header.Set("Authorization", authorization)
+		subprotocols = []string{wsBinarySubprotocol}
 	}
 
-	ws, _, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
+	tr := TunnelTraceFromContext(dialCtx)
+	if tr != nil {
+		header.Set("traceparent", tr.parent)
+		tr.Upgrade.Start = time.Now()
+	}
+	ws, response, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment,
@@ -150,13 +161,69 @@ var dialWebsocket = func(dialCtx, lifetimeCtx context.Context, endpoint, serverN
 				},
 			},
 		},
-		HTTPHeader: header,
+		HTTPHeader:   header,
+		Subprotocols: subprotocols,
 	})
+	if tr != nil {
+		tr.Upgrade.Finish(err)
+	}
 	if err != nil {
+		if response != nil {
+			err = &handshakeError{cause: err, status: response.StatusCode}
+		}
 		return nil, fmt.Errorf("websocket: %w", err)
 	}
 
-	return websocket.NetConn(lifetimeCtx, ws, websocket.MessageText), nil
+	if authorization == "" {
+		return websocket.NetConn(lifetimeCtx, ws, websocket.MessageText), nil
+	}
+
+	// Older x/net/websocket gateways echo the offered subprotocol but send
+	// text. The token gateway speaks first, so use its actual hello opcode.
+	ws.SetReadLimit(maxControlFrame + 4)
+	start := time.Now()
+	helloCtx, cancel := context.WithDeadlineCause(dialCtx, start.Add(tokenHelloTimeout), ErrNoHello)
+	stop := context.AfterFunc(lifetimeCtx, cancel)
+	defer stop()
+	defer cancel()
+	typ, first, err := ws.Read(helloCtx)
+	if tr != nil {
+		tr.GatewayHello.Start = start
+		tr.GatewayHello.Finish(err)
+	}
+	if err != nil {
+		_ = ws.CloseNow()
+		if cause := context.Cause(helloCtx); cause != nil {
+			return nil, cause
+		}
+		return nil, fmt.Errorf("read gateway hello: %w", err)
+	}
+
+	conn := websocket.NetConn(lifetimeCtx, ws, typ)
+
+	return &gatewayHelloConn{Conn: conn, first: first, exchangeStart: start}, nil
+}
+
+// gatewayHelloConn carries the bytes consumed when choosing the framing.
+// Only tokenExchange consumes them, before the connection is shared.
+type gatewayHelloConn struct {
+	net.Conn
+	first         []byte
+	exchangeStart time.Time
+}
+
+func (c *gatewayHelloConn) Read(p []byte) (int, error) {
+	if len(c.first) != 0 {
+		n := copy(p, c.first)
+		c.first = c.first[n:]
+		if len(c.first) == 0 {
+			c.first = nil
+		}
+
+		return n, nil
+	}
+
+	return c.Conn.Read(p)
 }
 
 // websocketURL builds the gateway's wswg URL; endpoint is a hostname, or
@@ -321,9 +388,22 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 	}
 
 	var reprovisioned *TokenProvision
+	tr := TunnelTraceFromContext(dialCtx)
 
 	if wswg.auth != nil {
+		// The established tunnel belongs to lifetimeCtx. During authentication
+		// a canceled dial must also interrupt a blocked read or write.
+		stop := context.AfterFunc(dialCtx, func() { _ = wsConn.Close() })
+		if tr != nil {
+			tr.GatewayAuth.Start = time.Now()
+		}
 		prov, err := tokenExchange(wsConn, wswg.auth, token)
+		if !stop() || dialCtx.Err() != nil {
+			err = context.Cause(dialCtx)
+		}
+		if tr != nil {
+			tr.GatewayAuth.Finish(err)
+		}
 		if err != nil {
 			_ = wsConn.Close()
 
@@ -339,14 +419,14 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 			// own key and allocated us a fresh address. Frames from the new
 			// peer must not be relayed to the old device, which the owner is
 			// about to replace.
-			log.Printf("gateway re-provisioned our peer (%s -> %s, direct %q)", wswg.prov.PeerIP, prov.PeerIP, prov.Direct)
+			log.Printf("gateway re-provisioned our peer (%s -> %s, direct %q, preshared key: %t)", wswg.prov.PeerIP, prov.PeerIP, prov.Direct, prov.PresharedKey != "")
 
 			reprovisioned = prov
 			wswg.lastPlugAddr = nil
 		} else if wswg.prov != nil {
 			log.Printf("gateway session re-authenticated: peer %s, direct %q, expires %s", prov.PeerIP, prov.Direct, prov.ExpiresAt.Format(time.RFC3339))
 		} else {
-			log.Printf("gateway provisioned peer %s, direct %q, expires %s", prov.PeerIP, prov.Direct, prov.ExpiresAt.Format(time.RFC3339))
+			log.Printf("gateway provisioned peer %s, direct %q, preshared key: %t, expires %s", prov.PeerIP, prov.Direct, prov.PresharedKey != "", prov.ExpiresAt.Format(time.RFC3339))
 		}
 		wswg.prov = prov
 		wswg.scheduleRefresh(prov)
@@ -354,7 +434,14 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 		var magic [4]byte
 		binary.BigEndian.PutUint32(magic[:], 0x2FACED77)
 
-		if _, err = wsConn.Write(magic[:]); err != nil {
+		if tr != nil {
+			tr.GatewayInit.Start = time.Now()
+		}
+		_, err = wsConn.Write(magic[:])
+		if tr != nil {
+			tr.GatewayInit.Finish(err)
+		}
+		if err != nil {
 			_ = wsConn.Close()
 
 			return fmt.Errorf("write websocket magic: %w", err)
@@ -518,8 +605,14 @@ func (wswg *WsWgProxy) refreshAnswered(token string, res tokenResult) (reconnect
 
 func isTimeout(e error) bool {
 	var err net.Error
+	if errors.As(e, &err) && err.Timeout() {
+		return true
+	}
+	// WireGuard's netstack wraps an expired dial in a net.OpError whose
+	// inner error is plain text, so net.OpError.Timeout reports false.
+	var opErr *net.OpError
 
-	return errors.As(e, &err) && err.Timeout()
+	return errors.As(e, &opErr) && opErr.Op == "dial" && opErr.Err != nil && opErr.Err.Error() == "i/o timeout"
 }
 
 func (wswg *WsWgProxy) wsWrite(c net.Conn, b []byte) error {
@@ -616,7 +709,14 @@ func websocketConnect(dialCtx, lifetimeCtx context.Context, endpoint string) (in
 // token exchange; wswg.prov holds the latest provision). Nothing runs yet:
 // the caller inspects the proxy, installs callbacks, and then calls start.
 func websocketConnectAuth(dialCtx, lifetimeCtx context.Context, endpoint string, auth *TokenAuth) (*WsWgProxy, error) {
+	tr := TunnelTraceFromContext(dialCtx)
+	if tr != nil {
+		tr.ProxyListen.Start = time.Now()
+	}
 	wswg, err := NewWsWgProxy()
+	if tr != nil {
+		tr.ProxyListen.Finish(err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -784,3 +884,13 @@ func (wswg *WsWgProxy) start(lifetimeCtx context.Context, endpoint string) {
 		}
 	}()
 }
+
+// handshakeError retains only the numeric HTTP result, never response headers or body.
+type handshakeError struct {
+	cause  error
+	status int
+}
+
+func (e *handshakeError) Error() string       { return e.cause.Error() }
+func (e *handshakeError) Unwrap() error       { return e.cause }
+func (e *handshakeError) HTTPStatusCode() int { return e.status }

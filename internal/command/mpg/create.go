@@ -3,19 +3,23 @@ package mpg
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/requestauth"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -31,7 +35,22 @@ FLY_ORG), --region and --plan, or you're asked for them in a terminal. If
 your only organization is your personal one, it's used without asking.
 Without a terminal, --name and --region are required, so is --org unless
 FLY_ORG is set or you only have a personal organization, and the plan
-defaults to Basic.
+defaults to Basic if the organization can use it, otherwise to the cheapest
+plan the organization can use (for example, Developer for Free organizations).
+If flyctl can't fetch the organization's plans, it defaults to Basic.
+` + "`fly mpg plans`" + ` lists the plans; ` + "`fly platform regions`" + ` marks the regions
+where Managed Postgres is available (mpg_available in --json).
+
+The connection string reaches the cluster only over your organization's
+private network, from its apps. To connect from this machine, run
+` + "`fly mpg proxy`" + ` and use the cluster through localhost.
+
+With --json, progress goes to stderr and stdout gets one JSON object once
+the cluster is ready, with the keys id, name, organization, region, plan,
+volume_size_gb, postgis, connection_string (private network only),
+proxy_command, proxy_connection_string and dashboard_url. The
+proxy_connection_string works while proxy_command runs; both use local port
+16380, so change the port in both if it's taken.
 
 You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 ` + "`fly mpg status`" + ` to check on it and ` + "`fly mpg attach`" + ` to connect an app.`
@@ -41,9 +60,14 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg create --name my-db --org my-org --region iad
+  fly mpg create --name my-db --org my-org --region iad --plan Launch --volume-size 50
+  fly mpg create --name my-db --org my-org --region iad --json`
 
 	flag.Add(
 		cmd,
+		flag.JSONOutput(),
+		flag.YesNoop(),
 		flag.Region(),
 		flag.Org(),
 		flag.String{
@@ -59,7 +83,7 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 		},
 		flag.String{
 			Name:        "plan",
-			Description: "The plan to use for the Postgres cluster: " + planNames(),
+			Description: "The plan to use for the Postgres cluster: " + planNames() + " (fly mpg plans lists them)",
 		},
 		flag.Int{
 			Name:        "volume-size",
@@ -107,68 +131,62 @@ func runCreate(ctx context.Context) error {
 			appName = appName + "-db"
 		} else {
 			// If no app name is available, prompt for a name
-			appName, err = prompt.SelectAppNameWithMsg(ctx, "Choose a database name:")
+			appName, err = tracing.WorkflowStepWithCode(ctx, "select_cluster_name", tracing.WorkflowErrorPrompt, func(ctx context.Context) (string, error) {
+				return prompt.SelectAppNameWithMsg(ctx, "Choose a database name:")
+			})
 			if err != nil {
 				return err
 			}
 		}
 	}
 
-	org, err := prompt.Org(ctx)
+	org, err := tracing.WorkflowStepWithCode(ctx, "select_organization", tracing.WorkflowErrorOrganizationLookup, prompt.Org)
 	if err != nil {
 		return err
 	}
 
 	pgMajorVersion := flag.GetInt(ctx, "pg-major-version")
 	if err := mpgutil.ValidatePGMajorVersion(pgMajorVersion); err != nil {
-		return err
-	}
-
-	// Plan selection and validation
-	plan, ok := planKey(flag.GetString(ctx, "plan"))
-	if !ok {
-		if !io.IsInteractive() && flag.IsSpecified(ctx, "plan") {
-			return fmt.Errorf("unknown plan %q; valid plans are %s", flag.GetString(ctx, "plan"), planNames())
-		}
-
-		if io.IsInteractive() {
-			// Prepare a sortable slice of plans
-			type planEntry struct {
-				Key   string
-				Value PlanDetails
-			}
-			var planEntries []planEntry
-			for k, v := range MPGPlans {
-				planEntries = append(planEntries, planEntry{Key: k, Value: v})
-			}
-			// Sort by price
-			sort.Slice(planEntries, func(i, j int) bool {
-				return planEntries[i].Value.PricePerMo < planEntries[j].Value.PricePerMo
-			})
-			// Build options and keys in sorted order
-			var planOptions []string
-			var planKeys []string
-			for _, entry := range planEntries {
-				planOptions = append(planOptions, fmt.Sprintf("%s: %s, %s RAM, $%d/mo", entry.Value.Name, entry.Value.CPU, entry.Value.Memory, entry.Value.PricePerMo))
-				planKeys = append(planKeys, entry.Key)
-			}
-			// Developer is listed first, as the cheapest, but Basic stays the
-			// default, as it is without a terminal.
-			defaultOption := planOptions[slices.Index(planKeys, "basic")]
-			var selectedIndex int
-			if err := prompt.Select(ctx, &selectedIndex, "Select a plan for your Managed Postgres cluster", defaultOption, planOptions...); err != nil {
-				return err
-			}
-			plan = planKeys[selectedIndex]
-		} else {
-			plan = "basic" // Default to basic if not interactive
-		}
+		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMPGVersionInvalid)
 	}
 
 	// For ui-ex request we need the real org slug
 	slug := org.Slug
 	if org.Slug == "personal" {
 		slug = org.RawSlug
+	}
+
+	// Plan selection and validation
+	plan, ok := planKey(flag.GetString(ctx, "plan"))
+	if !ok {
+		if !io.IsInteractive() && flag.IsSpecified(ctx, "plan") {
+			return tracing.WithWorkflowErrorCode(fmt.Errorf("unknown plan %q; valid plans are %s (fly mpg plans lists the ones your organization can use)", flag.GetString(ctx, "plan"), planNames()), tracing.WorkflowErrorMPGPlanInvalid)
+		}
+
+		plans, err := tracing.WorkflowStepWithCode(ctx, "lookup_plans", tracing.WorkflowErrorMPGPlanLookup, func(ctx context.Context) ([]flaps.ManagedPostgresPlan, error) {
+			return availablePlans(requestauth.WithOrganizations(ctx, org.InternalNumericID), slug)
+		})
+		if err != nil {
+			if len(plans) == 0 || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			if io.IsInteractive() {
+				fmt.Fprintf(io.ErrOut, "Warning: %v. Listing every plan; your organization may not be able to use all of them.\n", err)
+			} else {
+				fmt.Fprintf(io.ErrOut, "Warning: %v. Defaulting to Basic; pass --plan to choose.\n", err)
+			}
+		}
+		plan = defaultPlan(plans)
+		if io.IsInteractive() {
+			options, keys, defaultOption := planPromptOptions(plans, plan)
+			var selectedIndex int
+			if err := tracing.WorkflowPhaseWithCode(ctx, "select_plan", tracing.WorkflowErrorPrompt, func(ctx context.Context) error {
+				return prompt.Select(ctx, &selectedIndex, "Select a plan for your Managed Postgres cluster", defaultOption, options...)
+			}); err != nil {
+				return err
+			}
+			plan = keys[selectedIndex]
+		}
 	}
 
 	params := &cmdv2.CreateClusterParams{
@@ -178,6 +196,7 @@ func runCreate(ctx context.Context) error {
 		Plan:           plan,
 		PGMajorVersion: pgMajorVersion,
 		PostGISEnabled: flag.GetBool(ctx, "enable-postgis-support"),
+		JSONOutput:     config.FromContext(ctx).JSONOutput,
 	}
 
 	// Without --volume-size no size is sent, so the API gives the cluster
@@ -194,6 +213,24 @@ func runCreate(ctx context.Context) error {
 		Memory:     planDetails.Memory,
 		PricePerMo: planDetails.PricePerMo,
 	})
+}
+
+// planPromptOptions uses the same selected default as non-interactive creation.
+func planPromptOptions(plans []flaps.ManagedPostgresPlan, defaultPlan string) (options, keys []string, defaultOption string) {
+	for _, p := range plans {
+		details, ok := MPGPlans[p.Plan]
+		if !ok {
+			continue
+		}
+		option := fmt.Sprintf("%s: %s, %s RAM, $%d/mo", details.Name, details.CPU, details.Memory, details.PricePerMo)
+		options = append(options, option)
+		keys = append(keys, p.Plan)
+		if p.Plan == defaultPlan {
+			defaultOption = option
+		}
+	}
+
+	return
 }
 
 // planKey returns the MPGPlans key for a plan given by its key or its name

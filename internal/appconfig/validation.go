@@ -13,8 +13,10 @@ import (
 	"github.com/logrusorgru/aurora"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/helpers"
+	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/state"
 )
 
 var (
@@ -33,7 +35,8 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 		c.validateChecksSection,
 		c.validateServicesSection,
 		c.validateProcessesSection,
-		c.validateMachineConversion,
+		func() (string, error) { return c.validateMachineConversion(ctx) },
+		c.validateComputeMemory,
 		c.validateConsoleCommand,
 		c.validateMounts,
 		c.validateCacheDisks,
@@ -64,6 +67,25 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 	extra_info += fmt.Sprintf("%s Configuration is valid\n", aurora.Green("✓"))
 
 	return nil, extra_info
+}
+
+// WithoutLocalSources returns a validation copy for operations that don't
+// rebuild Machines from project files, such as restarts and remote consoles.
+func (c Config) WithoutLocalSources() *Config {
+	c.Files = nil
+	c.MachineConfig = ""
+	if c.Experimental != nil {
+		experimental := *c.Experimental
+		experimental.MachineConfig = ""
+		c.Experimental = &experimental
+	}
+	if c.Build != nil {
+		build := *c.Build
+		build.Compose = nil
+		c.Build = &build
+	}
+
+	return &c
 }
 
 func (c *Config) ValidateGroups(ctx context.Context, groups []string) (err error, extraInfo string) {
@@ -174,7 +196,15 @@ func (c *Config) validateServicesSection() (extraInfo string, err error) {
 			}
 		}
 
-		if len(service.Ports) == 0 {
+		// A service check with no explicit port can still use the platform
+		// default. Point out a misplaced check without rejecting that setup.
+		hasChecks := len(service.HTTPChecks) > 0 || len(service.TCPChecks) > 0
+		if hasChecks && service.InternalPort == 0 && len(service.Ports) == 0 {
+			extraInfo += "WARNING: A service defines health checks but has no internal_port. Set internal_port on the matching [[services]] entry.\n"
+			if c.HTTPService != nil && len(service.HTTPChecks) > 0 {
+				extraInfo += "[[services.http_checks]] does not inherit the port from [http_service]. To check that service, use [[http_service.checks]].\n"
+			}
+		} else if len(service.Ports) == 0 {
 			// XXX: Warn about services without ports instead of hard failing so users have time to
 			//      fix fly.toml configuration -- 2024-01-15
 			extraInfo += fmt.Sprintf(
@@ -248,15 +278,62 @@ func (c *Config) validateProcessesSection() (extraInfo string, err error) {
 	return extraInfo, err
 }
 
-func (c *Config) validateMachineConversion() (extraInfo string, err error) {
+// PreviewMachineConfig lets validation and launch planning skip overridden
+// Machine files before deploy reads file contents from flags.
+func (c Config) PreviewMachineConfig(ctx context.Context, group string) (*fly.MachineConfig, error) {
+	c.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
+	if flags, ok := flagctx.Lookup(ctx); ok && c.fileOverrides == nil {
+		for _, name := range []string{"file-local", "file-literal", "file-secret"} {
+			values, _ := flags.GetStringArray(name)
+			for _, value := range values {
+				if guest, _, ok := strings.Cut(value, "="); ok {
+					c.fileOverrides = append(c.fileOverrides, &fly.File{GuestPath: guest})
+				}
+			}
+		}
+	}
+
+	return c.ToMachineConfig(group, nil)
+}
+
+func (c *Config) validateMachineConversion(ctx context.Context) (extraInfo string, err error) {
 	for _, name := range c.ProcessNames() {
-		if _, vErr := c.ToMachineConfig(name, nil); vErr != nil {
+		if _, vErr := c.PreviewMachineConfig(ctx, name); vErr != nil {
 			extraInfo += fmt.Sprintf("Converting to machine in process group '%s' will fail because of: %s\n", name, vErr)
 			err = ErrInvalidApplicationConfig
 		}
 	}
 
 	return
+}
+
+// validateComputeMemory warns when a [[vm]] block sets both memory and
+// memory_mb to different values. computeToGuest applies memory first and
+// then copies the guest fields over it, so memory_mb wins and editing memory
+// alone does nothing. The precedence itself is left alone: changing it
+// would resize existing Machines on their next deploy. Configs where the
+// two agree (every fly.toml written by older fly launch versions) stay
+// quiet.
+func (c *Config) validateComputeMemory() (extraInfo string, err error) {
+	for _, compute := range c.Compute {
+		if compute == nil || compute.Memory == "" || compute.MachineGuest == nil || compute.MemoryMB == 0 {
+			continue
+		}
+
+		mb, vErr := helpers.ParseSize(compute.Memory, units.RAMInBytes, units.MiB)
+		if vErr != nil || mb == compute.MemoryMB {
+			// An unparsable memory value is already reported by
+			// validateMachineConversion.
+			continue
+		}
+
+		extraInfo += fmt.Sprintf(
+			"Warning: [[vm]] sets both memory = %q (%d MB) and memory_mb = %d; memory_mb takes precedence, so memory is ignored. Remove one of them to avoid confusion.\n",
+			compute.Memory, mb, compute.MemoryMB,
+		)
+	}
+
+	return extraInfo, nil
 }
 
 func (c *Config) validateConsoleCommand() (extraInfo string, err error) {
@@ -269,7 +346,7 @@ func (c *Config) validateConsoleCommand() (extraInfo string, err error) {
 }
 
 func (c *Config) validateMounts() (extraInfo string, err error) {
-	if c.configFilePath == "--flatten--" && len(c.Mounts) > 1 {
+	if c.flattened && len(c.Mounts) > 1 {
 		extraInfo += fmt.Sprintf("group '%s' has more than one [[mounts]] section defined\n", c.defaultGroupName)
 		err = ErrInvalidApplicationConfig
 	}

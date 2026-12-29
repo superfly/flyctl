@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	genq "github.com/Khan/genqlient/graphql"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -19,6 +21,58 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestProvisionExtensionRetries(t *testing.T) {
+	for _, provider := range []string{"tigris", "upstash_vector"} {
+		t.Run(provider, func(t *testing.T) {
+			var reads, creates atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ OperationName string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch req.OperationName {
+				case "GetAddOnProvider":
+					if reads.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					fmt.Fprintf(w, `{"data":{"addOnProvider":{"name":%q,"internal":true,"selectName":true}}}`, provider)
+				case "GetOrganization":
+					fmt.Fprint(w, `{"data":{"organization":{"id":"org"}}}`)
+				case "CreateExtension":
+					if creates.Add(1) == 1 {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					fmt.Fprint(w, `{"data":{"createAddOn":{"addOn":{"name":"photos"}}}}`)
+				default:
+					t.Errorf("unexpected operation %q", req.OperationName)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+
+			streams, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), streams)
+			ctx = flyutil.NewContextWithClient(ctx, fly.NewClientFromOptions(fly.ClientOptions{BaseURL: server.URL}))
+			_, err := ProvisionExtension(ctx, ExtensionParams{
+				Provider: provider, Organization: &uiex.Organization{Slug: "test-org"}, OverrideName: new("photos"),
+			})
+			require.EqualValues(t, 2, reads.Load())
+			if provider == "tigris" {
+				require.EqualValues(t, 1, creates.Load())
+				require.Error(t, err)
+			} else {
+				require.EqualValues(t, 2, creates.Load())
+				require.NoError(t, err)
+			}
+		})
+	}
+}
 
 func TestProvisionExtensionBucketName(t *testing.T) {
 	for _, tc := range []struct {

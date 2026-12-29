@@ -42,10 +42,7 @@ get the exit code, stdout and stderr as fields.`
 		flag.AppConfig(),
 		flag.JSONOutput(),
 		selectFlag,
-		flag.Int{
-			Name:        "timeout",
-			Description: "Timeout in seconds",
-		},
+		flag.SecondsTimeout("Command timeout"),
 		flag.String{
 			Name:        "container",
 			Description: "Container to run the command in",
@@ -96,7 +93,7 @@ func runMachineExec(ctx context.Context) (err error) {
 	// appName is added to context by selectOneMachine
 	appName := appconfig.NameFromContext(ctx)
 
-	timeout := flag.GetInt(ctx, "timeout")
+	timeout := flag.TimeoutSeconds(ctx)
 
 	in := &fly.MachineExecRequest{
 		Cmd:       command,

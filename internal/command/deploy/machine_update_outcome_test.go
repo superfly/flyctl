@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -10,11 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
 	"go.opentelemetry.io/otel"
@@ -151,7 +154,7 @@ func TestInPlaceUpdateReadinessWithZeroTimeout(t *testing.T) {
 	defer logger.Destroy(false)
 	line := logger.Line(0)
 	require.NoError(t, md.waitForMachine(ctx, entry, fly.MachineStateStopped, line))
-	require.NoError(t, md.checkUpdatedMachine(ctx, previous, target, true, line, ios, &healthcheckResult{}))
+	require.NoError(t, md.checkUpdatedMachine(ctx, previous, target, true, previous.State, line, ios, &healthcheckResult{}))
 }
 
 // Ensure readiness owns the state-wait operation even when a Machine intentionally stays stopped.
@@ -319,7 +322,7 @@ func testUpdateMachineWChecksAcceptsPreservedStoppedUpdate(t *testing.T, strateg
 	}
 	line := statuslogger.Create(ctx, 1, false).Line(0)
 
-	require.NoError(t, md.updateMachineWChecks(ctx, oldMachine, newMachine, false, line, ios, &healthcheckResult{}, newMachine.ID))
+	require.NoError(t, md.updateMachineWChecks(ctx, oldMachine, newMachine, false, oldMachine.State, line, ios, &healthcheckResult{}, newMachine.ID))
 	assertReadinessSpan(t, recorder)
 	require.False(t, sawSkipLaunch.Load(), "observed outcome must not rewrite retry-stable launch intent")
 	require.True(t, sawMachineGet.Load())
@@ -362,4 +365,173 @@ func assertReadinessSpan(t *testing.T, recorder *tracetest.SpanRecorder) {
 	require.NotNil(t, readiness)
 	require.NotNil(t, state)
 	require.Equal(t, readiness.SpanContext().SpanID(), state.Parent().SpanID())
+}
+
+// Both the canary refresh and a rolling retry can see a Machine that
+// autostopped after the deploy decided to launch it.
+func TestDeployRecoveryAfterAutostop(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
+	const first, second = "autostop-first", "autostop-second"
+	const accepted = "01G6R2TQGS41MBQTCA55X8ZCZW"
+	for _, tc := range []struct {
+		name, strategy, fault, wantErr string
+		wantUpdates                    []string
+	}{
+		{"canary refresh", "canary", "", "", []string{first, second}},
+		{"rolling retry", "rolling", "", "", []string{first, first}},
+		{"canary changed before list", "canary", "before list", "superseded", []string{first}},
+		{"canary changed after list", "canary", "before grant", "lease or version changed", []string{first}},
+		{"canary changed on reacquisition", "canary", "lease retry", "lease or version changed", []string{first}},
+		{"canary lost lease", "canary", "lost lease", "lease or version changed", []string{first}},
+		{"canary lease check failed", "canary", "read failed", "could not verify lease", []string{first}},
+		{"rolling retry after supersession", "rolling", "before retry", "superseded", []string{first}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withQuietIOStreams(t.Context())
+			ios := iostreams.FromContext(ctx)
+			ids := []string{first}
+			if tc.strategy == "canary" {
+				ids = append(ids, second)
+			}
+			// A healthy canary can reuse its checks after the second list.
+			healthyCanary := tc.strategy == "canary" && tc.fault != "before list"
+			waitClient, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{
+				Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					state := "stopped"
+					if healthyCanary && strings.HasSuffix(req.URL.Path, "/"+first+"/wait") {
+						state = "started"
+					}
+					if req.URL.Query().Get("state") != state {
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+					assert.Equal(t, accepted, req.URL.Query().Get("version"))
+
+					return machineResponse(req, ""), nil
+				}),
+			})
+			require.NoError(t, err)
+			wantLists := 2
+			if tc.fault == "lease retry" {
+				wantLists++
+			}
+			var lists, leaseChecks int
+			var grants, releases atomic.Int32
+			var updates []string
+			live := map[string]*fly.Machine{}
+			// Another update can copy the deploy tag while changing the image.
+			supersede := func() {
+				m := *live[first]
+				m.Version = "other"
+				m.Config = machine.CloneConfig(m.Config)
+				m.Config.Image = "other"
+				live[first] = &m
+			}
+			client := &mock.FlapsClient{
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					lists++
+					if tc.fault == "before list" && lists == 2 {
+						supersede()
+					}
+					var result []*fly.Machine
+					for _, id := range ids {
+						m := *live[id]
+						if lists > 1 {
+							m.State = "stopped"
+						}
+						result = append(result, &m)
+					}
+
+					return result, nil
+				},
+				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+					if tc.fault == "lease retry" && lists == 2 && id == first {
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}
+					}
+					grants.Add(1)
+
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id}}, nil
+				},
+				FindLeaseFunc: func(_ context.Context, _, id string) (*fly.MachineLease, error) {
+					leaseChecks++
+					assert.Equal(t, first, id)
+					assert.Equal(t, wantLists, lists)
+					data := &fly.MachineLeaseData{Nonce: id, Version: live[id].Version}
+					switch tc.fault {
+					case "before grant", "lease retry":
+						data.Version = "other"
+					case "lost lease":
+						data.Nonce = "other"
+					case "read failed":
+						return nil, errors.New("read failed")
+					}
+
+					return &fly.MachineLease{Status: "success", Data: data}, nil
+				},
+				ReleaseLeaseFunc: func(_ context.Context, _, id, nonce string) error {
+					assert.Equal(t, id, nonce)
+					releases.Add(1)
+
+					return nil
+				},
+				UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+					assert.Equal(t, input.ID, nonce)
+					assert.False(t, input.SkipLaunch)
+					updates = append(updates, input.ID)
+					if tc.strategy == "rolling" && tc.fault == "" && lists == 1 {
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("conflict")}
+					}
+					m := &fly.Machine{
+						ID: input.ID, State: "stopped", HostStatus: fly.HostStatusOk, Version: accepted, Config: input.Config,
+						Events: []*fly.MachineEvent{{Type: "update", Status: "stopped", Source: "flyd"}},
+					}
+					if healthyCanary && input.ID == first {
+						m.State = "started"
+						m.Events = nil
+						m.Checks = []*fly.MachineCheckStatus{{Name: "alive", Status: fly.Passing}}
+					}
+					live[m.ID] = m
+
+					return m, nil
+				},
+				WaitFunc: waitClient.Wait,
+				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+					if tc.fault == "before retry" && lists == 1 {
+						supersede()
+					}
+
+					return live[id], nil
+				},
+			}
+			md := &machineDeployment{
+				app: &flaps.App{Name: "app"}, appConfig: &appconfig.Config{AppName: "app"},
+				io: ios, colorize: ios.ColorScheme(), flapsClient: client, strategy: tc.strategy, deployRetries: 1,
+				maxUnavailable: 1, skipSmokeChecks: true, waitTimeout: 5 * time.Second, leaseTimeout: time.Minute, leaseDelayBetween: time.Hour,
+			}
+			var entries machineUpdateEntries
+			for _, id := range ids {
+				t.Cleanup(func() { healthChecksPassed.Delete(id) })
+				live[id] = &fly.Machine{ID: id, State: "started", HostStatus: fly.HostStatusOk, Version: "old", Config: &fly.MachineConfig{Image: "old"}}
+				plan := *live[id]
+				entries = append(entries, &machineUpdateEntry{
+					leasableMachine: machine.NewLeasableMachine(client, ios, "app", &plan, false),
+					launchInput:     &fly.LaunchMachineInput{Config: &fly.MachineConfig{Image: "new", Checks: map[string]fly.MachineCheck{"alive": {Type: fly.Pointer("tcp")}}}},
+				})
+			}
+			err = md.updateExistingMachines(ctx, entries)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, wantLists, lists)
+			require.Equal(t, grants.Load(), releases.Load())
+			if healthyCanary {
+				require.Equal(t, 1, leaseChecks)
+			} else {
+				require.Zero(t, leaseChecks)
+			}
+			require.Equal(t, tc.wantUpdates, updates)
+		})
+	}
 }

@@ -18,6 +18,7 @@ type Client interface {
 	ListOrganizations(ctx context.Context, admin bool) ([]uiex.Organization, error)
 	GetOrganization(ctx context.Context, orgSlug string) (*uiex.Organization, error)
 	GetLaunchChecks(ctx context.Context, orgSlug string) (*uiex.LaunchChecks, error)
+	GetManagedPostgresLaunchBlock(ctx context.Context, orgSlug, plan string) (string, error)
 
 	// Feedback
 	SubmitFeedback(ctx context.Context, in uiex.FeedbackRequest) (*uiex.FeedbackResponse, error)
@@ -30,6 +31,28 @@ type Client interface {
 	FinishBuild(ctx context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error)
 	EnsureDepotBuilder(ctx context.Context, in uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error)
 	CreateFlyManagedBuilder(ctx context.Context, orgSlug string, region string) (uiex.CreateFlyManagedBuilderResponse, error)
+
+	// Billing
+	GetBillingSummary(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error)
+	GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error)
+	SetSpendAlert(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error)
+	ClearSpendAlert(ctx context.Context, orgSlug string) error
+	CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
+	GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
+	GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error)
+	RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
+	PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
+
+	// Deployments
+	ListDeployments(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error)
+	GetDeployment(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error)
+	GetDeploymentLogs(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error)
+	GetDeploymentDiagnosis(ctx context.Context, appName, id string, lines int) (string, error)
+	CreateDeployment(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error)
+	RetryDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	CancelDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	GetDeploymentSource(ctx context.Context, appName string) (*uiex.DeploymentSource, error)
+	UpdateDeploymentSource(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error)
 
 	// Releases
 	GetAllAppsCurrentReleaseTimestamps(ctx context.Context, orgSlug string) (*map[string]time.Time, error)

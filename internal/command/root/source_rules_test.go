@@ -286,6 +286,9 @@ func TestSource_NonInteractiveErrorsAreTyped(t *testing.T) {
 		inScope: func(p string) bool { return !underAny(p, "internal/prompt") },
 		find:    untypedNonInteractiveErrors,
 		fix:     `return prompt.NonInteractiveError("... when not running interactively: pass --flag"), not errors.New or fmt.Errorf`,
+		exceptions: map[string]string{
+			"internal/cli/cli.go": "matches the phrase to recognize the untyped errors still in the allowlist above; it doesn't return one",
+		},
 	})
 }
 

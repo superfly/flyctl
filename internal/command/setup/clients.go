@@ -40,6 +40,8 @@ const (
 //	GitHub Copilot  ~/.copilot/mcp-config.json             type http + url + tools
 //	Factory Droid   ~/.factory/mcp.json                    type http + url
 //	Antigravity     ~/.gemini/config/mcp_config.json       serverUrl
+//	Amp             ~/.config/amp/settings.json            amp.mcpServers.fly.url
+//	Gemini CLI      ~/.gemini/settings.json                mcpServers.fly.httpUrl
 //
 // Pi's docs now describe ~/.pi/agent/mcp.json, but this command follows the
 // settled decision to install skills only for Pi and say so.
@@ -77,7 +79,7 @@ var mcpClients = []mcpClient{
 		rel:       []string{".cursor", "mcp.json"},
 		format:    formatJSON,
 		container: "mcpServers",
-		entry:     cursorEntry{URL: hostedMCPURL},
+		entry:     urlEntry{URL: hostedMCPURL},
 		urlKeys:   []string{"url"},
 	},
 	{
@@ -129,6 +131,22 @@ var mcpClients = []mcpClient{
 		entry:     antigravityEntry{ServerURL: hostedMCPURL},
 		urlKeys:   []string{"serverUrl", "url"},
 	},
+	{
+		slug:      "amp",
+		rel:       []string{".config", "amp", "settings.json"},
+		format:    formatJSON,
+		container: "amp.mcpServers",
+		entry:     urlEntry{URL: hostedMCPURL},
+		urlKeys:   []string{"url"},
+	},
+	{
+		slug:      "gemini",
+		rel:       []string{".gemini", "settings.json"},
+		format:    formatJSON,
+		container: "mcpServers",
+		entry:     map[string]string{"httpUrl": hostedMCPURL},
+		urlKeys:   []string{"httpUrl"},
+	},
 }
 
 type httpEntry struct {
@@ -136,8 +154,7 @@ type httpEntry struct {
 	URL  string `json:"url"`
 }
 
-// cursorEntry has no type. Cursor treats a url as a remote HTTP/SSE server.
-type cursorEntry struct {
+type urlEntry struct {
 	URL string `json:"url"`
 }
 
@@ -176,6 +193,9 @@ func clientFor(slug string) (mcpClient, bool) {
 // skillsOnlyDetail is the MCP phrase for an agent we deliberately do not
 // write a config for.
 func skillsOnlyDetail(slug string) string {
+	if slug == "delta" {
+		return "manual: Settings > MCP > Available > Add Custom Server, enter " + hostedMCPURL + ", choose Connect, then Sign in"
+	}
 	if slug == "pi" {
 		return "skipped (no stable global MCP config)"
 	}

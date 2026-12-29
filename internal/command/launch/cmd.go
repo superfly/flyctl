@@ -16,6 +16,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 	"github.com/superfly/client-signals/go"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
@@ -29,10 +30,11 @@ import (
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/prompt"
-	"github.com/superfly/flyctl/internal/state"
+	cmdstate "github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/scanner"
 	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -63,12 +65,19 @@ fly.toml is looked for only in the working directory (or at --config), so
 one in a different --path directory is overwritten without asking, and the
 image is still built from the working directory.
 
+A relative --config is read from the working directory and written under
+--path. An absolute --config must be inside the launch directory. Launch
+can update that config in place, but won't overwrite a different file when
+copying it or changing formats with --json or --yaml.
+
 If a fly.toml already exists, you're asked whether to launch with it; with
 --yes or without a terminal, pass --copy-config to use it or
 --copy-config=false to replace it. If an app you can access already has the
 name, you're asked whether to continue, since ` + "`fly deploy`" + ` deploys to an
-existing app; without a terminal that stops the launch. A name that's taken
-otherwise, or under --yes, gets a generated suffix.
+existing app. Without a terminal that stops the launch. If creation fails
+because the directory name is taken but a second lookup finds no app,
+fly asks before generating a new name. In scripts, use --generate-name or
+specify a different --name. With --yes, fly can add a suffix automatically.
 
 An app with no volume or database runs on two Machines (--ha) that stop when
 idle (--auto-stop). If the app keeps data in memory or in a local SQLite
@@ -179,6 +188,7 @@ skip those.`
 		},
 		flag.Bool{
 			Name:        "json",
+			Shorthand:   "j",
 			Description: "Generate configuration in JSON format",
 		},
 		flag.Bool{
@@ -202,7 +212,7 @@ skip those.`
 		},
 		flag.String{
 			Name:        "auto-stop",
-			Description: "Automatically suspend the app after a period of inactivity. Valid values are 'off', 'stop', and 'suspend'",
+			Description: "What to do with the app's Machines after a period of inactivity: 'off', 'stop', or 'suspend'",
 			Default:     "stop",
 		},
 		flag.String{
@@ -220,7 +230,7 @@ skip those.`
 		},
 		flag.String{
 			Name:        "db",
-			Description: "Provision a Postgres database. Options: mpg (managed postgres), upg/legacy (unmanaged postgres), or true (default type)",
+			Description: "Provision Postgres. Use --db for the default, --db mpg or --db=mpg for managed, and --db upg or --db=upg for unmanaged (alias legacy). Use --db=false, --db=no or --db=0 to skip it.",
 			NoOptDefVal: "true",
 		},
 	}
@@ -262,8 +272,7 @@ func getManifestArgument(ctx context.Context) (*LaunchManifest, error) {
 }
 
 // launchUiAvailable reports whether a recoverable error can wait for the Launch
-// UI. --yes and plan steps never offer the UI, so deferring there would replace
-// the real error with "launch can not continue with errors present".
+// UI. Modes that never offer the UI return the original error immediately.
 func launchUiAvailable(ctx context.Context) bool {
 	return plan.GetPlanStep(ctx) == "" &&
 		!flag.GetYes(ctx) &&
@@ -334,7 +343,7 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 			return ctx, nil, fmt.Errorf("failed determining working directory: %w", err)
 		}
 
-		ctx = state.WithWorkingDirectory(ctx, wd)
+		ctx = cmdstate.WithWorkingDirectory(ctx, wd)
 		parentConfig = appconfig.ConfigFromContext(ctx)
 	}
 
@@ -436,29 +445,6 @@ func run(ctx context.Context) (err error) {
 		}
 	}
 
-	// For "generate" step, allow command-line flags to override manifest values.
-	// This is necessary because buildManifest() is skipped when loading a manifest from file.
-	// The "generate" step specifically needs this because it's called after propose/create steps,
-	// and the deployer wrapper needs to be able to override specific values without re-proposing.
-	if launchManifest != nil && planStep == "generate" {
-		// Override org if --org flag was provided
-		if orgRequested := flag.GetOrg(ctx); orgRequested != "" {
-			launchManifest.Plan.OrgSlug = orgRequested
-		}
-
-		// Override app name if --app flag was provided
-		// This allows explicit override while preserving manifest value by default
-		if appRequested := flag.GetApp(ctx); appRequested != "" && flag.IsSpecified(ctx, "app") {
-			launchManifest.Plan.AppName = appRequested
-		}
-
-		// Override region if --region flag was provided
-		if regionRequested := flag.GetRegion(ctx); regionRequested != "" && flag.IsSpecified(ctx, "region") {
-			launchManifest.Plan.RegionCode = regionRequested
-		}
-
-	}
-
 	if launchManifest != nil {
 		normalizeLoadedManifest(ctx, launchManifest)
 	}
@@ -487,7 +473,6 @@ func run(ctx context.Context) (err error) {
 		return err
 	}
 
-	incompleteLaunchManifest := false
 	canEnterUi := launchUiAvailable(ctx)
 
 	recoverableErrors := recoverableErrorBuilder{canEnterUi: canEnterUi}
@@ -515,22 +500,21 @@ func run(ctx context.Context) (err error) {
 		manifestPath := flag.GetString(ctx, "manifest-path")
 
 		if manifestFlag {
-			var jsonEncoder *json.Encoder
 			if manifestPath != "" {
-				file, err := os.OpenFile(manifestPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
-				if err != nil {
+				var buf bytes.Buffer
+				jsonEncoder := json.NewEncoder(&buf)
+				jsonEncoder.SetIndent("", "  ")
+				if err := jsonEncoder.Encode(launchManifest); err != nil {
 					return err
 				}
-				defer file.Close()
 
-				jsonEncoder = json.NewEncoder(file)
-			} else {
-				jsonEncoder = json.NewEncoder(io.Out)
+				return helpers.WriteFileAtomically(manifestPath, buf.Bytes(), 0o600)
 			}
-			jsonEncoder.SetIndent("", "  ")
-			encodeErr := jsonEncoder.Encode(launchManifest)
 
-			return encodeErr
+			jsonEncoder := json.NewEncoder(io.Out)
+			jsonEncoder.SetIndent("", "  ")
+
+			return jsonEncoder.Encode(launchManifest)
 		}
 	}
 
@@ -639,15 +623,23 @@ func run(ctx context.Context) (err error) {
 	if errors := recoverableErrors.build(); errors != "" {
 
 		fmt.Fprintf(io.ErrOut, "\n%s\n%s\n", aurora.Reverse(aurora.Red("The following problems must be fixed in the Launch UI:")), errors)
-		incompleteLaunchManifest = true
 		unresolved = &recoverableErrors
 	}
 
+	// Give the user a chance to change the proposal at the existing prompt.
+	if err := state.warnTrialAddOns(ctx, nil); err != nil {
+		return err
+	}
+
 	editInUi := false
+	uiOutcome := "unavailable"
 	if !flag.GetBool(ctx, "yes") && planStep == "" {
 		colorize := io.ColorScheme()
-		if incompleteLaunchManifest {
+		if unresolved != nil {
 			editInUi, err = prompt.ConfirmYes(ctx, "Would you like to continue in the web UI?")
+			if err == nil && !editInUi {
+				uiOutcome = "declined"
+			}
 		} else {
 			editInUi, err = prompt.Confirm(ctx, colorize.Yellow("Do you want to tweak these settings before proceeding?"))
 		}
@@ -659,21 +651,30 @@ func run(ctx context.Context) (err error) {
 	}
 
 	if editInUi {
-		err = state.EditInWebUi(ctx)
+		proposed := state.Plan
+		uiCtx, err := cmdstate.WithLocalHostname(ctx)
+		if err != nil {
+			return err
+		}
+		err = state.EditInWebUi(uiCtx)
 		if err != nil {
 			return err
 		}
 		// The plan may have reached the UI with a region placements rejected.
 		status.Region = state.Plan.RegionCode
 		unresolved = nil
-	} else if incompleteLaunchManifest {
-		// UI was required to reconcile launch issues, but user denied. Abort.
-		return errors.New("launch can not continue with errors present")
+		if err := state.warnTrialAddOns(ctx, proposed); err != nil {
+			return err
+		}
+	} else if unresolved != nil {
+		failure := incompletePlanError{problems: unresolved, uiOutcome: uiOutcome}
+		span.SetAttributes(failure.traceAttributes()...)
+		return failure
 	}
 
 	err = state.Launch(ctx)
 	if err != nil {
-		return err
+		return flapsutil.WithAppAuthorizationHint(ctx, err, state.Plan.AppName, state.appNameSource())
 	}
 
 	if flag.GetBool(ctx, "attach") && parentConfig != nil && !noCreateApp(ctx) {
@@ -695,7 +696,7 @@ func run(ctx context.Context) (err error) {
 			flapsClient := flapsutil.ClientFromContext(parentCtx)
 			err = appsecrets.Update(parentCtx, flapsClient, parentConfig.AppName, exports, nil)
 			if err != nil {
-				return err
+				return flapsutil.WithAppAuthorizationHint(parentCtx, err, parentConfig.AppName, "parent app configuration")
 			}
 
 			fmt.Fprintf(io.Out, "Set secrets on %s: %s\n", parentConfig.AppName, strings.Join(lo.Keys(exports), ", "))
@@ -703,6 +704,36 @@ func run(ctx context.Context) (err error) {
 	}
 
 	return nil
+}
+
+// The CLI renders Description and Suggestion locally. Error is also recorded
+// in traces, so it only includes the UI outcome.
+type incompletePlanError struct {
+	problems  *recoverableErrorBuilder
+	uiOutcome string
+}
+
+func (e incompletePlanError) Error() string {
+	return "launch plan is incomplete (Launch UI " + e.uiOutcome + ")"
+}
+
+func (e incompletePlanError) Description() string {
+	return strings.TrimSuffix(e.problems.build(), "\n")
+}
+
+func (e incompletePlanError) Suggestion() string {
+	return "Correct the settings above and rerun fly launch, or continue in the Launch UI from an interactive terminal."
+}
+
+func (e incompletePlanError) traceAttributes() []attribute.KeyValue {
+	fields := make([]string, 0, len(e.problems.errors))
+	for _, problem := range e.problems.errors {
+		fields = append(fields, problem.field)
+	}
+	return []attribute.KeyValue{
+		attribute.StringSlice("launch.incomplete_plan.fields", fields),
+		attribute.String("launch.incomplete_plan.ui_outcome", e.uiOutcome),
+	}
 }
 
 // familyToAppType returns a string that describes the app type based on the source info
@@ -738,29 +769,87 @@ func validatePostgresFlags(ctx context.Context) error {
 	noDb := flag.GetBool(ctx, "no-db")
 
 	// Normalize db flag values
-	switch dbFlag {
-	case "true", "1", "yes":
-		dbFlag = "true"
-	case "mpg", "managed":
-		dbFlag = "mpg"
-	case "upg", "unmanaged", "legacy":
-		dbFlag = "upg"
-	case "false", "0", "no", "":
-		dbFlag = ""
-	default:
-		if dbFlag != "" {
-			return flyerr.GenericErr{
-				Err:     fmt.Sprintf("Invalid value '%s' for --db flag", dbFlag),
-				Suggest: "Valid options: mpg (managed postgres), upg/legacy (unmanaged postgres), or true (default type)",
-			}
+	normalizedDB, dbFlagOK := plan.NormalizeDBFlag(dbFlag)
+	if !dbFlagOK {
+		return flyerr.GenericErr{
+			Err:     fmt.Sprintf("Invalid value '%s' for --db flag", dbFlag),
+			Suggest: "Use mpg (managed), upg or legacy (unmanaged), true (default type), or false, no or 0 (skip Postgres).",
 		}
 	}
+	dbFlag = normalizedDB
 
 	// Check if db flag conflicts with --no-db
 	if dbFlag != "" && noDb {
 		return flyerr.GenericErr{
 			Err:     "Cannot specify both --db and --no-db",
 			Suggest: "Remove either --db or --no-db",
+		}
+	}
+
+	return nil
+}
+
+// A trial can create the app even when an add-on needs a payment method.
+// The API decides whether this organization qualifies.
+func (state *launchState) warnTrialAddOns(ctx context.Context, proposed *plan.LaunchPlan) error {
+	step := plan.GetPlanStep(ctx)
+	tigris := state.Plan.ObjectStorage.TigrisObjectStorage != nil && (step == "" || step == "tigris")
+	redis := state.Plan.Redis.UpstashRedis != nil && (step == "" || step == "redis")
+	if noCreateApp(ctx) || (!tigris && !redis) {
+		return nil
+	}
+	org, err := state.Org(ctx)
+	if err != nil || org.BillingStatus != uiex.BillingStatusTrialActive {
+		return err
+	}
+
+	// Only warn about new selections after an edit. The UI calls the
+	// personal org "personal" even if the manifest used its raw slug.
+	showBilling := true
+	if proposed != nil && (proposed.OrgSlug == org.Slug || proposed.OrgSlug == org.RawSlug) {
+		tigris = tigris && proposed.ObjectStorage.TigrisObjectStorage == nil
+		redis = redis && proposed.Redis.UpstashRedis == nil
+		showBilling = proposed.ObjectStorage.TigrisObjectStorage == nil && proposed.Redis.UpstashRedis == nil
+	}
+
+	var names []string
+	if tigris {
+		names = append(names, "Tigris object storage")
+	}
+	if redis {
+		names = append(names, "Upstash Redis")
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	out := iostreams.FromContext(ctx).ErrOut
+	fmt.Fprintf(out, "On a trial, %s may require a payment method.\n", strings.Join(names, " and "))
+	if showBilling {
+		fmt.Fprintf(out, "To add one, ask an admin or visit https://fly.io/dashboard/%s/billing\n", org.Slug)
+		if step == "" {
+			fmt.Fprintln(out, "If provisioning fails, the app will already exist.")
+		}
+	}
+
+	// The opt-out flags only affect the scanner's defaults.
+	inferred := step == "" && proposed == nil && flag.GetString(ctx, "from-manifest") == ""
+	if tigris && inferred {
+		fmt.Fprintln(out, "If you don't need a bucket, use --no-object-storage to skip it.")
+	}
+	if tigris && state.sourceInfo != nil && state.sourceInfo.DatabaseDesired == scanner.DatabaseKindSqlite {
+		fmt.Fprintln(out, "If you use Litestream to back up SQLite to Tigris, keep the bucket.")
+	}
+	if redis && inferred {
+		fmt.Fprintln(out, "Use --no-redis to skip creating Redis and setting REDIS_URL.")
+	}
+
+	if proposed != nil {
+		proceed, err := prompt.ConfirmYes(ctx, "Create the app with the selected add-ons?")
+		if err != nil {
+			return err
+		}
+		if !proceed {
+			return errors.New("launch canceled")
 		}
 	}
 
@@ -809,8 +898,7 @@ func checkBillingStatusWithConfirm(ctx context.Context, org *uiex.Organization, 
 
 	switch org.BillingStatus {
 	case uiex.BillingStatusTrialActive:
-		// User is on active free trial - celebrate!
-		fmt.Fprintf(io.Out, "%s\n\n", colorize.Purple("✓ Your free trial has you covered - ship it! ✨"))
+		fmt.Fprintf(io.Out, "%s\n\n", colorize.Purple("✓ Your free trial is active."))
 
 	case uiex.BillingStatusSourceRequired, uiex.BillingStatusTrialEnded:
 		// User needs to add a payment method. The returned error carries the
@@ -841,8 +929,10 @@ func checkBillingStatusWithConfirm(ctx context.Context, org *uiex.Organization, 
 
 		return paymentError
 
-	case uiex.BillingStatusCurrent:
-		// Billing is current; continue silently.
+	case uiex.BillingStatusCreditsExhausted, uiex.BillingStatusPrepaidCreditsExhausted:
+		fmt.Fprintf(io.ErrOut, "Warning: organization %s is out of credit, so new Machines can't start. Review billing at %s.\n", org.Slug, billingURL)
+
+	case uiex.BillingStatusCurrent, uiex.BillingStatusSuspended, uiex.BillingStatusBillingSuspended, uiex.BillingStatusSpendLimitReached:
 
 	default:
 		// Unknown billing status - log but don't block

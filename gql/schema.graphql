@@ -504,6 +504,11 @@ input AddWireGuardPeerInput {
   organizationId: ID!
 
   """
+  Generate a WireGuard preshared key for the peer
+  """
+  psk: Boolean
+
+  """
   The 25519 public key for the peer
   """
   pubkey: String!
@@ -525,6 +530,7 @@ type AddWireGuardPeerPayload {
   endpointip: String!
   network: String
   peerip: String!
+  presharedKey: String
   pubkey: String!
 }
 
@@ -1543,6 +1549,11 @@ input AttachPostgresClusterInput {
   databaseUser: String
 
   """
+  Check whether attachment is allowed without creating an attachment or provisioning resources.
+  """
+  dryRun: Boolean
+
+  """
   Flag used to indicate that flyctl will exec calls
   """
   manualEntry: Boolean
@@ -1569,6 +1580,11 @@ type AttachPostgresClusterPayload {
   """
   clientMutationId: String
   connectionString: String!
+
+  """
+  True if only the checks ran. The connection string and environment variable name are empty in this case.
+  """
+  dryRun: Boolean!
   environmentVariableName: String!
   postgresClusterApp: App!
 }
@@ -1650,9 +1666,12 @@ exceed the size of a 32-bit integer, it's encoded as a string.
 scalar BigInt
 
 enum BillingStatus {
+  BILLING_SUSPENDED
+  CREDITS_EXHAUSTED
   CURRENT
   DELINQUENT
   PAST_DUE
+  PREPAID_CREDITS_EXHAUSTED
   SOURCE_REQUIRED
   SUSPENDED
   TRIAL_ACTIVE
@@ -7023,10 +7042,15 @@ type Organization implements Node {
     last: Int
   ): AppConnection!
   billable: Boolean!
+
+  """
+  True when a parent organization pays for this organization
+  """
+  billedByParent: Boolean!
   billingStatus: BillingStatus!
 
   """
-  The account credits in cents
+  The purchased credit balance in cents
   """
   creditBalance: Int!
 

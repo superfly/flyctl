@@ -33,6 +33,8 @@ required. Not available for v1 clusters.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg fork <CLUSTER_ID>
+  fly mpg fork <CLUSTER_ID> --name my-db-staging --plan Basic`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 

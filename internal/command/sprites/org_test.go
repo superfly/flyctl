@@ -270,3 +270,44 @@ func TestResolveOrgRecordsWhoChoseTheDefault(t *testing.T) {
 	assert.Equal(t, "alex-123", st.DefaultOrg)
 	assert.Equal(t, "user-1", st.DefaultOrgUser)
 }
+
+// SPRITE_ORG, which the sprite CLI reads, names the organization when
+// neither --org nor FLY_ORG does.
+func TestResolveOrgReadsSpriteOrg(t *testing.T) {
+	e := newEnv(t, newList())
+	t.Setenv(orgEnv, "from-sprite-org")
+
+	org, err := resolveOrg(e.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "from-sprite-org", org)
+
+	t.Setenv("FLY_ORG", "from-fly-org")
+	org, err = resolveOrg(e.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "from-fly-org", org, "FLY_ORG wins over SPRITE_ORG")
+
+	e = newEnv(t, newList(), "--org", "from-flag")
+	t.Setenv(orgEnv, "from-sprite-org")
+	t.Setenv("FLY_ORG", "from-fly-org")
+	org, err = resolveOrg(e.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "from-flag", org, "--org wins over both")
+}
+
+// Like FLY_ORG, SPRITE_ORG gives way to a .sprite file that supplies the
+// sprite, and is ignored quietly with a token from the environment.
+func TestSpriteOrgActsLikeFlyOrg(t *testing.T) {
+	e := newEnv(t, newInfo())
+	t.Setenv(orgEnv, "from-env")
+	require.NoError(t, writeSpriteFile(e.workDir, "from-file", "dev"))
+
+	org, err := resolveOrg(e.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "from-file", org)
+
+	t.Setenv(tokenEnv, "from-env")
+	org, err = resolveOrg(e.ctx)
+	require.NoError(t, err)
+	assert.Empty(t, org)
+	assert.Empty(t, e.errOut.String())
+}

@@ -170,3 +170,72 @@ func TestNoCreateApp(t *testing.T) {
 	// The canonical flag wins, as in ApplyAliases.
 	assert.False(t, noCreateApp(newSourceInfoCtx(t, false, "--no-create", "--no-create-app=false")))
 }
+
+func TestLaunchCopiedBuildOverrides(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"Dockerfile.new": "FROM alpine AS runtime\n",
+	})
+	dockerfile := filepath.Join(dir, "Dockerfile.new")
+	level := 3
+	compose := &appconfig.BuildCompose{File: "compose.yml"}
+	existing := &appconfig.Build{
+		Builder:           "paketobuildpacks/builder",
+		Args:              map[string]string{"MODE": "production"},
+		Buildpacks:        []string{"paketo-buildpacks/go"},
+		Image:             "example/old-image",
+		Settings:          map[string]any{"foo": "bar"},
+		Builtin:           "node",
+		Dockerfile:        "Dockerfile.old",
+		Ignorefile:        ".customignore",
+		DockerBuildTarget: "runtime",
+		Compose:           compose,
+		Compression:       "gzip",
+		CompressionLevel:  &level,
+	}
+
+	t.Run("dockerfile replaces competing strategies", func(t *testing.T) {
+		cfg := appconfig.NewConfig()
+		cfg.Build = existing
+		ctx := newSourceInfoCtx(t, false, "--dockerfile", dockerfile)
+
+		_, build, err := determineSourceInfo(ctx, cfg, true, dir)
+		require.NoError(t, err)
+		require.Equal(t, &appconfig.Build{
+			Args:              existing.Args,
+			Dockerfile:        dockerfile,
+			Ignorefile:        existing.Ignorefile,
+			DockerBuildTarget: existing.DockerBuildTarget,
+			Compose:           compose,
+			Compression:       existing.Compression,
+			CompressionLevel:  existing.CompressionLevel,
+		}, build)
+	})
+
+	t.Run("dockerfile flags override copied options", func(t *testing.T) {
+		cfg := appconfig.NewConfig()
+		cfg.Build = existing
+		ctx := newSourceInfoCtx(t, false,
+			"--dockerfile", dockerfile,
+			"--ignorefile", ".newignore",
+			"--build-target", "new-target",
+		)
+
+		_, build, err := determineSourceInfo(ctx, cfg, true, dir)
+		require.NoError(t, err)
+		assert.Empty(t, build.Ignorefile)
+		assert.Empty(t, build.DockerBuildTarget)
+		assert.Equal(t, existing.Args, build.Args)
+		assert.Equal(t, compose, build.Compose)
+	})
+
+	t.Run("image replaces the build configuration", func(t *testing.T) {
+		cfg := appconfig.NewConfig()
+		cfg.Build = existing
+		ctx := newSourceInfoCtx(t, false, "--dockerfile", dockerfile, "--image", "example/new-image")
+
+		_, build, err := determineSourceInfo(ctx, cfg, true, dir)
+		require.NoError(t, err)
+		require.Equal(t, &appconfig.Build{Image: "example/new-image"}, build)
+	})
+}

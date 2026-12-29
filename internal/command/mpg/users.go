@@ -57,6 +57,8 @@ cluster ID is required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg users list <CLUSTER_ID>
+  fly mpg users list <CLUSTER_ID> --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"ls"}
@@ -109,6 +111,7 @@ To give an app a connection string for the new user, use
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg users create <CLUSTER_ID> --username reporting --role reader`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
@@ -178,6 +181,7 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg users set-role <CLUSTER_ID> --username reporting --role writer`
 
 	cmd.Aliases = []string{"update-role"}
 	cmd.Args = cobra.MaximumNArgs(1)
@@ -320,6 +324,7 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg users delete <CLUSTER_ID> --username reporting --yes`
 
 	cmd.Aliases = []string{"remove", "rm", "del"}
 	cmd.Args = cobra.MaximumNArgs(1)
@@ -371,6 +376,8 @@ cluster from lists in a terminal. Not available for v1 clusters.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg users rotate-password <CLUSTER_ID> --username reporting
+  fly mpg users rotate-password <CLUSTER_ID> --username reporting --kill-sessions --yes --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 

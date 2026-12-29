@@ -28,7 +28,7 @@ func decodeJSON(t *testing.T, data string) map[string]any {
 func TestCreateJSON(t *testing.T) {
 	api := newSpritesAPI(t)
 
-	e := newEnv(t, newCreate(), "--json", "my-sprite")
+	e := newEnv(t, newCreate(), "--yes", "--json", "my-sprite")
 	require.NoError(t, runCreate(e.ctx, api.session()))
 
 	got := decodeJSON(t, e.out.String())
@@ -62,7 +62,7 @@ func TestConfigShowJSON(t *testing.T) {
 
 	e := newEnv(t, newConfig(), "--json", "dev")
 	require.NoError(t, runConfigShow(e.ctx, api.session()))
-	assert.JSONEq(t, `{"sprite":"dev","url_auth":"sprite","private_access":"admins","labels":[]}`, e.out.String())
+	assert.JSONEq(t, `{"sprite":"dev","url_auth":"sprite","private_access":"admins","labels":[],"required_labels":[]}`, e.out.String())
 }
 
 func TestConfigUpdateJSON(t *testing.T) {
@@ -74,11 +74,11 @@ func TestConfigUpdateJSON(t *testing.T) {
 		})
 	})
 
-	e := newEnv(t, newConfigUpdate(), "--sprite", "dev", "--url-auth", "public", "--label", "env:prod", "--json")
+	e := newEnv(t, newConfigUpdate(), "-y", "--sprite", "dev", "--url-auth", "public", "--label", "env:prod", "--json")
 	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
 
-	assert.Equal(t, []string{"PUT /v1/sprites/dev", "GET /v1/sprites/dev"}, api.requests)
-	assert.JSONEq(t, `{"sprite":"dev","url_auth":"public","private_access":"admins","labels":["env:prod"]}`, e.out.String())
+	assert.Equal(t, []string{"GET /v1/sprites/dev", "PUT /v1/sprites/dev", "GET /v1/sprites/dev"}, api.requests)
+	assert.JSONEq(t, `{"sprite":"dev","url_auth":"public","private_access":"admins","labels":["env:prod"],"required_labels":[]}`, e.out.String())
 }
 
 func TestURLJSON(t *testing.T) {
@@ -94,7 +94,7 @@ func TestCheckpointCreateJSON(t *testing.T) {
 	api := newSpritesAPI(t)
 	api.addSprite("dev")
 
-	e := newEnv(t, newCheckpointCreate(), "--sprite", "dev", "--json")
+	e := newEnv(t, newCheckpointCreate(), "--auto-confirm", "--sprite", "dev", "--json")
 	require.NoError(t, runCheckpointCreate(e.ctx, api.session()))
 	assert.JSONEq(t, `{"sprite":"dev","checkpoint":"v1"}`, e.out.String())
 }

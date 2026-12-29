@@ -53,6 +53,7 @@ terminal.`
 		},
 		flag.String{
 			Name:        "region",
+			Shorthand:   "r",
 			Description: "comma-delimited list of regions to place machines",
 		},
 		flag.String{Name: "volume-name", Description: "name of the volume to place machines"},
@@ -100,7 +101,7 @@ func runPlace(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	region := flag.GetString(ctx, "region")
+	region := flag.GetRegion(ctx)
 	if region == "" {
 		region = "any"
 	}

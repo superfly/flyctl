@@ -20,7 +20,7 @@ import (
 // from codingTools so fly skills and fly setup agent cannot drift apart.
 func AgentFlagDescription() string {
 	return "Act on exactly the named agent(s) instead of detecting them; " +
-		"include universal to write ~/.agents/skills. " +
+		"universal, amp, delta and gemini share ~/.agents/skills. " +
 		"One of: " + strings.Join(KnownAgentSlugs(), ", ") + ". " +
 		"Can be repeated or comma-separated."
 }
@@ -36,9 +36,9 @@ skills and the hosted Fly MCP server together, use ` + "`fly setup agent`" + `.
 
 Skills are installed into ~/.agents/skills and into the global skills
 directory of every detected coding agent: Claude Code, Codex, Cursor,
-OpenCode, GitHub Copilot, Factory Droid, Pi and Antigravity. With --agent,
-exactly the agents you name are written, so include universal to write
-~/.agents/skills.
+OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity, Amp, Delta and
+Gemini CLI. Amp, Delta and Gemini CLI share the universal ~/.agents/skills
+directory even when selected explicitly.
 
 Without a subcommand this shows the installed revision per agent and whether
 a newer revision is available upstream.`
@@ -160,6 +160,7 @@ type download struct {
 	// ArchiveSHA256 is the hex digest of the tarball bytes.
 	ArchiveSHA256 string
 	Skills        SkillFiles
+	Instructions  string
 }
 
 // fetchSkills resolves the upstream revision, downloads the archive pinned to
@@ -190,7 +191,7 @@ func fetchSkills(ctx context.Context, src source) (*download, error) {
 		return nil, err
 	}
 
-	return &download{SHA: sha, ArchiveSHA256: a.SHA256, Skills: a.Skills}, nil
+	return &download{SHA: sha, ArchiveSHA256: a.SHA256, Skills: a.Skills, Instructions: a.Instructions}, nil
 }
 
 func printTargets(ctx context.Context, action string, targets []Target) {

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -12,6 +14,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 	fly "github.com/superfly/fly-go"
@@ -28,9 +31,11 @@ const DefaultTokenGateway = "gateway.machines.dev"
 var tokenGatewayUDPPort = 51820
 
 type Tunnel struct {
+	traceID [16]byte
+
 	// mu guards everything below it. Token-mode tunnels replace their
 	// device, netstack and addresses when an anycast reconnect lands on a
-	// different gateway; legacy tunnels never change after construction.
+	// different gateway; legacy tunnels keep their original device and addresses.
 	mu     sync.RWMutex
 	dev    *device.Device
 	tun    tun.Device
@@ -49,6 +54,11 @@ type Tunnel struct {
 	// die with it: closing the device doesn't reset their endpoints, so
 	// without this they'd hang instead of failing.
 	conns map[*tunnelConn]struct{}
+
+	// A timed-out probe of a previously working tunnel can prompt a
+	// handshake on the next probe.
+	probeSuccesses                       uint64
+	lastProbeTimeout, lastProbeHandshake time.Time
 
 	// token mode
 	ephemeral bool
@@ -76,12 +86,22 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		return nil, err
 	}
 
-	endpointIPs, err := net.LookupIP(endpointHost)
+	tr := TunnelTraceFromContext(ctx)
+	if tr != nil {
+		tr.EndpointLookup.Start = time.Now()
+	}
+	endpointIPs, err := net.DefaultResolver.LookupIPAddr(ctx, endpointHost)
+	if tr != nil {
+		tr.EndpointLookup.Finish(err)
+		if err != nil {
+			tr.EndpointFailure = endpointLookupFailure(err, wswg)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	endpointIP := endpointIPs[rand.Intn(len(endpointIPs))]
+	endpointIP := endpointIPs[rand.Intn(len(endpointIPs))].IP
 	endpointAddr := net.JoinHostPort(endpointIP.String(), endpointPort)
 
 	var wscancel context.CancelFunc
@@ -98,7 +118,7 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		endpointAddr = fmt.Sprintf("127.0.0.1:%d", port)
 	}
 
-	tunnel, err := newTunnel(state, cfg, endpointAddr, wscancel)
+	tunnel, err := newTunnel(ctx, state, cfg, endpointAddr, wscancel)
 	if err != nil {
 		if wscancel != nil {
 			wscancel()
@@ -152,7 +172,7 @@ func ConnectToken(ctx context.Context, state *WireGuardState, endpoint string, a
 	endpointAddr := tokenEndpoint(udp, wsProxyAddr, prov)
 	log.Printf("sending WireGuard for peer %s to %s", prov.PeerIP, endpointAddr)
 
-	tunnel, err := newTunnel(state, tokenTunnelConfig(state, prov), endpointAddr, wscancel)
+	tunnel, err := newTunnel(ctx, state, tokenTunnelConfig(state, prov), endpointAddr, wscancel)
 	if err != nil {
 		wscancel()
 		wswg.close()
@@ -189,6 +209,9 @@ func applyProvision(state *WireGuardState, endpoint string, prov *TokenProvision
 		Pubkey:     prov.GatewayPubkey,
 	}
 	state.DNS = prov.DNS
+	// TunnelConfig takes it from here; empty clears one from an earlier
+	// provision
+	state.PresharedKey = prov.PresharedKey
 }
 
 func tokenTunnelConfig(state *WireGuardState, prov *TokenProvision) *Config {
@@ -203,8 +226,19 @@ func tokenTunnelConfig(state *WireGuardState, prov *TokenProvision) *Config {
 	return cfg
 }
 
-func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel context.CancelFunc) (*Tunnel, error) {
-	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr)
+func newTunnel(ctx context.Context, state *WireGuardState, cfg *Config, endpointAddr string, wscancel context.CancelFunc) (*Tunnel, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	tr := TunnelTraceFromContext(ctx)
+	if tr != nil {
+		tr.DeviceStart.Start = time.Now()
+	}
+	dev, tunDev, gNet, err := startDevice(ctx, cfg, endpointAddr)
+	if tr != nil {
+		tr.DeviceStart.Finish(err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -221,6 +255,8 @@ func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel
 		conns:        make(map[*tunnelConn]struct{}),
 		done:         make(chan struct{}),
 	}
+
+	crand.Read(t.traceID[:])
 
 	t.resolv = &net.Resolver{
 		PreferGo: true,
@@ -241,7 +277,7 @@ func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel
 
 // startDevice builds a userspace WireGuard device (and the netstack behind
 // it) for cfg, pointed at endpointAddr, and brings it up.
-func startDevice(cfg *Config, endpointAddr string) (*device.Device, tun.Device, *netstack.Net, error) {
+func startDevice(ctx context.Context, cfg *Config, endpointAddr string) (*device.Device, tun.Device, *netstack.Net, error) {
 	addr, ok := netip.AddrFromSlice(cfg.LocalNetwork.IP)
 	if !ok {
 		return nil, nil, nil, fmt.Errorf("could not generate local network addr from IP %s: ", cfg.LocalNetwork.IP)
@@ -262,23 +298,63 @@ func startDevice(cfg *Config, endpointAddr string) (*device.Device, tun.Device, 
 		return nil, nil, nil, err
 	}
 
+	// WireGuard startup calls are synchronous. Check between stages and
+	// close the owner of the TUN before returning on cancellation.
+	if err := ctx.Err(); err != nil {
+		_ = tunDev.Close()
+
+		return nil, nil, nil, err
+	}
+
+	// The Linux route listener requires the concrete default bind.
 	wgDev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(cfg.LogLevel, "(fly-ssh) "))
+
+	if err := configureDevice(ctx, wgDev, cfg, endpointAddr); err != nil {
+		wgDev.Close()
+
+		return nil, nil, nil, err
+	}
+
+	return wgDev, tunDev, gNet, nil
+}
+
+func configureDevice(ctx context.Context, wgDev *device.Device, cfg *Config, endpointAddr string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	wgConf := bytes.NewBuffer(nil)
 	fmt.Fprintf(wgConf, "private_key=%s\n", cfg.LocalPrivateKey.ToHex())
 	fmt.Fprintf(wgConf, "public_key=%s\n", cfg.RemotePublicKey.ToHex())
+	if cfg.PresharedKey != nil {
+		fmt.Fprintf(wgConf, "preshared_key=%s\n", cfg.PresharedKey.ToHex())
+	}
 	fmt.Fprintf(wgConf, "endpoint=%s\n", endpointAddr)
 	fmt.Fprintf(wgConf, "allowed_ip=%s\n", cfg.RemoteNetwork)
 	fmt.Fprintf(wgConf, "persistent_keepalive_interval=%d\n", cfg.KeepAlive)
 
 	if err := wgDev.IpcSetOperation(bufio.NewReader(wgConf)); err != nil {
-		wgDev.Close()
-
-		return nil, nil, nil, err
+		return err
 	}
-	wgDev.Up()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	return wgDev, tunDev, gNet, nil
+	// Netstack may already have triggered Up via EventUp. Time the
+	// explicit call without assuming it performed the socket bind.
+	tr := TunnelTraceFromContext(ctx)
+	if tr != nil {
+		tr.DeviceUp.Start = time.Now()
+	}
+	upErr := wgDev.Up()
+	if tr != nil {
+		tr.DeviceUp.Finish(upErr)
+	}
+	if upErr != nil {
+		return upErr
+	}
+
+	return ctx.Err()
 }
 
 var errTunnelClosed = errors.New("tunnel is closed")
@@ -328,7 +404,7 @@ func (t *Tunnel) reprovision(prov *TokenProvision) {
 	// another gateway: over UDP, that's its own direct IP
 	endpointAddr := tokenEndpoint(t.udp, t.wsProxyAddr, prov)
 
-	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr)
+	dev, tunDev, gNet, err := startDevice(context.Background(), cfg, endpointAddr)
 	if err != nil {
 		t.failLocked(&RebuildError{PeerIP: prov.PeerIP, Err: err})
 
@@ -339,6 +415,9 @@ func (t *Tunnel) reprovision(prov *TokenProvision) {
 	t.dev, t.tun, t.net, t.dnsIP = dev, tunDev, gNet, cfg.DNS
 	t.State, t.Config = &state, cfg
 	t.endpointAddr = endpointAddr
+	// The replacement starts cold. Keep the handshake limit per tunnel.
+	t.probeSuccesses = 0
+	t.lastProbeTimeout = time.Time{}
 
 	old.Close()
 	t.closeConnsLocked()
@@ -543,7 +622,11 @@ func (t *Tunnel) LookupTXT(ctx context.Context, name string) ([]string, error) {
 	var m dns.Msg
 	_ = m.SetQuestion(dns.Fqdn(name), dns.TypeTXT)
 
-	r, err := t.queryDNS(ctx, &m)
+	gNet, dnsIP, err := t.netstack()
+	if err != nil {
+		return nil, err
+	}
+	r, err := t.queryDNS(ctx, &m, gNet, dnsIP, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -584,11 +667,141 @@ func (t *Tunnel) ListenPing() (*netstack.PingConn, error) {
 	return conn, nil
 }
 
+// RecordTunnelTrace identifies a tunnel across agent requests, even when the
+// command that established it has already finished. Direct UDP handshakes
+// carry no traceparent, so correlate their peer by the public key digest.
+func (t *Tunnel) RecordTunnelTrace(ctx context.Context, reused bool) {
+	tr := TunnelTraceFromContext(ctx)
+	if tr == nil {
+		return
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	t.recordTunnelTraceLocked(tr, reused)
+}
+
+func (t *Tunnel) recordTunnelTraceLocked(tr *TunnelTrace, reused bool) {
+	tr.TunnelID, tr.Token, tr.Reused = t.traceID, t.ephemeral, reused
+	tr.WebSocket = t.wscancel != nil && (!t.ephemeral || t.endpointAddr == t.wsProxyAddr)
+	var key PublicKey
+	if t.State != nil && key.UnmarshalText([]byte(t.State.LocalPublic)) == nil {
+		hash := sha256.Sum256(key[:])
+		copy(tr.PeerID[:], hash[:])
+	}
+}
+
+// Probe checks the agent's API route. WaitForTunnel already retries once.
+// Wait for that next probe before sending anything, so a client that gave
+// up after the first timeout doesn't start a recovery on its own.
+func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
+	ctx, cancel := context.WithTimeoutCause(parent, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
+	defer cancel()
+
+	tr := TunnelTraceFromContext(ctx)
+	attempt, retried := t.beginProbe(ctx)
+	if attempt.net == nil {
+		return nil, errTunnelClosed
+	}
+	if tr != nil {
+		tr.HandshakeRetry = retried
+	}
+	results, err := t.lookupAAAA(ctx, "_api.internal", attempt.net, attempt.dnsIP, tr)
+	// The socket deadline can fire before the parent's timer runs.
+	deadline, bounded := parent.Deadline()
+	callerActive := parent.Err() == nil && (!bounded || time.Now().Before(deadline))
+
+	t.finishProbe(attempt, err, callerActive)
+
+	if retried {
+		log.Printf("WireGuard probe after expiring session keys: success=%t", err == nil)
+	}
+
+	return results, err
+}
+
+// A reconnect can replace the device between starting a probe and
+// dialing DNS. Use the same netstack for the lookup and its bookkeeping.
+type probeAttempt struct {
+	net       *netstack.Net
+	dnsIP     net.IP
+	successes uint64
+}
+
+// A success supersedes any outstanding timeout, including a probe that
+// started earlier but hasn't returned yet. Success and the next probe can
+// share a clock tick on Windows, so count successes instead of comparing times.
+func (t *Tunnel) finishProbe(attempt probeAttempt, err error, callerActive bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.net != attempt.net {
+		return
+	}
+
+	switch {
+	case err == nil:
+		t.probeSuccesses++
+		t.lastProbeTimeout = time.Time{}
+	case callerActive && isTimeout(err) && attempt.successes == t.probeSuccesses:
+		t.lastProbeTimeout = time.Now()
+	}
+}
+
+// A gateway can forget a session before our keys expire. Only force a
+// handshake when there are no open client streams. The resolver alone
+// could be unreachable while other connections are still working.
+func (t *Tunnel) beginProbe(ctx context.Context) (probeAttempt, bool) {
+	const gap = 30 * time.Second
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if tr := TunnelTraceFromContext(ctx); tr != nil {
+		t.recordTunnelTraceLocked(tr, true)
+	}
+	attempt := probeAttempt{net: t.net, dnsIP: t.dnsIP, successes: t.probeSuccesses}
+	if t.dev == nil || len(t.conns) != 0 || ctx.Err() != nil {
+		return attempt, false
+	}
+	if t.probeSuccesses == 0 || t.lastProbeTimeout.IsZero() {
+		return attempt, false
+	}
+	if time.Since(t.lastProbeTimeout) >= gap || time.Since(t.lastProbeHandshake) < gap {
+		return attempt, false
+	}
+
+	peer := t.dev.LookupPeer(device.NoisePublicKey(t.Config.RemotePublicKey))
+	if peer == nil {
+		return attempt, false
+	}
+	t.lastProbeHandshake = time.Now()
+	// The next outgoing packet (normally this probe) triggers WireGuard's
+	// own handshake and retry timers. No socket I/O under the tunnel lock.
+	peer.ExpireCurrentKeypairs()
+
+	return attempt, true
+}
+
 func (t *Tunnel) LookupAAAA(ctx context.Context, name string) ([]net.IP, error) {
+	gNet, dnsIP, err := t.netstack()
+	if err != nil {
+		return nil, err
+	}
+	return t.lookupAAAA(ctx, name, gNet, dnsIP, nil)
+}
+
+func (t *Tunnel) lookupAAAA(ctx context.Context, name string, gNet *netstack.Net, dnsIP net.IP, tr *TunnelTrace) ([]net.IP, error) {
 	var m dns.Msg
 	_ = m.SetQuestion(dns.Fqdn(name), dns.TypeAAAA)
 
-	r, err := t.queryDNS(ctx, &m)
+	if tr != nil {
+		// Private EDNS0 option understood by the internal resolver. Ordinary
+		// lookups never carry trace data, even for the same name.
+		m.SetEdns0(1232, false)
+		m.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_LOCAL{Code: 65001, Data: []byte(tr.parent)}}
+	}
+	r, err := t.queryDNS(ctx, &m, gNet, dnsIP, tr)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +816,7 @@ func (t *Tunnel) LookupAAAA(ctx context.Context, name string) ([]net.IP, error) 
 	return results, nil
 }
 
-func (t *Tunnel) queryDNS(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+func (t *Tunnel) queryDNS(ctx context.Context, msg *dns.Msg, gNet *netstack.Net, dnsIP net.IP, tr *TunnelTrace) (*dns.Msg, error) {
 	client := dns.Client{
 		Net: "tcp",
 		Dialer: &net.Dialer{
@@ -611,21 +824,43 @@ func (t *Tunnel) queryDNS(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 		},
 	}
 
-	gNet, dnsIP, err := t.netstack()
-	if err != nil {
-		return nil, err
+	if tr != nil {
+		tr.DNSDial.Start = time.Now()
 	}
-
 	c, err := gNet.DialContext(ctx, "tcp", net.JoinHostPort(dnsIP.String(), "53"))
+	if tr != nil {
+		tr.DNSDial.Finish(err)
+		if err != nil {
+			// Only inspect the device if this is still the stack we dialed.
+			t.mu.RLock()
+			if t.net == gNet && t.dev != nil {
+				var last handshakeTime
+				if t.dev.IpcGetOperation(&last) == nil {
+					tr.LastHandshake = last.seconds
+				}
+			}
+			t.mu.RUnlock()
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer c.Close()
 
-	conn := &dns.Conn{Conn: c}
-	defer conn.Close()
-
-	r, _, err := client.ExchangeWithConn(msg, conn)
+	// ExchangeWithConnContext applies the deadline but doesn't interrupt
+	// a blocked read on early cancellation. This connection is per query.
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	if tr != nil {
+		tr.DNSExchange.Start = time.Now()
+	}
+	r, _, err := client.ExchangeWithConnContext(ctx, msg, &dns.Conn{Conn: c})
+	if tr != nil {
+		tr.DNSExchange.Finish(err)
+	}
+	if stop() {
+		_ = c.Close()
+	} else if err != nil {
+		return nil, ctx.Err()
+	}
 
 	return r, err
 }

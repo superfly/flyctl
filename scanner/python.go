@@ -70,10 +70,12 @@ type PipfileLock struct {
 }
 
 type PyCfg struct {
-	pyVersion string
-	appName   string
-	deps      []string
-	depStyle  PyDepStyle
+	pyVersion        string
+	appName          string
+	deps             []string
+	depStyle         PyDepStyle
+	requirementsFile string
+	pipIncludes      bool
 }
 
 func findEntrypoint(dep string) *os.File {
@@ -109,47 +111,37 @@ func findEntrypoint(dep string) *os.File {
 }
 
 func parsePyDep(dep string) string {
-	// remove all version constraints from a python dependency
-	// e.g. "fastapi>=0.1.0" -> "fastapi"
-	// e.g. "flask" -> "flask"
-	// e.g. "pytest < 5.0.0" -> "pytest"
-	// e.g. "numpy~=1.19.2" -> "numpy"
-	// e.g. "django>2.1; os_name != 'nt'" -> "django"
-	dep = strings.ToLower(dep)
-	dep = strings.Split(dep, ";")[0]
-	dep = strings.Split(dep, " ")[0]
-	dep = strings.Split(dep, "[")[0]
-	dep = strings.Split(dep, "==")[0]
-	dep = strings.Split(dep, ">")[0]
-	dep = strings.Split(dep, "<")[0]
-	dep = strings.Split(dep, "~=")[0]
-
-	return dep
+	// Evaluate markers before folding case. "Linux" and "linux" are
+	// different values in a Python platform comparison.
+	if !pythonRequirementApplies(dep) {
+		return ""
+	}
+	return pythonDepName(dep)
 }
 
-func readLines(filename string) ([]string, error) {
-	file, err := os.Open(filename)
-	if err != nil {
-		return nil, err
+func pythonDepNames(requirements []string) []string {
+	for i, dep := range requirements {
+		requirements[i] = pythonDepName(dep)
 	}
 
-	var lines []string
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	file.Close()
+	return requirements
+}
 
-	return lines, nil
+func pythonDepName(dep string) string {
+	dep = strings.TrimSpace(dep)
+	if end := strings.IndexAny(dep, " \t;[=<>~!@(,"); end >= 0 {
+		dep = dep[:end]
+	}
+
+	return strings.ToLower(dep)
 }
 
 func intoSource(cfg PyCfg) (*SourceInfo, error) {
 	vars := make(map[string]any)
 	vars["pyVersion"] = cfg.pyVersion
 	vars["appName"] = cfg.appName
+	vars["requirementsFile"] = cfg.requirementsFile
+	vars["pipIncludes"] = cfg.pipIncludes
 	var app PyApp
 	for _, dep := range cfg.deps {
 		if !slices.Contains(supportedApps, PyApp(dep)) || PyApp(dep) == app {
@@ -240,17 +232,7 @@ func configPoetry(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	}
 	pyVersion = pythonVersionFromConstraint(pyVersion)
 
-	// Poetry 2 lists dependencies under [project]; [tool.poetry.dependencies]
-	// may then hold only python, or extras and sources for some of them.
-	var depList []string
-	for dep := range deps {
-		if dep != "python" {
-			depList = append(depList, parsePyDep(dep))
-		}
-	}
-	for _, dep := range pyProject.Project.Dependencies {
-		depList = append(depList, parsePyDep(dep))
-	}
+	depList := pythonDepNames(pythonTOMLRequirements(pyProject.Project.Dependencies, deps))
 	if len(depList) == 0 {
 		return nil, nil
 	}
@@ -263,7 +245,7 @@ func configPoetry(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 			return nil, err
 		}
 	}
-	cfg := PyCfg{pyVersion, appName, depList, Poetry}
+	cfg := PyCfg{pyVersion: pyVersion, appName: appName, deps: depList, depStyle: Poetry}
 
 	return intoSource(cfg)
 }
@@ -301,7 +283,7 @@ func configPyProject(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		pyVersion = extracted
 	}
 
-	cfg := PyCfg{pyVersion, appName, depList, Pep621}
+	cfg := PyCfg{pyVersion: pyVersion, appName: appName, deps: depList, depStyle: Pep621}
 
 	return intoSource(cfg)
 }
@@ -324,11 +306,7 @@ func configPipfile(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		return nil, nil
 	}
 	terminal.Info("Detected Pipfile")
-	var depList []string
-	for dep := range deps {
-		dep := parsePyDep(dep)
-		depList = append(depList, dep)
-	}
+	depList := pythonDepNames(pythonTOMLRequirements(nil, deps))
 
 	pyVersion, _, err := extractPythonVersion()
 	if err != nil {
@@ -336,50 +314,56 @@ func configPipfile(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	}
 
 	appName := filepath.Base(sourceDir)
-	cfg := PyCfg{pyVersion, appName, depList, Pipenv}
+	cfg := PyCfg{pyVersion: pyVersion, appName: appName, deps: depList, depStyle: Pipenv}
 
 	return intoSource(cfg)
 }
 
-func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	var deps []string
-	if checksPass(sourceDir, fileExists("requirements.txt")) {
-		terminal.Info("Detected requirements.txt")
-		req_deps, err := readLines("requirements.txt")
-		if err != nil {
-			return nil, err
-		}
-		deps = req_deps
-	} else if checksPass(sourceDir, fileExists("requirements.in")) {
-		terminal.Info("Detected requirements.in")
-		req_deps, err := readLines("requirements.in")
-		if err != nil {
-			return nil, err
-		}
-		deps = req_deps
-	} else {
+func configureRequirementsIn(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return configRequirements(sourceDir, config, "requirements.in")
+}
+
+func configRequirements(sourceDir string, config *ScannerConfig, filename string) (*SourceInfo, error) {
+	if !checksPass(sourceDir, fileExists(filename)) {
 		return nil, nil
 	}
-	if len(deps) == 0 {
-		// The generic Python setup, as for requirements naming no framework.
-		return nil, nil
+	terminal.Info("Detected " + filename)
+	path := filepath.Join(sourceDir, filename)
+	deps, includes, err := readPythonRequirements(path)
+	if err != nil {
+		return nil, err
 	}
-	var depList []string
-	for _, dep := range deps {
-		dep := parsePyDep(dep)
-		depList = append(depList, dep)
+
+	// Django from requirements.in (or an included file) reaches this
+	// fallback after the framework and Dockerfile scanners have run.
+	if slices.ContainsFunc(deps, func(dep string) bool { return pythonDepName(dep) == "django" }) {
+		d := &djangoDeps{path: path, requirements: deps, pipIncludes: includes}
+		return djangoSource(sourceDir, config, d, make(map[string]any))
 	}
+
 	pyVersion, _, err := extractPythonVersion()
 	if err != nil {
 		return nil, err
 	}
-	appName := filepath.Base(sourceDir)
-	cfg := PyCfg{pyVersion, appName, depList, Pip}
+	cfg := PyCfg{
+		pyVersion:        pyVersion,
+		appName:          filepath.Base(sourceDir),
+		deps:             pythonDepNames(deps),
+		depStyle:         Pip,
+		requirementsFile: filename,
+		pipIncludes:      includes,
+	}
 
-	return intoSource(cfg)
+	if len(deps) > 0 {
+		if src, err := intoSource(cfg); src != nil || err != nil {
+			return src, err
+		}
+	}
+
+	return pythonBuildpack(sourceDir, cfg), nil
 }
 
-func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
+func configurePython(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 	src, err := configPoetry(sourceDir, nil)
 	if src != nil || err != nil {
 		return src, err
@@ -392,11 +376,11 @@ func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	if src != nil || err != nil {
 		return src, err
 	}
-	src, err = configRequirements(sourceDir, nil)
+	src, err = configRequirements(sourceDir, config, "requirements.txt")
 	if src != nil || err != nil {
 		return src, err
 	}
-	if !checksPass(sourceDir, fileExists("requirements.txt", "environment.yml", "poetry.lock", "Pipfile", "setup.py", "setup.cfg")) {
+	if !checksPass(sourceDir, fileExists("environment.yml", "poetry.lock", "Pipfile", "setup.py", "setup.cfg")) {
 		return nil, nil
 	}
 
@@ -405,9 +389,13 @@ func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		return nil, err
 	}
 
+	return pythonBuildpack(sourceDir, PyCfg{pyVersion: pythonVersion}), nil
+}
+
+func pythonBuildpack(sourceDir string, cfg PyCfg) *SourceInfo {
 	files := templates("templates/python")
 	deployDocs := `We have generated a simple Procfile for you. Modify it to fit your needs and run "fly deploy" to deploy your application.`
-	if cmd := pythonWebCommand(sourceDir); cmd != "" {
+	if cmd := pythonWebCommand(sourceDir, cfg.deps); cmd != "" {
 		files = append(files, SourceFile{
 			Path:     "Procfile",
 			Contents: []byte("# TODO: Modify this Procfile to fit your needs\nweb: " + cmd + "\n"),
@@ -427,17 +415,32 @@ func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		},
 		SkipDeploy: true,
 		DeployDocs: deployDocs,
-		Runtime:    plan.RuntimeStruct{Language: "python", Version: pythonVersion},
+		Runtime:    plan.RuntimeStruct{Language: "python", Version: cfg.pyVersion},
+	}
+	if cfg.requirementsFile == "requirements.in" {
+		// Paketo looks for requirements.txt unless given the path at build time.
+		s.BuildArgs = map[string]string{"BP_PIP_REQUIREMENT": cfg.requirementsFile}
 	}
 
-	return s, nil
+	return s
 }
 
 // pythonWebCommand picks the Procfile web command for the buildpack fallback.
 // It only uses gunicorn when the app installs it, since the buildpack image
 // contains nothing beyond the app's own dependencies.
-func pythonWebCommand(sourceDir string) string {
-	depFiles := []string{"requirements.txt", "requirements.in", "pyproject.toml", "Pipfile", "setup.py", "setup.cfg", "environment.yml"}
+func pythonWebCommand(sourceDir string, requirements []string) string {
+	if slices.Contains(requirements, "gunicorn") {
+		return "gunicorn app:app"
+	}
+	for _, filename := range []string{"pyproject.toml", "Pipfile"} {
+		if checksPass(sourceDir, fileExists(filename)) {
+			deps, _, err := readPythonTOMLRequirements(filepath.Join(sourceDir, filename))
+			if err == nil && slices.Contains(pythonDepNames(deps), "gunicorn") {
+				return "gunicorn app:app"
+			}
+		}
+	}
+	depFiles := []string{"setup.py", "setup.cfg", "environment.yml"}
 	for _, f := range depFiles {
 		if checksPass(sourceDir, dirContains(f, "gunicorn")) {
 			return "gunicorn app:app"

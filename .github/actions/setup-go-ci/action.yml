@@ -1,0 +1,35 @@
+name: Set up Go for CI
+description: Reuse compiled dependencies across go.sum changes on compatible runners with the same Go toolchain.
+inputs:
+  suite:
+    description: Cache owner (unit or preflight)
+    required: true
+  check-latest:
+    description: Check for the latest matching Go toolchain
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+        check-latest: ${{ inputs.check-latest }}
+        cache: false
+    - id: go
+      shell: bash
+      run: |
+        echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+        echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+        arch=$(printf '%s' "$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')
+        image=""
+        if [[ "$RUNNER_OS" == Linux ]]; then image="${ImageOS}-"; fi
+        echo "platform=${RUNNER_OS}-${arch}-${image}go-$(go env GOVERSION | sed 's/^go//')" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v5
+      with:
+        path: |
+          ${{ steps.go.outputs.modules }}
+          ${{ steps.go.outputs.build }}
+        key: flyctl-${{ inputs.suite }}-${{ steps.go.outputs.platform }}-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          flyctl-${{ inputs.suite }}-${{ steps.go.outputs.platform }}-
+          setup-go-${{ steps.go.outputs.platform }}-

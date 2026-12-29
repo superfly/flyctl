@@ -39,6 +39,18 @@ type fakeAPI struct {
 	mu       sync.Mutex
 	requests []string
 	bodies   []string
+	// versions holds each request's Sprites-Api-Version header, "" when
+	// it had none.
+	versions []string
+
+	// orgSettings answers GET /v1/organization/settings, which the fake
+	// serves itself and leaves out of requests, so tests of commands that
+	// check the organization first see only the command's own requests.
+	// nil answers 404, which the check lets through; settingsStatus, when
+	// set, fails it with that status instead.
+	orgSettings    map[string]any
+	settingsStatus int
+	settingsReads  int
 }
 
 func newFakeAPI(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) *fakeAPI {
@@ -48,9 +60,28 @@ func newFakeAPI(t *testing.T, handler func(w http.ResponseWriter, r *http.Reques
 	api.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/organization/settings" {
+			api.mu.Lock()
+			settings, status := api.orgSettings, api.settingsStatus
+			api.settingsReads++
+			api.mu.Unlock()
+
+			switch {
+			case status != 0:
+				w.WriteHeader(status)
+			case settings == nil:
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				writeJSONResponse(w, map[string]any{"settings": settings})
+			}
+
+			return
+		}
+
 		api.mu.Lock()
 		api.requests = append(api.requests, r.Method+" "+r.URL.RequestURI())
 		api.bodies = append(api.bodies, string(body))
+		api.versions = append(api.versions, r.Header.Get("Sprites-Api-Version"))
 		api.mu.Unlock()
 
 		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
@@ -78,7 +109,7 @@ func newEnv(t *testing.T, cmd *cobra.Command, args ...string) *testEnv {
 	t.Helper()
 
 	// Keep the developer's own environment out of the tests.
-	for _, name := range []string{tokenEnv, "SPRITES_API_URL", "SPRITE_URL", "FLY_ORG", config.AccessTokenEnvKey, config.APITokenEnvKey} {
+	for _, name := range []string{tokenEnv, "SPRITES_API_URL", "SPRITE_URL", "FLY_ORG", orgEnv, config.AccessTokenEnvKey, config.APITokenEnvKey} {
 		t.Setenv(name, "")
 	}
 
@@ -591,8 +622,34 @@ func TestConfigUpdateSendsRequest(t *testing.T) {
 
 	require.Len(t, api.requests, 1)
 	assert.Equal(t, "PUT /v1/sprites/dev", api.requests[0])
-	assert.JSONEq(t, `{"url_settings":{"auth":"public"},"labels":["env:prod"],"clear_labels":true}`, api.bodies[0])
+	assert.JSONEq(t, `{"url_settings":{"auth":"public"},"labels":["env:prod"]}`, api.bodies[0])
 	assert.Equal(t, "Updated dev\n", e.out.String())
+}
+
+func TestConfigUpdateLabels(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		// --clear-labels alone sends an empty list: the API needs labels or
+		// url_settings, and replaces the labels with the list sent.
+		{[]string{"--clear-labels"}, `[]`},
+		{[]string{"--clear-labels", "--label", "c"}, `["c"]`},
+		// --label alone adds to the sprite's labels.
+		{[]string{"--label", "c", "--label", "a"}, `["a","b","c"]`},
+	} {
+		api := newSpritesAPI(t)
+		api.addSprite("dev").info["labels"] = []string{"a", "b"}
+
+		e := newEnv(t, newConfigUpdate(), append([]string{"dev"}, tc.args...)...)
+		require.NoError(t, runConfigUpdate(e.ctx, api.session()), tc.args)
+
+		var info struct {
+			Labels json.RawMessage `json:"labels"`
+		}
+		require.NoError(t, api.session().getJSON(e.ctx, spritePath("dev", ""), &info))
+		assert.JSONEq(t, tc.want, string(info.Labels), tc.args)
+	}
 }
 
 func TestDestroyNeedsConfirmationWhenNotInteractive(t *testing.T) {
@@ -892,6 +949,7 @@ func TestIsTransient(t *testing.T) {
 	for _, err := range []error{
 		&sprites.APIError{StatusCode: http.StatusNotFound},
 		&sprites.APIError{StatusCode: http.StatusGatewayTimeout},
+		&sprites.APIError{StatusCode: http.StatusServiceUnavailable, ErrorCode: sprites.ErrCodeFileTooLarge},
 		errors.New("failed to connect: HTTP 404"),
 		errors.New("read tcp: i/o timeout"),
 		errors.New("read: connection reset by peer"),

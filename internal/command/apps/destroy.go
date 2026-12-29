@@ -2,7 +2,10 @@ package apps
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/gql"
@@ -103,7 +106,19 @@ func RunDestroy(ctx context.Context) error {
 			fmt.Fprintf(io.Out, "Destroyed statics bucket %s\n", bucket.Name)
 		}
 
-		if err := flapsClient.DeleteApp(ctx, appName); err != nil {
+		// Bound the response wait to Flaps' server write timeout. A timeout
+		// leaves the outcome unknown until the app can be checked again.
+		deleteCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		err = flapsClient.DeleteApp(deleteCtx, appName)
+		deleteCtxErr := deleteCtx.Err()
+		cancel()
+		if err != nil {
+			// The HTTP retry transport can replace the deadline with a
+			// generic cancellation error. Keep concrete API responses intact.
+			var requestErr *url.Error
+			if errors.Is(deleteCtxErr, context.DeadlineExceeded) && errors.As(err, &requestErr) {
+				return fmt.Errorf("waiting for the Machines API to confirm deletion of app %s: %w", appName, deleteCtxErr)
+			}
 			return err
 		}
 

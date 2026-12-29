@@ -1,8 +1,10 @@
 package appconfig
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/google/shlex"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/machine"
@@ -52,6 +54,20 @@ func TestQuotePosixWords(t *testing.T) {
 	}
 }
 
+// The saved command is split with shlex again on the next deploy.
+func TestQuotePosixWordsRoundTrip(t *testing.T) {
+	for _, words := range [][]string{
+		{"sh", "-c", "echo 'hello world'"},
+		{"echo", "it's"},
+		{"sh", "-c", `echo "$HOME" 'a\b'`},
+		{"redis-server", "--save", "", "--appendonly", "yes"},
+	} {
+		got, err := shlex.Split(strings.Join(quotePosixWords(words), " "))
+		require.NoError(t, err)
+		require.Equal(t, words, got)
+	}
+}
+
 func TestCacheDiskFromMachine(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -76,4 +92,25 @@ func TestCacheDiskFromMachine(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProcessGroupsFromMachineSetPortRange(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	newMachine := func(id string, port fly.MachinePort) *fly.Machine {
+		service := fly.MachineService{Protocol: "udp", InternalPort: 5000, Ports: []fly.MachinePort{port}}
+
+		return &fly.Machine{ID: id, Config: &fly.MachineConfig{Services: []fly.MachineService{service}}}
+	}
+	single := fly.MachinePort{Port: new(80)}
+	portRange := fly.MachinePort{StartPort: new(5000), EndPort: new(5010)}
+	ms := machine.NewMachineSet(nil, ios, "test", []*fly.Machine{
+		newMachine("a", single),
+		newMachine("b", single),
+		newMachine("c", portRange),
+	}, false)
+
+	groups, warning := processGroupsFromMachineSet(t.Context(), ms)
+
+	require.Len(t, groups.services, 1)
+	require.Contains(t, warning, "udp:5000-5010 -> 5000")
 }

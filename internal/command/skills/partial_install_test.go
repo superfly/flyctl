@@ -42,8 +42,8 @@ func TestPartialInstallRecordsCompletedFilesAndContinues(t *testing.T) {
 
 			results, err := InstallInto(ctx, []Target{first, last}, "installed", false, true)
 			require.NoError(t, err, "only the first target failed")
-			require.Error(t, results[first.Key()].Err)
-			require.NoError(t, results[last.Key()].Err)
+			require.Error(t, results[first].Err)
+			require.NoError(t, results[last].Err)
 			m, err := readManifest(e.configDir)
 			require.NoError(t, err)
 			partial, ok := m.record(first.Key(), "fly")

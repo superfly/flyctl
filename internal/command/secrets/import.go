@@ -17,11 +17,17 @@ func newImport() (cmd *cobra.Command) {
 	const (
 		long = `Set one or more encrypted secrets for an app from standard input, one
 NAME=VALUE pair per line, for example ` + "`cat .env | fly secrets import`" + `. Blank
-lines and lines starting with # are skipped. Values can be wrapped in single
-or double quotes, and triple double quotes (""") allow multi-line values.
-A # starts a comment that runs to the end of the line, even in the middle of
-a value or inside single quotes. To keep a # in a value, wrap the value in
-double quotes and don't put a comment after it on the same line.
+lines and lines starting with # are skipped, as are a leading export on an
+assignment (as in shell-style .env files) and a UTF-8 byte order mark at the
+start of the input.
+
+Outside quotes, # starts a comment only at the start of the value or after
+a space or tab. For example, TOKEN=pa#ss # note imports pa#ss. To keep a
+leading #, quote the value, as in TOKEN="#abc".
+
+Wrap values in single or double quotes to keep literal # characters.
+Triple double quotes (""") allow multi-line values. A comment can follow
+the closing quote. Pairs of double quotes within a value also protect #.
 
 Like ` + "`fly secrets set`" + `, it then updates the app's Machines that Fly Launch
 manages, each with its current configuration and image, and restarts the

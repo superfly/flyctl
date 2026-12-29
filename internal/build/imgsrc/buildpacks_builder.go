@@ -9,9 +9,11 @@ import (
 
 	packclient "github.com/buildpacks/pack/pkg/client"
 	projectTypes "github.com/buildpacks/pack/pkg/project/types"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/internal/cmdfmt"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
@@ -20,7 +22,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-type buildpacksBuilder struct{}
+type buildpacksBuilder struct {
+	packBuild func(context.Context, packclient.BuildOptions) error
+}
 
 func (*buildpacksBuilder) Name() string {
 	return "Buildpacks"
@@ -30,7 +34,7 @@ func returnTrue(s string) bool {
 	return true
 }
 
-func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (*DeploymentImage, string, error) {
+func (b *buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (*DeploymentImage, string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "buildpacks_builder", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
 
@@ -71,43 +75,23 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	defer docker.Close() // skipcq: GO-S2307
 	defer clearDeploymentTags(ctx, docker, opts.Tag)
 
-	// pack v0.40+ uses github.com/moby/moby/client types. Build a moby client
-	// with the same connection config as the docker client (same host, dialer,
-	// auth headers). We can't just forward docker.HTTPClient() to moby because
-	// docker client v27+ wraps its transport in *otelhttp.Transport, and
-	// moby's WithHost only accepts *http.Transport — it fails with "cannot
-	// apply host to transport: *otelhttp.Transport". dockerFactory.mobyBuildFn
-	// is wired up alongside buildFn to produce an equivalent moby client that
-	// gets its own otelhttp wrap inside moby's New().
-	if dockerFactory.mobyBuildFn == nil {
-		err := errors.New("internal: mobyBuildFn not populated for this docker factory mode")
-		build.BuilderInitFinish()
-		build.BuildFinish()
-		tracing.RecordError(ctx, span, err, "missing moby client builder")
+	packBuild := b.packBuild
+	if packBuild == nil {
+		packClient, err := packclient.NewClient(packclient.WithDockerClient(docker), packclient.WithLogger(newPackLogger(streams.Out)))
+		if err != nil {
+			build.BuilderInitFinish()
+			build.BuildFinish()
+			tracing.RecordError(ctx, span, err, "failed to create packet client")
 
-		return nil, "", err
-	}
-	mobyClient, err := dockerFactory.mobyBuildFn(ctx)
-	if err != nil {
-		build.BuilderInitFinish()
-		build.BuildFinish()
-		tracing.RecordError(ctx, span, err, "failed to create moby client for pack")
-
-		return nil, "", err
-	}
-
-	packClient, err := packclient.NewClient(packclient.WithDockerClient(mobyClient), packclient.WithLogger(newPackLogger(streams.Out)))
-	if err != nil {
-		build.BuilderInitFinish()
-		build.BuildFinish()
-		tracing.RecordError(ctx, span, err, "failed to create packet client")
-
-		return nil, "", err
+			return nil, "", err
+		}
+		packBuild = packClient.Build
 	}
 	build.BuilderInitFinish()
 
 	build.ImageBuildStart()
-	serverInfo, err := docker.Info(ctx)
+	result, err := docker.Info(ctx, dockerclient.InfoOptions{})
+	serverInfo := result.Info
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to fetch docker server info")
 		terminal.Debug("error fetching docker server info:", err)
@@ -148,7 +132,7 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	)
 	var gid = -1
 	var uid = -1
-	err = packClient.Build(buildCtx, packclient.BuildOptions{
+	err = packBuild(buildCtx, packclient.BuildOptions{
 		AppPath:        opts.WorkingDir,
 		Builder:        builder,
 		ClearCache:     opts.NoCache,
@@ -180,7 +164,12 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		tracing.RecordError(buildCtx, buildSpan, err, "failed to build image")
 		buildSpan.End()
 
-		return nil, "", err
+		var trialBuilder string
+		if dockerFactory.trialBuilder && dockerFactory.usesRecreatableBuilder() && ctx.Err() == nil {
+			trialBuilder = build.BuilderMeta.RemoteAppName
+		}
+
+		return nil, "", explainBuildpackError(err, trialBuilder, dockerFactory.mode)
 	}
 
 	buildSpan.End()
@@ -188,11 +177,23 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	cmdfmt.PrintDone(streams.ErrOut, "Building image done")
 
 	var pushed digest.Digest
+	pushedImage := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
+		var imageID string
+		if opts.ImageLabel != "" {
+			built, err := docker.ImageInspect(ctx, opts.Tag)
+			if err != nil {
+				return nil, "", errors.Wrap(err, "could not inspect built image")
+			}
+			imageID = built.ID
+		}
+
 		build.PushStart()
 		cmdfmt.PrintBegin(streams.ErrOut, "Pushing image to fly")
 
-		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+		var pushedDigest digest.Digest
+		pushedImage, pushedDigest, err = pushDeploymentImage(ctx, docker, streams, opts, imageID)
+		pushed = pushedDigest
 		if err != nil {
 			build.PushFinish()
 
@@ -208,9 +209,42 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		tracing.RecordError(ctx, span, err, "failed to find build image")
 		return nil, "", err
 	}
+	if pushedImage.Digest != "" {
+		di.Tag = pushedImage.Tag
+		di.Digest = pushedImage.Digest
+	}
 	span.SetAttributes(di.ToSpanAttributes()...)
 
 	return di, "", nil
+}
+
+// Match Pack's complete lifecycle error so unrelated Docker and registry
+// errors pass through.
+func explainBuildpackError(err error, trialBuilder string, mode DockerDaemonType) error {
+	switch err.Error() {
+	case "executing lifecycle: unexpected EOF":
+		if trialBuilder != "" && errors.Is(err, io.ErrUnexpectedEOF) && flyerr.GetErrorSuggestion(err) == "" {
+			local := "--local-only"
+			if mode.UseManagedBuilder() {
+				// A pool request enables remote builds even when the user's
+				// config routes them to the org's own builder.
+				local += " --builder-pool=false"
+			}
+			hint := fmt.Sprintf("Trial Machines stop 5 minutes after they start. This may have interrupted your build. "+
+				"Check `fly logs -a %s --no-tail` for \"Trial machine stopping\".\n"+
+				"For longer builds, start Docker locally with Linux containers and retry with %s. Remove --remote-only if set.", trialBuilder, local)
+
+			// Deploy traces link the returned error to the failed attempt by
+			// pointer identity. WithSuggestion returns a value.
+			return fmt.Errorf("%w", flyerr.WithSuggestion(err, hint))
+		}
+	case "executing lifecycle: failed with status code: 20":
+		return fmt.Errorf("buildpack detection failed: no buildpack group matched the app. Check the build context and selected builder and buildpacks, or use a Dockerfile: %w", err)
+	case "executing lifecycle: failed with status code: 51":
+		return fmt.Errorf("a buildpack failed during the build phase. Check the preceding buildpack output: %w", err)
+	}
+
+	return err
 }
 
 func normalizeBuildArgs(buildArgs map[string]string) map[string]string {

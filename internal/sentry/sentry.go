@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -50,6 +52,56 @@ func init() {
 	}
 
 	initError = sentry.Init(opts)
+
+	sentry.ConfigureScope(func(scope *sentry.Scope) {
+		scope.AddEventProcessor(applyRunTags)
+	})
+}
+
+// runTagsFn returns the tags for every event of this run; see SetRunTags.
+var runTagsFn atomic.Pointer[func() map[string]string]
+
+// SetRunTags sets the tags every event this process sends carries, for facts
+// about the whole run, such as which coding agent ran flyctl. fn runs at most
+// once, when the first event is captured (even one BeforeSend then drops), so
+// runs that capture nothing pay nothing for it. Each call replaces the
+// previous fn. A tag a capture sets itself wins, and empty values are left
+// out. If fn panics, events carry no run tags: a panic here would otherwise
+// repeat on every capture, including the one reporting a crash.
+func SetRunTags(fn func() map[string]string) {
+	once := sync.OnceValue(func() (tags map[string]string) {
+		defer func() {
+			if recover() != nil {
+				tags = nil
+			}
+		}()
+
+		return fn()
+	})
+	runTagsFn.Store(&once)
+}
+
+// applyRunTags is an event processor on the global scope. Captures clone the
+// current hub, and a clone keeps its scope's event processors.
+func applyRunTags(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
+	fn := runTagsFn.Load()
+	if fn == nil {
+		return event
+	}
+
+	for k, v := range (*fn)() {
+		if v == "" {
+			continue
+		}
+		if event.Tags == nil {
+			event.Tags = map[string]string{}
+		}
+		if _, ok := event.Tags[k]; !ok {
+			event.Tags[k] = v
+		}
+	}
+
+	return event
 }
 
 type CaptureOption func(scope *sentry.Scope)
@@ -104,6 +156,16 @@ func WithContexts(contexts map[string]sentry.Context) CaptureOption {
 func WithTag(key, value string) CaptureOption {
 	return func(scope *sentry.Scope) {
 		scope.SetTag(key, value)
+	}
+}
+
+func AsWarning(scope *sentry.Scope) {
+	scope.SetLevel(sentry.LevelWarning)
+}
+
+func WithFingerprint(parts ...string) CaptureOption {
+	return func(scope *sentry.Scope) {
+		scope.SetFingerprint(parts)
 	}
 }
 
@@ -230,59 +292,41 @@ func CaptureExceptionWithAppInfo(ctx context.Context, err error, featureName str
 	)
 }
 
-func CaptureExceptionWithFlapsAppInfo(ctx context.Context, err error, featureName string, app *flaps.App) {
+func CaptureExceptionWithFlapsAppInfo(ctx context.Context, err error, featureName string, app *flaps.App, opts ...CaptureOption) {
 	// See CaptureExceptionWithAppInfo.
 	if ignore(err) {
 		return
 	}
 
+	opts = append([]CaptureOption{WithTag("feature", featureName), WithTraceID(ctx)}, opts...)
 	if app == nil {
-		capture(
-			err,
-			WithTag("feature", featureName),
-			WithTraceID(ctx),
-		)
+		capture(err, opts...)
 
 		return
 	}
+
+	opts = append(opts, WithContexts(map[string]sentry.Context{
+		"app": map[string]any{
+			"name": app.Name,
+		},
+		"organization": map[string]any{
+			"slug": app.Organization.Slug,
+		},
+	}))
 
 	var flapsErr *flaps.FlapsError
 
 	// Report the FlapsError on its own unless it is itself noise: in a
 	// combined error that one is not the failure, so send the whole error.
 	if errors.As(err, &flapsErr) && !ignore(flapsErr) {
-		capture(
-			flapsErr,
-			WithTag("feature", featureName),
-			WithContexts(map[string]sentry.Context{
-				"app": map[string]any{
-					"name": app.Name,
-				},
-				"organization": map[string]any{
-					"slug": app.Organization.Slug,
-				},
-			}),
-			WithTraceID(ctx),
+		err = flapsErr
+		opts = append(opts,
 			WithRequestID(flapsErr.FlyRequestId),
 			WithStatusCode(flapsErr.ResponseStatusCode),
 		)
-
-		return
 	}
 
-	capture(
-		err,
-		WithTag("feature", featureName),
-		WithContexts(map[string]sentry.Context{
-			"app": map[string]any{
-				"name": app.Name,
-			},
-			"organization": map[string]any{
-				"slug": app.Organization.Slug,
-			},
-		}),
-		WithTraceID(ctx),
-	)
+	capture(err, opts...)
 }
 
 // Recover records the given panic to sentry.

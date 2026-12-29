@@ -4,7 +4,6 @@
 package preflight
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -26,12 +25,8 @@ func TestTokensListDeterminesScopeApp(t *testing.T) {
 		t.Skip()
 	}
 
-	// Create fly.toml in current directory for the purpose of testing --config purposes
-	appName := f.CreateRandomAppName()
-	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
-		f.OrgSlug(), appName, f.PrimaryRegion(),
-	)
+	appName := f.CreateRandomAppMachines()
+	f.WriteFlyToml("app = %q\n", appName)
 
 	// List of commands to verify scope app is selected for
 	commandList := [9](string){
@@ -56,7 +51,7 @@ func TestTokensListDeterminesScopeApp(t *testing.T) {
 	}
 
 	for _, cmd_ := range commandList {
-		requireTokensListContains(t, f, cmd_, `Tokens for app`)
+		requireTokensListContains(t, f, cmd_, `Tokens for app "`+appName+`"`)
 	}
 }
 
@@ -90,25 +85,11 @@ func TestTokensListPrioritizesAppFromFlagOverToml(t *testing.T) {
 		t.Skip()
 	}
 
-	// Create fly.toml in current directory
-	// Get this appName for verifying that the flag is prioritized over toml appname content
-	appNameA := f.CreateRandomAppName()
-	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
-		f.OrgSlug(), appNameA, f.PrimaryRegion(),
-	)
+	appNameA := f.CreateRandomAppMachines()
+	appNameB := f.CreateRandomAppMachines()
+	f.WriteFlyToml("app = %q\n", appNameB)
 
-	// Delete this first app's toml file, so we can create a new one
-	os.Remove(f.WorkDir() + "/fly.toml")
-	appNameB := f.CreateRandomAppName()
-	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
-		f.OrgSlug(), appNameB, f.PrimaryRegion(),
-	)
-	// By default use the app name found in the current dir should be used ( appNameB )
 	requireTokensListContains(t, f, "tokens list", `Tokens for app "`+appNameB+`"`)
-
-	// But, the app name passed in --app should be prioritized over the toml appname ( appNameA )
 	requireTokensListContains(t, f, "tokens list --app "+appNameA, `Tokens for app "`+appNameA+`"`)
 }
 

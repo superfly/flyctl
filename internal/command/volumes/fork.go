@@ -103,7 +103,7 @@ func runFork(ctx context.Context) error {
 		name = flag.GetString(ctx, "name")
 	}
 
-	region := flag.GetString(ctx, "region")
+	region := flag.GetRegion(ctx)
 
 	// A volume lives on a single host, so if that host is unavailable the volume
 	// can't be forked. Report this directly and suggest restoring from a snapshot

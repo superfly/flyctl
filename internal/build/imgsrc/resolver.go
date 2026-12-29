@@ -12,13 +12,8 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/pkg/errors"
-	"github.com/superfly/flyctl/internal/tracing"
-	"github.com/vektah/gqlparser/v2/gqlerror"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-
-	dockerclient "github.com/docker/docker/client"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/internal/buildinfo"
@@ -28,14 +23,18 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
-
 	"github.com/superfly/flyctl/terminal"
+	"github.com/vektah/gqlparser/v2/gqlerror"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ImageOptions struct {
+	DepotProgress        *DepotProgress
 	AppName              string
 	WorkingDir           string
 	DockerfilePath       string
@@ -122,6 +121,10 @@ func (ro RefOptions) ToSpanAttributes() []attribute.KeyValue {
 }
 
 type DeploymentImage struct {
+	// A local Docker reference was retagged and pushed.
+	PushedLocalImage bool `json:"-"`
+	ExplicitPin      bool `json:"-"`
+
 	ID        string
 	Tag       string
 	Digest    string
@@ -129,6 +132,17 @@ type DeploymentImage struct {
 	BuildID   int64
 	BuilderID string
 	Labels    map[string]string
+
+	// Only a push receipt or an explicit request can pin the deploy before
+	// release. A registry tag lookup may have returned a cached digest.
+	pinDigest string
+}
+
+func (di *DeploymentImage) ImagePin() string {
+	if di.pinDigest == "" || strings.Contains(di.Tag, "@") {
+		return ""
+	}
+	return di.Tag + "@" + di.pinDigest
 }
 
 func (di *DeploymentImage) String() string {
@@ -162,10 +176,11 @@ func (di *DeploymentImage) ToSpanAttributes() []attribute.KeyValue {
 
 type Resolver struct {
 	// appName is the name of the app that the resolver is going to build.
-	appName         string
-	apiClient       flyutil.Client
-	heartbeatFn     func(ctx context.Context, client *dockerclient.Client, req *http.Request) error
-	recreateBuilder bool
+	appName              string
+	apiClient            flyutil.Client
+	heartbeatFn          func(ctx context.Context, client *http.Client, req *http.Request) error
+	recreateBuilder      bool
+	connectOverWireguard bool
 	// provisioner is responsible for provisioning a builder machine remotely.
 	provisioner *Provisioner
 	// dockerFactory is a factory for creating docker clients.
@@ -174,6 +189,7 @@ type Resolver struct {
 	// dockerfileMaterializer is shared by deploy retries so a remote Dockerfile
 	// is fetched once and reused across builder connection failover.
 	dockerfileMaterializer *DockerfileMaterializer
+	depotFallback          *DepotFallback
 }
 
 type StopSignal struct {
@@ -262,7 +278,9 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		return nil, err
 	}
 
-	if opts.Tag == "" {
+	if r.depotFallback.usingDocker() {
+		opts = *r.depotFallback.dockerOptions
+	} else if opts.Tag == "" {
 		opts.Tag = NewDeploymentTag(opts.AppName, opts.ImageLabel)
 	}
 
@@ -287,8 +305,10 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		return nil, fmt.Errorf("invalid depot-scope value. must be 'org' or 'app'")
 	}
 
-	if r.provisioner.UseBuildkit() {
-		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner))
+	if r.depotFallback.usingDocker() {
+		strategies = append(strategies, &dockerfileBuilder{})
+	} else if r.provisioner.UseBuildkit() {
+		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner, r.connectOverWireguard))
 	} else if r.dockerFactory.mode.UseNixpacks() {
 		flapsClient := flapsutil.ClientFromContext(ctx)
 		app, err := flapsClient.GetApp(ctx, opts.AppName)
@@ -302,6 +322,9 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		strategies = append(strategies, &nixpacksBuilder{provisioner: NewProvisionerUiexOrg(org)})
 	} else if (r.dockerFactory.mode.UseDepot() && !r.dockerFactory.mode.UseManagedBuilder()) && len(opts.Buildpacks) == 0 && opts.Builder == "" && opts.BuiltIn == "" {
 		strategies = append(strategies, &DepotBuilder{Scope: builderScope})
+		if r.depotFallback != nil && (r.dockerFactory.mode.AllowLocal() || r.dockerFactory.mode.AllowRemote()) {
+			strategies = append(strategies, &dockerfileBuilder{})
+		}
 	} else {
 		strategies = []imageBuilder{
 			&buildpacksBuilder{},
@@ -317,20 +340,31 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 
 	span.SetAttributes(attribute.String("strategies", strings.Join(strategiesString, ",")))
 
+	return r.buildImageWithStrategies(ctx, streams, opts, strategies, materializer)
+}
+
+func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, strategies []imageBuilder, materializer *DockerfileMaterializer) (*DeploymentImage, error) {
 	bld, err := r.createBuild(ctx, strategies, opts)
 	if err != nil {
 		terminal.Warnf("failed to create build in graphql: %v\n", err)
 	}
-	for _, s := range strategies {
+	for i, s := range strategies {
 		terminal.Debugf("Trying '%s' strategy\n", s.Name())
 		bld.ResetTimings()
 		bld.BuildAndPushStart()
 		var note string
-		img, note, err = runImageBuilder(ctx, s, r.dockerFactory, streams, opts, bld, materializer)
+		img, note, err := runImageBuilder(ctx, s, r.dockerFactory, streams, opts, bld, materializer)
 		terminal.Debugf("result image:%+v error:%v\n", img, err)
 		if err != nil {
 			bld.BuildAndPushFinish()
 			bld.FinishStrategy(s, true /* failed */, err, note)
+			if s.Name() == "depot.dev" && r.depotFallback != nil && i+1 < len(strategies) &&
+				!contextEnded(ctx) && isDepotFallbackError(err) {
+				r.depotFallback.dockerOptions = &opts
+				fmt.Fprintln(streams.ErrOut, "Depot builder setup failed; retrying with a Docker builder...")
+
+				continue
+			}
 			r.finishBuild(ctx, bld, true /* failed */, err.Error(), nil)
 
 			return nil, err
@@ -724,14 +758,16 @@ func (e httpError) Error() string {
 	return fmt.Sprintf("%s (http: %d)", e.Body, e.StatusCode)
 }
 
-func heartbeat(ctx context.Context, client *dockerclient.Client, req *http.Request) error {
+func heartbeat(ctx context.Context, client *http.Client, req *http.Request) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "heartbeat")
 	defer span.End()
 
 	ctx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, fmt.Errorf("sending remote builder heartbeat: %w", context.DeadlineExceeded))
 	defer cancel()
 
-	resp, err := client.HTTPClient().Do(req.Clone(ctx))
+	requestCtx, finishHTTP := observeBuilderHTTP(ctx, span)
+	resp, err := client.Do(req.Clone(requestCtx))
+	finishHTTP(err)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to check heartbeat")
 
@@ -773,13 +809,17 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 	span.SetAttributes(attribute.String("builder_app_name", r.dockerFactory.appName))
 
 	errMsg := "Failed to start remote builder heartbeat: %v\n"
-	dockerClient, err := r.dockerFactory.buildFn(ctx, nil)
+	dockerClient, err := r.dockerFactory.remoteFn(ctx, nil)
 	if err != nil {
 		terminal.Warnf(errMsg, err)
 
 		return nil, err
 	}
-	heartbeatUrl, err := getHeartbeatUrl(dockerClient)
+	// Moby owns a separate transport. Only the heartbeat client needs to
+	// stay open for the duration of the build.
+	defer dockerClient.Close()
+	heartbeatClient := dockerClient.heartbeat
+	heartbeatUrl, err := getHeartbeatUrl(dockerClient.Client)
 	if err != nil {
 		terminal.Warnf(errMsg, err)
 		tracing.RecordError(ctx, span, err, "failed to get heartbeaturl")
@@ -795,16 +835,21 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 
 		return nil, err
 	}
-	heartbeatReq.SetBasicAuth(r.dockerFactory.appName, config.Tokens(ctx).Docker())
 	heartbeatReq.Header.Set("User-Agent", fmt.Sprintf("flyctl/%s", buildinfo.Version().String()))
+	sendHeartbeat := func() error {
+		req := heartbeatReq.Clone(ctx)
+		req.SetBasicAuth(r.dockerFactory.appName, config.Tokens(ctx).Docker())
+		return r.heartbeatFn(ctx, heartbeatClient, req)
+	}
 
 	terminal.Debugf("Sending remote builder heartbeat pulse to %s...\n", heartbeatUrl)
 
 	span.AddEvent("sending first heartbeat")
 	_, err = backoff.Retry(ctx, func() (any, error) {
-		return nil, r.heartbeatFn(ctx, dockerClient, heartbeatReq)
+		return nil, sendHeartbeat()
 	}, backoff.WithMaxTries(3))
 	if err != nil {
+		heartbeatClient.CloseIdleConnections()
 		var h *httpError
 		if errors.As(err, &h) {
 			if h.StatusCode == http.StatusNotFound {
@@ -828,7 +873,7 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 	time.AfterFunc(maxTime, func() { done.Stop() })
 
 	go func() {
-		defer dockerClient.Close() // skipcq: GO-S2307
+		defer heartbeatClient.CloseIdleConnections()
 		pulse := time.NewTicker(pulseInterval)
 		defer pulse.Stop()
 		defer done.Stop()
@@ -843,7 +888,7 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 				return
 			case <-pulse.C:
 				terminal.Debugf("Sending remote builder heartbeat pulse to %s...\n", heartbeatUrl)
-				err := r.heartbeatFn(ctx, dockerClient, heartbeatReq)
+				err := sendHeartbeat()
 				if err != nil {
 					if errors.Is(err, agent.ErrTunnelUnavailable) {
 						consecutiveTunnelErrors++
@@ -891,23 +936,40 @@ func WithDockerfileMaterializer(materializer *DockerfileMaterializer) func(resol
 	}
 }
 
+// DepotFallback keeps transport retries on the same Docker build once an
+// automatic Depot build falls back to Docker.
+type DepotFallback struct {
+	dockerOptions *ImageOptions
+}
+
+func (f *DepotFallback) usingDocker() bool {
+	return f != nil && f.dockerOptions != nil
+}
+
+func WithDepotFallback(fallback *DepotFallback) func(resolver *Resolver) {
+	return func(resolver *Resolver) {
+		resolver.depotFallback = fallback
+	}
+}
+
 func NewResolver(
 	daemonType DockerDaemonType, apiClient flyutil.Client, appName string, iostreams *iostreams.IOStreams,
 	connectOverWireguard, recreateBuilder bool,
 	opts ...func(resolver *Resolver),
 ) *Resolver {
 	resolver := &Resolver{
-		appName:         appName,
-		apiClient:       apiClient,
-		heartbeatFn:     heartbeat,
-		recreateBuilder: recreateBuilder,
+		appName:              appName,
+		apiClient:            apiClient,
+		heartbeatFn:          heartbeat,
+		recreateBuilder:      recreateBuilder,
+		connectOverWireguard: connectOverWireguard,
 	}
 
 	for _, opt := range opts {
 		opt(resolver)
 	}
 
-	resolver.dockerFactory = newDockerClientFactory(daemonType, apiClient, appName, iostreams, connectOverWireguard, recreateBuilder)
+	resolver.dockerFactory = newDockerClientFactory(daemonType, apiClient, appName, iostreams, connectOverWireguard, recreateBuilder, resolver.depotFallback)
 
 	return resolver
 }

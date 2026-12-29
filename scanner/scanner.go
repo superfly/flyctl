@@ -22,6 +22,7 @@ type InitCommand struct {
 	Args        []string
 	Description string
 	Condition   bool
+	Attempts    int
 }
 
 type Secret struct {
@@ -68,6 +69,10 @@ type SourceInfo struct {
 	DeployDocs string
 	Notice     string
 	SkipDeploy bool
+
+	// A workspace member may need files outside the app's directory to build.
+	DeployFromWorkspaceRoot bool
+
 	// NonInteractive is set when no one can answer a Dockerfile generator's
 	// questions. fly launch sets it from IOStreams.CanPromptSubprocess() before
 	// running Callback. Generators then get an empty stdin and take their
@@ -77,6 +82,8 @@ type SourceInfo struct {
 	SkipDatabase                    bool
 	Volumes                         []Volume
 	DockerfileAppendix              []string
+	PreLaunchCommands               []InitCommand
+	PreLaunchCallback               func() error
 	InitCommands                    []InitCommand
 	PostgresInitCommands            []InitCommand
 	PostgresInitCommandCondition    bool
@@ -107,10 +114,10 @@ type Static = appconfig.Static
 type Volume = appconfig.Mount
 
 type ScannerConfig struct {
-	Mode            string
-	ExistingPort    int
-	Colorize        *iostreams.ColorScheme
-	SkipHealthcheck bool // Skip healthcheck goroutine (primarily for tests)
+	Mode         string
+	ExistingPort int
+	HasStatics   bool
+	Colorize     *iostreams.ColorScheme
 }
 
 type GitHubActionsStruct struct {
@@ -145,6 +152,10 @@ func Scan(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 		configureStatic,
 		configureDotnet,
 		configureRust,
+		configureSvelteKitStarter,
+		// An input file may be left over from another project. Only use it
+		// if no application or Dockerfile has already been detected.
+		configureRequirementsIn,
 	}
 
 	for _, scanner := range scanners {

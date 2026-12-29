@@ -5,6 +5,12 @@ func configureNuxt(sourceDir string, config *ScannerConfig) (*SourceInfo, error)
 		return nil, nil
 	}
 
+	// Wait until the Nuxt scanner so a frontend can't take precedence
+	// over a backend or an existing Dockerfile.
+	if info, err := scanJSFramework(sourceDir, nuxtStarter); info != nil || err != nil {
+		return info, err
+	}
+
 	env := map[string]string{
 		"PORT": "8080",
 	}

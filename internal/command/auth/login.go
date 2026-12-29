@@ -70,6 +70,9 @@ set, fly keeps using it instead of the saved login, and warns you.`
 }
 
 func runLogin(ctx context.Context) error {
+	ctx, closeSession := fly.WithCLISessionClient(ctx)
+	defer closeSession()
+
 	var (
 		interactive = flag.GetBool(ctx, "interactive")
 		email       = flag.GetString(ctx, "email")

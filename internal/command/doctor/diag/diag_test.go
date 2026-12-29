@@ -4,7 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,26 +58,27 @@ func TestRunReportsRejectedUpload(t *testing.T) {
 }
 
 func TestFetchAgentLogsDropsTokens(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	t.Setenv("HOME", "")
+	require.NoError(t, os.Unsetenv("HOME"))
+	configDir := t.TempDir()
+	ctx := state.WithConfigDirectory(t.Context(), configDir)
 
-	dir := filepath.Join(home, ".fly", "agent-logs")
+	dir := filepath.Join(configDir, "agent-logs")
 	require.NoError(t, os.MkdirAll(dir, 0o700))
-	log := "srv <- (   55) \"set-token str 0123456789abcdef0123456789abcdef0123456789a\"\n" +
+	log := "private key material\npassword example\n" +
+		"srv <- (   55) \"set-token str 0123456789abcdef0123456789abcdef0123456789a\"\n" +
 		"srv <- (   18) \"establish personal\"\n"
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "1.log"), []byte(log), 0o600))
 
 	var buf bytes.Buffer
 	z := zip.NewWriter(&buf)
-	require.NoError(t, fetchAgentLogs(t.Context(), z))
+	require.NoError(t, fetchAgentLogs(ctx, z))
 	require.NoError(t, z.Close())
 
 	r, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	require.NoError(t, err)
 	require.Len(t, r.File, 1)
-	f, err := r.File[0].Open()
-	require.NoError(t, err)
-	got, err := io.ReadAll(f)
+	got, err := fs.ReadFile(r, "agent/1.log")
 	require.NoError(t, err)
 
 	require.Equal(t, "srv <- (   18) \"establish personal\"\n", string(got))

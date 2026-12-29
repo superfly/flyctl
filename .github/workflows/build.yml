@@ -7,8 +7,9 @@ on:
       - master
   pull_request:
 
+# Supersede older PR runs, but let master prepare the next run's binaries.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
@@ -30,7 +31,7 @@ jobs:
           BUILD_ENV: "development"
         with:
           version: "~> v2"
-          args: build --clean --snapshot --verbose
+          args: build --clean --snapshot --verbose --single-target
       - name: Upload flyctl for preflight
         uses: actions/upload-artifact@v7
         with:
@@ -38,9 +39,38 @@ jobs:
           path: dist/default_linux_amd64_v1/flyctl
           overwrite: true
 
+  preflight_build:
+    runs-on: ubuntu-latest-m
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/setup-go-ci
+        with:
+          suite: preflight
+          check-latest: true
+      - name: Build preflight binaries
+        run: |
+          mkdir -p preflight-artifacts
+          go build -o preflight-artifacts/flyctl .
+          go test -c -tags=integration -o preflight-artifacts/preflight.test ./test/preflight
+      - uses: actions/upload-artifact@v7
+        with:
+          name: preflight-binaries
+          path: preflight-artifacts
+          overwrite: true
+
   preflight:
     # Only run preflight on master pushes, scheduled runs, or pull requests
-    if: ${{ (github.event_name == 'schedule' || github.ref == 'refs/heads/master' || github.event_name == 'pull_request') && github.actor != 'dependabot[bot]' }}
-    needs: test_build
-    uses: ./.github/workflows/preflight.yml
+    if: &run-preflight ${{ (github.event_name == 'schedule' || github.ref == 'refs/heads/master' || github.event_name == 'pull_request') && github.actor != 'dependabot[bot]' }}
+    needs: preflight_build
+    uses: ./.github/workflows/preflight-shards.yml
+    secrets: inherit
+
+  # A long provisioning retry must not keep every other test waiting.
+  preflight_isolated:
+    name: preflight
+    if: *run-preflight
+    needs: preflight_build
+    uses: ./.github/workflows/preflight-shards.yml
+    with:
+      isolated: true
     secrets: inherit

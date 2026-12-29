@@ -69,8 +69,9 @@ func TestLoadTOMLAppConfigWithComposeAutoDetect(t *testing.T) {
 	assert.Equal(t, p.Build.Compose.File, "") // File is empty in config
 
 	// Test the detection
-	detected := p.DetectComposeFile()
-	assert.Equal(t, "compose.yaml", detected)
+	detected, err := p.DetectComposeFile()
+	require.NoError(t, err)
+	assert.Equal(t, "./testdata/compose.yaml", filepath.ToSlash(detected))
 }
 
 func TestDetectComposeFileWithExplicitFile(t *testing.T) {
@@ -82,16 +83,18 @@ func TestDetectComposeFileWithExplicitFile(t *testing.T) {
 	require.NotNil(t, p.Build.Compose)
 
 	// When file is explicitly set, DetectComposeFile should return it
-	detected := p.DetectComposeFile()
+	detected, err := p.DetectComposeFile()
+	require.NoError(t, err)
 	assert.Equal(t, "docker-compose.yml", detected)
 }
 
 func TestDetectComposeFile(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
 	configPath := filepath.Join(tmpDir, "fly.toml")
 
 	// Write a minimal config
-	err := os.WriteFile(configPath, []byte(`app = "test"`), 0644)
+	err := os.WriteFile(configPath, []byte("app = 'test'\n[build.compose]\n"), 0644)
 	require.NoError(t, err)
 
 	config, err := LoadConfig(configPath)
@@ -111,7 +114,8 @@ func TestDetectComposeFile(t *testing.T) {
 			require.NoError(t, err)
 
 			// Test detection
-			detected := config.DetectComposeFile()
+			detected, err := config.DetectComposeFile()
+			require.NoError(t, err)
 			assert.Equal(t, filename, detected)
 		})
 	}
@@ -123,7 +127,8 @@ func TestDetectComposeFile(t *testing.T) {
 			os.Remove(filepath.Join(tmpDir, f))
 		}
 
-		detected := config.DetectComposeFile()
+		detected, err := config.DetectComposeFile()
+		require.ErrorContains(t, err, "no Compose file found")
 		assert.Empty(t, detected)
 	})
 }
@@ -822,6 +827,28 @@ func TestLoadYAMLAppConfigWithQuotedKeys(t *testing.T) {
 	raw, err := LoadConfigAsMap(path)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"1": "one", "true": "yes"}, raw["env"])
+}
+
+func TestLoadYAMLAppConfigWithIntegerDurations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fly.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`app: foo
+kill_timeout: 120
+checks:
+  status:
+    type: tcp
+    port: 8080
+    interval: 15000
+    timeout: 2000
+    grace_period: 5000
+`), 0o600))
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, fly.MustParseDuration("120s"), cfg.KillTimeout)
+	require.Contains(t, cfg.Checks, "status")
+	assert.Equal(t, fly.MustParseDuration("15s"), cfg.Checks["status"].Interval)
+	assert.Equal(t, fly.MustParseDuration("2s"), cfg.Checks["status"].Timeout)
+	assert.Equal(t, fly.MustParseDuration("5s"), cfg.Checks["status"].GracePeriod)
 }
 
 func TestNormalizeNestedYAMLMaps(t *testing.T) {

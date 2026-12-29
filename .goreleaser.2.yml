@@ -92,7 +92,9 @@ archives:
       {{- if eq .Arch "amd64" }}x86_64
       {{- else }}{{ .Arch }}{{- end }}
     builds: [windows]
-    files: [wintun.dll]
+    files:
+      - src: "deps/wintun/bin/{{ .Arch }}/wintun.dll"
+        strip_parent: true
     wrap_in_directory: false
     format: zip
 

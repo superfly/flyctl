@@ -4,15 +4,19 @@ import (
 	"context"
 	"fmt"
 	"github.com/superfly/flyctl/internal/tracing"
+	stdio "io"
 	"net/url"
 	"strconv"
 	"time"
 
+	"github.com/samber/lo"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -25,6 +29,27 @@ type CreateClusterParams struct {
 	StorageInGb    int
 	PGMajorVersion int
 	PostGISEnabled bool
+
+	// JSONOutput sends progress to stderr and prints a createResult as
+	// JSON on stdout once the cluster is ready.
+	JSONOutput bool
+}
+
+// createResult is what --json prints. ConnectionString reaches the cluster
+// only over the organization's private network; ProxyConnectionString works
+// from this machine while ProxyCommand runs.
+type createResult struct {
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	Organization          string `json:"organization"`
+	Region                string `json:"region"`
+	Plan                  string `json:"plan"`
+	VolumeSizeGB          int    `json:"volume_size_gb"`
+	PostGIS               bool   `json:"postgis"`
+	ConnectionString      string `json:"connection_string"`
+	ProxyCommand          string `json:"proxy_command"`
+	ProxyConnectionString string `json:"proxy_connection_string"`
+	DashboardURL          string `json:"dashboard_url"`
 }
 
 type CreatePlanDisplay struct {
@@ -54,47 +79,41 @@ const (
 //
 // orgRawSlug is accepted for API parity with the previous implementation;
 // region discovery is now driven by the non-org-scoped Machines API region
-// list (mpgutil.AvailableRegions).
+// list (mpgutil.AllRegions, filtered with mpgutil.OpenRegions for the
+// picker and error messages).
 func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterParams, planDisplay *CreatePlanDisplay) error {
 	_ = orgRawSlug
 
 	io := iostreams.FromContext(ctx)
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	// Get available MPG regions from the public Machines API region list.
-	mpgRegions, err := mpgutil.AvailableRegions(ctx)
+	// Get MPG regions from the public Machines API region list. Deprecated
+	// (closing) regions are never offered, but an explicit --region naming one
+	// goes to the server, which still lets organizations already there in.
+	allMPGRegions, err := mpgutil.AllRegions(ctx)
 	if err != nil {
 		return err
 	}
 
-	if len(mpgRegions) == 0 {
-		return fmt.Errorf("no valid regions found for Managed Postgres")
-	}
-
-	availableCodes := make([]string, len(mpgRegions))
-	for i, region := range mpgRegions {
-		availableCodes[i] = region.Code
-	}
+	mpgRegions := mpgutil.OpenRegions(allMPGRegions)
+	availableCodes := lo.Map(mpgRegions, func(r fly.Region, _ int) string { return r.Code })
 
 	// Check if region was specified via flag
-	regionCode := flag.GetString(ctx, "region")
+	regionCode := flag.GetRegion(ctx)
 	var selectedRegionCode string
 
-	if regionCode != "" {
-		// Find the specified region in the allowed regions
-		var matched bool
-		for _, region := range mpgRegions {
-			if region.Code == regionCode {
-				selectedRegionCode = region.Code
-				matched = true
-
-				break
-			}
-		}
-		if !matched {
-			return fmt.Errorf("region %s is not available for Managed Postgres. Available regions: %v", regionCode, availableCodes)
-		}
+	// An explicit MPG region, deprecated ones included, is left to the server.
+	if regionCode != "" && lo.ContainsBy(allMPGRegions, func(r fly.Region) bool { return r.Code == regionCode }) {
+		selectedRegionCode = regionCode
 	} else {
+		if len(mpgRegions) == 0 {
+			return fmt.Errorf("no valid regions found for Managed Postgres")
+		}
+
+		if regionCode != "" {
+			return fmt.Errorf("region %s is not available for Managed Postgres. Available regions: %v (fly platform regions shows them in its MPG column)", regionCode, availableCodes)
+		}
+
 		// Create region options for prompt
 		var regionOptions []string
 		for _, region := range mpgRegions {
@@ -104,7 +123,7 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 		var selectedIndex int
 		if err := prompt.Select(ctx, &selectedIndex, "Select a region for your Managed Postgres cluster", "", regionOptions...); err != nil {
 			if prompt.IsNonInteractive(err) {
-				return prompt.NonInteractiveError(fmt.Sprintf("region must be specified with --region when not running interactively. Available regions: %v", availableCodes))
+				return prompt.NonInteractiveError(fmt.Sprintf("region must be specified with --region when not running interactively. Available regions: %v (fly platform regions shows them in its MPG column)", availableCodes))
 			}
 
 			return err
@@ -133,19 +152,26 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 
 	clusterID := cluster.ID
 
-	var connectionURI string
+	var connectionURI, password string
+
+	// With --json, stdout carries only the result, so progress goes to stderr.
+	out := io.Out
+	if params.JSONOutput {
+		out = io.ErrOut
+	}
+	dashboardURL := fmt.Sprintf("https://fly.io/dashboard/%s/managed_postgres/%s", params.OrgSlug, clusterID)
 
 	// Output plan details after creation
-	fmt.Fprintf(io.Out, "Selected Plan: %s\n", planDisplay.Name)
-	fmt.Fprintf(io.Out, "  CPU: %s\n", planDisplay.CPU)
-	fmt.Fprintf(io.Out, "  Memory: %s\n", planDisplay.Memory)
-	fmt.Fprintf(io.Out, "  Price: $%d per month\n\n", planDisplay.PricePerMo)
+	fmt.Fprintf(out, "Selected Plan: %s\n", planDisplay.Name)
+	fmt.Fprintf(out, "  CPU: %s\n", planDisplay.CPU)
+	fmt.Fprintf(out, "  Memory: %s\n", planDisplay.Memory)
+	fmt.Fprintf(out, "  Price: $%d per month\n\n", planDisplay.PricePerMo)
 
 	// Wait for cluster to be ready
-	fmt.Fprintf(io.Out, "Waiting for cluster %s (%s) to be ready...\n", params.Name, clusterID)
-	fmt.Fprintf(io.Out, "You can view the cluster in the UI at: https://fly.io/dashboard/%s/managed_postgres/%s\n", params.OrgSlug, clusterID)
-	fmt.Fprintf(io.Out, "You can cancel this wait with Ctrl+C - the cluster will continue provisioning in the background.\n")
-	fmt.Fprintf(io.Out, "Once ready, you can connect to the database with: fly mpg connect %s\n\n", clusterID)
+	fmt.Fprintf(out, "Waiting for cluster %s (%s) to be ready...\n", params.Name, clusterID)
+	fmt.Fprintf(out, "You can view the cluster in the UI at: %s\n", dashboardURL)
+	fmt.Fprintf(out, "You can cancel this wait with Ctrl+C - the cluster will continue provisioning in the background.\n")
+	fmt.Fprintf(out, "Once ready, you can connect to the database with: fly mpg connect %s\n\n", clusterID)
 	if err := tracing.WorkflowPhase(ctx, "wait_for_ready", func(ctx context.Context) error {
 		for {
 			res, err := flapsClient.GetManagedPostgresCluster(ctx, clusterID)
@@ -173,6 +199,7 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 					return fmt.Errorf("failed to build connection URI for cluster %s: %w", clusterID, buildErr)
 				}
 				connectionURI = uri
+				password = creds.Password
 
 			case flaps.ManagedPostgresStatusFailed, flaps.ManagedPostgresStatusError:
 				return fmt.Errorf("cluster creation failed")
@@ -190,6 +217,33 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 		return err
 	}
 
+	if params.JSONOutput {
+		// fly mpg proxy listens on 127.0.0.1 and forwards to the cluster's
+		// direct endpoint, not the pooler connection_string may use. fly-user
+		// and fly-db are the same on both, so the same password works
+		// through it.
+		proxyURI := (&url.URL{
+			Scheme: "postgres",
+			User:   url.UserPassword(flyUser, password),
+			Host:   "127.0.0.1:" + mpgutil.DefaultLocalProxyPort,
+			Path:   "/" + flyDB,
+		}).String()
+
+		return render.JSON(io.Out, createResult{
+			ID:                    clusterID,
+			Name:                  params.Name,
+			Organization:          params.OrgSlug,
+			Region:                cluster.Region,
+			Plan:                  params.Plan,
+			VolumeSizeGB:          cluster.DiskSizeGB,
+			PostGIS:               cluster.PostGISEnabled,
+			ConnectionString:      connectionURI,
+			ProxyCommand:          "fly mpg proxy " + clusterID + " --local-port " + mpgutil.DefaultLocalProxyPort,
+			ProxyConnectionString: proxyURI,
+			DashboardURL:          dashboardURL,
+		})
+	}
+
 	fmt.Fprintf(io.Out, "\nManaged Postgres cluster created successfully!\n")
 	fmt.Fprintf(io.Out, "  ID: %s\n", clusterID)
 	fmt.Fprintf(io.Out, "  Name: %s\n", params.Name)
@@ -199,8 +253,31 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 	fmt.Fprintf(io.Out, "  Volume Size: %dGB\n", cluster.DiskSizeGB)
 	fmt.Fprintf(io.Out, "  PostGIS: %t\n", cluster.PostGISEnabled)
 	fmt.Fprintf(io.Out, "  Connection string: %s\n", connectionURI)
+	printConnectHelp(io.Out, clusterID, password)
 
 	return nil
+}
+
+// printConnectHelp explains that the connection string only resolves inside
+// the organization's private network, and how to reach the cluster from
+// anywhere else. Without it, psql run on a laptop fails with "could not
+// translate host name" and nothing points at fly mpg connect or proxy.
+func printConnectHelp(w stdio.Writer, clusterID, password string) {
+	// fly mpg proxy listens on 127.0.0.1 by default.
+	localURI := (&url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(flyUser, password),
+		Host:   "127.0.0.1:" + mpgutil.DefaultLocalProxyPort,
+		Path:   "/" + flyDB,
+	}).String()
+
+	fmt.Fprintf(w, "\nThe connection string works only from your organization's private network,\n")
+	fmt.Fprintf(w, "such as your Fly apps (use `fly mpg attach` to give one to an app).\n")
+	fmt.Fprintf(w, "From this machine:\n")
+	fmt.Fprintf(w, "  fly mpg connect %s                # open psql\n", clusterID)
+	fmt.Fprintf(w, "  fly mpg connect %s -f schema.sql  # run a SQL file\n", clusterID)
+	fmt.Fprintf(w, "  fly mpg proxy %s                  # then connect any client to:\n", clusterID)
+	fmt.Fprintf(w, "    %s\n", localURI)
 }
 
 // buildConnectionURI composes a connection URI for the given endpoint +

@@ -31,22 +31,38 @@ func (p *PostgresPlan) Provider() any {
 	return nil
 }
 
+// NormalizeDBFlag canonicalizes the --db flag to "true" (default postgres),
+// "mpg" (managed postgres), "upg" (unmanaged postgres), or "" when postgres
+// is disabled. The second return value is false for unrecognized values.
+func NormalizeDBFlag(dbFlag string) (normalized string, ok bool) {
+	switch dbFlag {
+	case "", "false", "0", "no":
+		return "", true
+	case "true", "1", "yes":
+		return "true", true
+	case "mpg", "managed":
+		return "mpg", true
+	case "upg", "unmanaged", "legacy":
+		return "upg", true
+	default:
+		return "", false
+	}
+}
+
 // DefaultPostgres returns the default postgres configuration, with support for forcing postgres type and interactive region selection
 func DefaultPostgres(ctx context.Context, plan *LaunchPlan, mpgEnabled bool) (PostgresPlan, error) {
 	io := iostreams.FromContext(ctx)
 	isInteractive := io != nil && io.IsInteractive()
 
-	// Check the --db flag value to determine postgres type preference
-	dbFlag := flag.GetString(ctx, "db")
+	// Check the --db flag value to determine postgres type preference.
+	// Unrecognized values were already rejected by validatePostgresFlags.
+	dbFlag, _ := NormalizeDBFlag(flag.GetString(ctx, "db"))
 
-	// Normalize db flag values
 	var forceType string
 	switch dbFlag {
-	case "true", "1", "yes":
-		forceType = "default" // Use default behavior
-	case "mpg", "managed":
+	case "mpg":
 		forceType = "managed" // Force managed postgres
-	case "upg", "unmanaged", "legacy":
+	case "upg":
 		forceType = "unmanaged" // Force unmanaged postgres
 	default:
 		forceType = "default" // Default behavior for empty or unrecognized values
@@ -72,8 +88,7 @@ func DefaultPostgres(ctx context.Context, plan *LaunchPlan, mpgEnabled bool) (Po
 				return createManagedPostgresPlan(ctx, plan, "basic"), nil
 			}
 
-			// Offer to switch to a nearby region that supports managed postgres
-			return handleInteractiveRegionSwitch(ctx, plan)
+			return handleInteractiveRegionSwitch(ctx, plan, true)
 		} else {
 			// Non-interactive: log warning and fall back to FlyPostgres
 			if io != nil && err == nil {
@@ -141,42 +156,47 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 	io := iostreams.FromContext(ctx)
 
 	if _, err := mpg.ResolveOrganizationSlug(ctx, plan.OrgSlug); err != nil {
-		return createFlyPostgresPlan(plan), nil
+		return PostgresPlan{}, err
 	}
 
 	validRegion, err := mpgutil.IsValidRegion(ctx, plan.RegionCode)
-
-	if err == nil && validRegion {
-		// Region supports managed postgres
+	if err != nil {
+		return PostgresPlan{}, err
+	}
+	if validRegion {
 		return createManagedPostgresPlan(ctx, plan, "basic"), nil
 	}
 
-	// Region doesn't support managed postgres
-	isInteractive := io != nil && io.IsInteractive()
-	if isInteractive {
-		// Interactive: suggest switching to a supported region
-		return handleInteractiveRegionSwitch(ctx, plan)
-	} else {
-		// Non-interactive: fail with error
-		availableCodes, _ := mpgutil.AvailableRegionCodes(ctx)
-
-		return PostgresPlan{}, fmt.Errorf("managed postgres is not available in region %s. Available regions: %v", plan.RegionCode, availableCodes)
+	if io != nil && io.IsInteractive() {
+		return handleInteractiveRegionSwitch(ctx, plan, false)
 	}
+	availableCodes, err := mpgutil.AvailableRegionCodes(ctx)
+	if err != nil {
+		return PostgresPlan{}, err
+	}
+
+	return PostgresPlan{}, fmt.Errorf("managed postgres is not available in region %s. Available regions: %v", plan.RegionCode, availableCodes)
 }
 
-// handleInteractiveRegionSwitch prompts user to switch to a region that supports managed postgres
-func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan) (PostgresPlan, error) {
+// Only automatic selection can fall back when there is no suitable region
+// or the user declines to switch. A failed prompt always stops launch.
+func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, allowUnmanaged bool) (PostgresPlan, error) {
 	io := iostreams.FromContext(ctx)
-
-	// Get available MPG regions
-	availableRegions, err := mpgutil.AvailableRegions(ctx)
-	if err != nil || len(availableRegions) == 0 {
-		if io != nil {
-			colorize := io.ColorScheme()
-			fmt.Fprintf(io.ErrOut, "Warning: Unable to find regions that support Managed Postgres. %s\n", colorize.Yellow(fmt.Sprintf("Using Unmanaged Postgres in region %s", plan.RegionCode)))
+	unavailable := func(err error) (PostgresPlan, error) {
+		if !allowUnmanaged {
+			return PostgresPlan{}, err
 		}
+		fmt.Fprintf(io.ErrOut, "Warning: %v. Using Unmanaged Postgres in region %s\n", err, plan.RegionCode)
 
 		return createFlyPostgresPlan(plan), nil
+	}
+
+	availableRegions, err := mpgutil.AvailableRegions(ctx)
+	if err != nil {
+		return unavailable(err)
+	}
+	if len(availableRegions) == 0 {
+		return unavailable(fmt.Errorf("no regions available for Managed Postgres"))
 	}
 
 	// Ask user if they want to switch regions
@@ -186,13 +206,11 @@ func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan) (Postg
 	}
 
 	confirmed, err := prompt.Confirm(ctx, "Would you like to switch to a region that supports Managed Postgres?")
-	if err != nil || !confirmed {
-		if io != nil {
-			colorize := io.ColorScheme()
-			fmt.Fprintf(io.ErrOut, "%s\n", colorize.Yellow(fmt.Sprintf("Using Unmanaged Postgres in region %s", plan.RegionCode)))
-		}
-
-		return createFlyPostgresPlan(plan), nil
+	if err != nil {
+		return PostgresPlan{}, err
+	}
+	if !confirmed {
+		return unavailable(fmt.Errorf("managed postgres is not available in region %s", plan.RegionCode))
 	}
 
 	// Present region options
@@ -203,12 +221,7 @@ func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan) (Postg
 
 	var selectedIndex int
 	if err := prompt.Select(ctx, &selectedIndex, "Select a region for Managed Postgres", "", regionOptions...); err != nil {
-		if io != nil {
-			colorize := io.ColorScheme()
-			fmt.Fprintf(io.ErrOut, "Failed to select region. %s\n", colorize.Yellow(fmt.Sprintf("Using Unmanaged Postgres in region %s", plan.RegionCode)))
-		}
-
-		return createFlyPostgresPlan(plan), nil
+		return PostgresPlan{}, err
 	}
 
 	// Update the plan with the new region - this changes the overall app region,

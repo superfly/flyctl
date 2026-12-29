@@ -35,3 +35,9 @@ func TestAllowedDockerDaemonMode(t *testing.T) {
 		assert.Equal(t, test.expected, m)
 	}
 }
+
+func TestUsesRecreatableBuilder(t *testing.T) {
+	assert.False(t, (&dockerClientFactory{}).usesRecreatableBuilder())
+	assert.True(t, (&dockerClientFactory{remote: true}).usesRecreatableBuilder())
+	assert.False(t, (&dockerClientFactory{remote: true, usedManagedBuilder: true}).usesRecreatableBuilder())
+}

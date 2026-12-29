@@ -11,9 +11,13 @@ import (
 	"net"
 	"strings"
 	"testing"
+
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"time"
 
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/tracing"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -95,6 +99,7 @@ func TestSessionIOAttachPipesHidesRejectedCommand(t *testing.T) {
 	}
 }
 
+// Ensure forced close still warns that the process may run and records cancellation in the workflow.
 func TestSessionIOForcedCloseIsNotASilentCancel(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := fmt.Errorf("interrupt signal received: %w", context.Canceled) // like signal.NotifyContext
@@ -113,6 +118,9 @@ func TestSessionIOForcedCloseIsNotASilentCancel(t *testing.T) {
 		t.Fatalf("err = %v, want the cancel cause in the message", err)
 	}
 	// It is marked for Sentry instead, which goes by the mark, not the text.
+	if tracing.WorkflowErrorCodeFor(err) != tracing.WorkflowErrorCanceled {
+		t.Fatal("forced close did not retain the cancellation code")
+	}
 	if !flyerr.IsExpected(err) {
 		t.Fatalf("err = %v, want it marked expected", err)
 	}
@@ -131,9 +139,8 @@ func TestSessionIOForcedCloseByDeadlineIsReported(t *testing.T) {
 	}
 }
 
-// The rejection is recognised by the wording x/crypto/ssh uses, so run it
-// against a real server: if that wording changes, this fails instead of the
-// user's command line quietly going back into error reports.
+// Ensure refused exec, shell, and PTY requests retain their distinct operation
+// codes. A refused exec request still omits the user's command.
 func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -152,6 +159,7 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 	}
 	t.Cleanup(func() { listener.Close() })
 
+	pending := make(chan struct{})
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -172,7 +180,11 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			}
 			go func() {
 				for req := range channelRequests {
-					_ = req.Reply(false, nil) // refuse exec
+					if req.Type == "exec" && strings.Contains(string(req.Payload), "wait-for-cancel") {
+						close(pending)
+						continue
+					}
+					_ = req.Reply(false, nil)
 				}
 			}()
 		}
@@ -188,17 +200,83 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 	}
 	t.Cleanup(func() { client.Close() })
 
-	sess, err := client.NewSession()
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name, command string
+		pty           bool
+		code          tracing.WorkflowErrorCode
+	}{
+		{"exec", "private-command secret-argument", false, tracing.WorkflowErrorSSHExecStart},
+		{"shell", "", false, tracing.WorkflowErrorSSHShellStart},
+		{"PTY", "", true, tracing.WorkflowErrorSSHPTYRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, err := client.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = sess.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "open_session")
+			err = (&SessionIO{AllocPTY: tc.pty}).attach(ctx, sess, tc.command)
+			span.End()
+			attrs := recorder.Ended()[0].Attributes()
+			if tc.name == "PTY" {
+				if len(attrs) != 0 {
+					t.Fatalf("unexpected request attributes: %v", attrs)
+				}
+			} else if len(attrs) != 1 || string(attrs[0].Key) != "ssh."+tc.name+".result" || attrs[0].Value.AsString() != "rejected" {
+				t.Fatalf("unexpected %s attributes: %v", tc.name, attrs)
+			}
+			if tracing.WorkflowErrorCodeFor(err) != tc.code {
+				t.Fatalf("wrong workflow code for refused %s: %v", tc.name, err)
+			}
+			if tc.name == "exec" && (!errors.Is(err, ErrExecRejected) || strings.Contains(err.Error(), tc.command)) {
+				t.Fatalf("err = %v, want ErrExecRejected without the command", err)
+			}
+		})
 	}
+	t.Run("cancel pending exec", func(t *testing.T) {
+		sess, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		recorder := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		ctx, span := provider.Tracer("test").Start(t.Context(), "open_session")
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		go func() {
+			select {
+			case <-pending:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		err = (&SessionIO{}).attach(ctx, sess, "wait-for-cancel")
+		span.End()
+		attrs := recorder.Ended()[0].Attributes()
+		if err == nil || len(attrs) != 1 || attrs[0].Key != "ssh.exec.result" || attrs[0].Value.AsString() != "canceled" {
+			t.Fatalf("error=%v attributes=%v", err, attrs)
+		}
+	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+}
 
-	cmd := `sqlite3 /data/app.db "SELECT * FROM users WHERE email = 'someone@example.com'"`
-	err = (&SessionIO{}).attach(ctx, sess, cmd)
-	if !errors.Is(err, ErrExecRejected) || strings.Contains(err.Error(), "sqlite3") {
-		t.Fatalf("err = %v, want ErrExecRejected without the command", err)
+// Ensure channel failures and other command text cannot masquerade as a rejected exec request.
+func TestExecRequestResult(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "accepted"}, {io.EOF, "closed"}, {context.Canceled, "canceled"}, {context.DeadlineExceeded, "deadline"},
+		{errors.New("ssh: command different failed"), "other"}, {errors.New("ssh: command private failed"), "rejected"},
+	} {
+		if got := requestResult(tc.err, "private"); got != tc.want {
+			t.Fatalf("got %q, want %q", got, tc.want)
+		}
 	}
 }

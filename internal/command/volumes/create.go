@@ -128,10 +128,10 @@ func runCreate(ctx context.Context) error {
 			return nil, err
 		}
 
-		return uiexutil.AppOrganization(ctx, app)
+		return tracing.WorkflowStepWithCode(ctx, "lookup_organization", tracing.WorkflowErrorOrganizationLookup, func(ctx context.Context) (*uiex.Organization, error) { return uiexutil.AppOrganization(ctx, app) })
 	})
 
-	if confirm, err := confirmVolumeCreate(ctx, appName); err != nil {
+	if confirm, err := tracing.WorkflowStepWithCode(ctx, "confirm_volume", tracing.WorkflowErrorPrompt, func(ctx context.Context) (bool, error) { return confirmVolumeCreate(ctx, appName) }); err != nil {
 		return err
 	} else if !confirm {
 		return nil
@@ -143,8 +143,8 @@ func runCreate(ctx context.Context) error {
 	}
 
 	var region *fly.Region
-	if region, err = prompt.Region(ctx, !org.PaidPlan, prompt.RegionParams{
-		Message: "",
+	if region, err = tracing.WorkflowStepWithCode(ctx, "select_region", tracing.WorkflowErrorRegionSelection, func(ctx context.Context) (*fly.Region, error) {
+		return prompt.Region(ctx, !org.PaidPlan, prompt.RegionParams{Message: ""})
 	}); err != nil {
 		return err
 	}
@@ -158,14 +158,14 @@ func runCreate(ctx context.Context) error {
 	if flag.IsSpecified(ctx, "fs-type") {
 		s := flag.GetString(ctx, "fs-type")
 		if s != "ext4" && s != "raw" {
-			return fmt.Errorf(`filesystem %q must be either "ext4" or "raw"`, s)
+			return tracing.WithWorkflowErrorCode(fmt.Errorf(`filesystem %q must be either "ext4" or "raw"`, s), tracing.WorkflowErrorVolumeConfiguration)
 		}
 		fsType = &s
 	}
 
 	computeRequirements, err := flag.GetMachineGuest(ctx, nil)
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorVolumeConfiguration)
 	}
 
 	input := fly.CreateVolumeRequest{

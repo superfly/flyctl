@@ -121,7 +121,7 @@ func TestValidateImageInputsSpan(t *testing.T) {
 	ctx = state.WithWorkingDirectory(ctx, t.TempDir())
 	ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
 	ctx, parent := provider.Tracer("test").Start(ctx, "determine_image")
-	_, err := validateImageInputs(ctx, &appconfig.Config{}, &appconfig.Build{})
+	_, err := validateImageInputs(ctx, &appconfig.Config{}, composeSource{})
 	parent.End()
 	require.ErrorContains(t, err, "invalid build args")
 	var validation sdktrace.ReadOnlySpan
@@ -134,4 +134,18 @@ func TestValidateImageInputsSpan(t *testing.T) {
 	assert.Equal(t, parent.SpanContext().SpanID(), validation.Parent().SpanID())
 	assert.Equal(t, codes.Error, validation.Status().Code)
 	assert.NotEmpty(t, validation.Events())
+}
+
+func TestBuildArgOverridesStayLocalToBuild(t *testing.T) {
+	cmd := New()
+	require.NoError(t, cmd.ParseFlags([]string{"--build-arg", "MODE=override", "--build-arg", "EXTRA=temporary"}))
+	ctx := flag.NewContext(t.Context(), cmd.Flags())
+	ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+	ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+	cfg := &appconfig.Config{Build: &appconfig.Build{Args: map[string]string{"MODE": "original"}}}
+
+	opts, err := validateImageInputs(ctx, cfg, composeSource{})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"MODE": "override", "EXTRA": "temporary"}, opts.BuildArgs)
+	assert.Equal(t, map[string]string{"MODE": "original"}, cfg.Build.Args)
 }

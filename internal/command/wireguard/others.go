@@ -95,7 +95,9 @@ func resolveOutputWriter(ctx context.Context, idx int, msg string) (w io.WriteCl
 	}
 }
 
-func generateWgConf(peer *fly.CreatedWireGuardPeer, privkey string, w io.Writer) {
+// generateWgConf writes a WireGuard client configuration for the peer.
+// presharedKey is empty for a peer without one.
+func generateWgConf(peer *fly.CreatedWireGuardPeer, privkey, presharedKey string, w io.Writer) {
 	templateStr := `
 [Interface]
 PrivateKey = {{.Meta.Privkey}}
@@ -104,6 +106,9 @@ DNS = {{.Meta.DNS}}
 
 [Peer]
 PublicKey = {{.Peer.Pubkey}}
+{{- if .Meta.PresharedKey}}
+PresharedKey = {{.Meta.PresharedKey}}
+{{- end}}
 AllowedIPs = {{.Meta.AllowedIPs}}
 Endpoint = {{.Peer.Endpointip}}:51820
 PersistentKeepalive = 15
@@ -112,9 +117,10 @@ PersistentKeepalive = 15
 	data := struct {
 		Peer *fly.CreatedWireGuardPeer
 		Meta struct {
-			Privkey    string
-			AllowedIPs string
-			DNS        string
+			Privkey      string
+			PresharedKey string
+			AllowedIPs   string
+			DNS          string
 		}
 	}{
 		Peer: peer,
@@ -132,6 +138,7 @@ PersistentKeepalive = 15
 
 	data.Meta.DNS = addr.String()
 	data.Meta.Privkey = privkey
+	data.Meta.PresharedKey = presharedKey
 
 	tmpl := template.Must(template.New("name").Parse(templateStr))
 	tmpl.Execute(w, &data)

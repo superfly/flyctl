@@ -1,0 +1,2 @@
+# Embedded in flyctl and run in a sprite, where a CRLF would break it.
+internal/command/sprites/push_large.sh text eol=lf

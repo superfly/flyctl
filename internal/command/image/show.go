@@ -193,7 +193,7 @@ func showMachineImage(ctx context.Context, app *flaps.App) error {
 	}
 
 	var rows [][]string
-	var objs []map[string]string
+	objs := []map[string]string{} // non-nil, so --json prints [] when there are no Machines
 
 	for _, machine := range machines {
 		image := machine.ImageRef

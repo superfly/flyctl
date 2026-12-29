@@ -25,7 +25,7 @@ func TestDestroyStateAndForce(t *testing.T) {
 		state          string
 		force, allowed bool
 	}{
-		{"stopped", false, true}, {"suspended", false, true},
+		{"stopped", false, true}, {"suspended", false, true}, {"archived", false, true},
 		{"started", false, false}, {"started", true, true},
 		{"created", false, false}, {"created", true, true},
 		{"destroyed", false, false}, {"destroyed", true, false},

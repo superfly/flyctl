@@ -190,7 +190,7 @@ func (md *machineDeployment) createTestMachine(ctx context.Context, svc *appconf
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to create test machines")
 
-		return nil, fmt.Errorf("error creating a test machine: %w", err)
+		return nil, fmt.Errorf("error creating a test machine: %w", withMachineLimitAdvice(err, testMachineLimitHint))
 	}
 
 	sl.Logf("Created test machine %s", md.colorize.Bold(testMachine.ID))
@@ -224,6 +224,7 @@ func (md *machineDeployment) launchInputForTestMachine(svc *appconfig.ServiceMac
 	}
 
 	return &fly.LaunchMachineInput{
+		ImagePins:         md.imagePins(mConfig),
 		Config:            mConfig,
 		Region:            origMachineRaw.Region,
 		MinSecretsVersion: minvers,

@@ -35,15 +35,24 @@ const staleSpriteAge = 30 * time.Minute
 //
 // The test env passes its token in FLY_ACCESS_TOKEN, so every command also
 // exchanges it for a Sprites API token and revokes that when it exits.
+//
+// The org decides which kind of sprite it gets. With
+// FLY_PREFLIGHT_TEST_SPRITES_2=true the test fails unless it got a Sprites 2
+// one, so that an org or token set up wrong can't pass for coverage of it.
 func TestSprites(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip("sprites have no VM size to vary")
 	}
 
+	wantSprites2 := os.Getenv("FLY_PREFLIGHT_TEST_SPRITES_2") == "true"
+
 	// Sprites commands mint their API token from a macaroon. A user token
 	// (fo1_) can't do that, so the test can't run with one.
 	if len(tokens.Parse(os.Getenv("FLY_PREFLIGHT_TEST_ACCESS_TOKEN")).GetMacaroonTokens()) == 0 {
+		if wantSprites2 {
+			t.Fatal("sprites commands need a macaroon token, and FLY_PREFLIGHT_TEST_ACCESS_TOKEN has none")
+		}
 		t.Skip("sprites commands need a macaroon token, and FLY_PREFLIGHT_TEST_ACCESS_TOKEN has none")
 	}
 
@@ -75,12 +84,20 @@ func TestSprites(t *testing.T) {
 		assert.Equal(t, name, list.Sprites[0].Name)
 
 		var info struct {
-			Name string `json:"name"`
-			URL  string `json:"url"`
+			Name      string          `json:"name"`
+			URL       string          `json:"url"`
+			Discovery json.RawMessage `json:"discovery"`
 		}
-		f.Fly("sprites info %s -o %s --json", name, org).StdOutJSON(&info)
+		res := f.Fly("sprites info %s -o %s --json", name, org)
+		res.StdOutJSON(&info)
 		assert.Equal(t, name, info.Name)
 		assert.NotEmpty(t, info.URL)
+
+		// Only Sprites 2 has discovery.
+		f.Logf("testing a Sprites 2 sprite: %t", info.Discovery != nil)
+		if wantSprites2 {
+			require.NotNil(t, info.Discovery, "%s did not create a Sprites 2 sprite, or its discovery could not be read: %s", org, res.StdErrString())
+		}
 	})
 
 	t.Run("exec relays output and exit status", func(t *testing.T) {
@@ -126,6 +143,40 @@ func TestSprites(t *testing.T) {
 		assert.True(t, bytes.Equal(data, got), "the pulled copy differs")
 	})
 
+	// On Sprites 2 this is over the most the file API takes in one write, so it
+	// goes up in parts that are joined in the sprite.
+	t.Run("large file push", func(t *testing.T) {
+		f := f.WithTest(t)
+
+		// The org decides which kind of sprite it gets, so say which one this
+		// covered. Only Sprites 2 has discovery.
+		var info struct {
+			Discovery json.RawMessage `json:"discovery"`
+		}
+		f.Fly("sprites info %s -o %s --json", name, org).StdOutJSON(&info)
+		f.Logf("pushing to a Sprites 2 sprite: %t", info.Discovery != nil)
+
+		data := make([]byte, 40<<20+1)
+		_, err := rand.Read(data)
+		require.NoError(t, err)
+
+		sum := sha256.Sum256(data)
+		local := filepath.Join(f.WorkDir(), "large.bin")
+		require.NoError(t, os.WriteFile(local, data, 0o755))
+
+		f.Fly(`sprites exec %s -- sh -c "mkdir /tmp/large && echo old > /tmp/large/file"`, target)
+		f.Fly("sprites file push %s %s /tmp/large/file", target, local)
+
+		res := f.Fly("sprites exec %s -- sha256sum /tmp/large/file", target)
+		assert.Equal(t, hex.EncodeToString(sum[:]), strings.Fields(res.StdOutString())[0], "the sprite's copy differs")
+
+		res = f.Fly("sprites exec %s -- stat -c %%a /tmp/large/file", target)
+		assert.Equal(t, "755", strings.TrimSpace(res.StdOutString()))
+
+		res = f.Fly("sprites exec %s -- ls -A /tmp/large", target)
+		assert.Equal(t, "file", strings.TrimSpace(res.StdOutString()), "the push left parts behind")
+	})
+
 	t.Run("checkpoint and restore", func(t *testing.T) {
 		f := f.WithTest(t)
 		f.Fly(`sprites exec %s -- sh -c "echo before > /home/sprite/marker"`, target)
@@ -154,11 +205,13 @@ func TestSprites(t *testing.T) {
 		var destroyed struct {
 			Destroyed bool `json:"destroyed"`
 		}
-		f.Fly("sprites destroy %s -o %s --yes --json", name, org).StdOutJSON(&destroyed)
+		// Sprites 2 deletes in the background, so wait for it to finish.
+		f.Fly("sprites destroy %s -o %s --yes --wait --json", name, org).StdOutJSON(&destroyed)
 		assert.True(t, destroyed.Destroyed)
 
 		res := f.FlyAllowExitFailure("sprites info %s -o %s", name, org)
 		assert.NotEqual(t, 0, res.ExitCode(), "the sprite is still there after destroy")
+		assert.Contains(t, res.StdErrString(), "sprite not found")
 	})
 }
 

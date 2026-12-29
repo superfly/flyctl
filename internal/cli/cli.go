@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"os"
 	"regexp"
 	"runtime/debug"
@@ -18,6 +19,7 @@ import (
 	"github.com/kr/text"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	clientsignals "github.com/superfly/client-signals/go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -25,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/task"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/term"
@@ -37,6 +40,7 @@ import (
 
 	term2 "github.com/superfly/flyctl/terminal"
 
+	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/command/root"
 	tracecmd "github.com/superfly/flyctl/internal/command/trace"
 )
@@ -45,6 +49,10 @@ import (
 // exit code the application should exit with.
 func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	setNeverPromptFromEnv(io)
+	tagsFor := runTagsFor(io)
+	sentry.SetRunTags(func() map[string]string {
+		return tagsFor(clientsignals.DetectOnce())
+	})
 	ctx = iostreams.NewContext(ctx, io)
 
 	err := logger.InitLogFile()
@@ -83,6 +91,7 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 		}
 	}
 
+	args = normalizeLaunchDB(cmd, args)
 	cmd.SetArgs(args)
 	cmd.SilenceErrors = true
 
@@ -123,7 +132,7 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	case errors.Is(err, context.DeadlineExceeded):
 		printError(io, cs, cmd, err)
 
-		return 126
+		return flyerr.ExitCodeDeadlineExceeded
 	case isUnchangedError(err):
 		// This means the deployment was a noop, which is noteworthy but not something we should
 		// fail CI on. Print a warning and exit 0. Remove this once we're fully on Machines!
@@ -142,6 +151,54 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	}
 }
 
+// A bare --db means the default database, so pflag only accepts an explicit
+// value with "=". Join an adjacent database type before pflag loses its position.
+func normalizeLaunchDB(rootCmd *cobra.Command, args []string) []string {
+	if !slices.Contains(args, "--db") {
+		return args
+	}
+	cmd, _, err := rootCmd.Find(args)
+	if err != nil || cmd.Parent() != rootCmd || cmd.Name() != "launch" {
+		return args
+	}
+
+	flags := pflag.NewFlagSet("launch", pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.AddFlagSet(cmd.Flags())
+
+	var out []string
+	start := 0
+	for i, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg != "--db" || i+1 == len(args) {
+			continue
+		}
+		db, _ := plan.NormalizeDBFlag(args[i+1])
+		if db != "mpg" && db != "upg" {
+			continue
+		}
+		// Check the prefix without setting any flags. In `--name --db mpg`,
+		// for example, --db is the value of --name.
+		if err := flags.ParseAll(args[start:i], func(*pflag.Flag, string) error { return nil }); err != nil {
+			return args
+		}
+		// The first pair must follow the launch command itself.
+		if start == 0 && !slices.Equal(flags.Args(), []string{"launch"}) {
+			return args
+		}
+		out = append(out, args[start:i]...)
+		out = append(out, "--db="+args[i+1])
+		start = i + 2
+	}
+	if start == 0 {
+		return args
+	}
+
+	return append(out, args[start:]...)
+}
+
 // commandOutcome says how a command ended for its stats. A command that
 // relays another process's exit status worked, whatever that status was.
 func commandOutcome(err error) metrics.Outcome {
@@ -157,15 +214,6 @@ func commandOutcome(err error) metrics.Outcome {
 		return metrics.OutcomeInterrupted
 	default:
 		return metrics.OutcomeError
-	}
-}
-
-// setNeverPromptFromEnv turns prompts off when FLY_NO_PROMPT is truthy, for
-// callers such as coding agents that run flyctl under a pseudo-terminal that
-// nobody answers.
-func setNeverPromptFromEnv(io *iostreams.IOStreams) {
-	if env.IsTruthy("FLY_NO_PROMPT") {
-		io.SetNeverPrompt(true)
 	}
 }
 
@@ -225,6 +273,15 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
+	// nonInteractiveSuggestion already explains the agent case, and an error
+	// with its own suggestion explains itself: its generic "pass a flag or
+	// --yes" advice wouldn't fit. fly status --watch names the agent marker
+	// and FLY_NO_PROMPT=0 in its suggestion.
+	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" && flyerr.GetErrorSuggestion(err) == "" {
+		fmt.Fprintln(io.ErrOut, wrapKeepingCode(note, 80))
+		fmt.Fprintln(io.ErrOut)
+	}
+
 	if docURL := flyerr.GetErrorDocUrl(err); docURL != "" {
 		fmt.Fprintln(io.ErrOut, "View more information at ", docURL)
 		fmt.Fprintln(io.ErrOut)
@@ -253,8 +310,37 @@ func nonInteractiveSuggestion(cmd *cobra.Command, err error) string {
 		help = cmd.CommandPath() + " --help"
 	}
 
-	return wrapKeepingCode(fmt.Sprintf("This command needed an answer to a prompt, but it isn't running in a terminal or FLY_NO_PROMPT is set. "+
-		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", help), 80)
+	msg := fmt.Sprintf("This command needed an answer to a prompt, but %s. "+
+		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", promptsOffReason(), help)
+	if optOut := agentPromptOptOut(); optOut != "" {
+		msg += " " + optOut
+	}
+
+	return wrapKeepingCode(msg, 80)
+}
+
+// notInteractivePhrases are how commands that check for a terminal themselves,
+// rather than through internal/prompt, say they needed one.
+var notInteractivePhrases = []string{
+	"when not running interactively",
+	"for non-interactive sessions",
+}
+
+// isPromptError reports whether err came from a prompt that couldn't be shown,
+// or from a command that needed a terminal.
+func isPromptError(err error) bool {
+	if prompt.IsNonInteractive(err) {
+		return true
+	}
+
+	msg := err.Error()
+	for _, phrase := range notInteractivePhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func printGHAErrorAnnotation(cmd *cobra.Command, err error) {

@@ -35,3 +35,24 @@ func TestNewClusterInputConsulURL(t *testing.T) {
 	input := newClusterInput(ctx, &uiex.Organization{Slug: "my-org"}, &fly.Region{Code: "iad"}, &ClusterParams{})
 	require.Equal(t, "https://consul.example", input.ConsulURL)
 }
+
+func TestNewClusterInputAutostart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "default", want: false},
+		{name: "enabled", args: []string{"--autostart"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newCreate()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			ctx := flag.NewContext(t.Context(), cmd.Flags())
+
+			params := &ClusterParams{Autostart: flag.GetBool(ctx, "autostart")}
+			input := newClusterInput(ctx, &uiex.Organization{Slug: "my-org"}, &fly.Region{Code: "iad"}, params)
+			require.Equal(t, tc.want, input.Autostart)
+		})
+	}
+}

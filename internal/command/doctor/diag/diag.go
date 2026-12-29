@@ -8,13 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 
+	dockerclient "github.com/moby/moby/client"
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/buildinfo"
@@ -205,24 +206,25 @@ func fetchConfigYaml(ctx context.Context, z *zip.Writer) error {
 }
 
 func fetchAgentLogs(ctx context.Context, z *zip.Writer) error {
-	logs, err := filepath.Glob(fmt.Sprintf("%s/.fly/agent-logs/*.log", os.Getenv("HOME")))
+	dir := os.DirFS(filepath.Join(state.ConfigDirectory(ctx), "agent-logs"))
+	logs, err := fs.Glob(dir, "*.log")
 	if err != nil {
 		// swallow this error, agent logs are best-effort
 		return nil
 	}
 
 	for _, logfile := range logs {
-		f, err := os.Open(logfile)
+		f, err := dir.Open(logfile)
 		if err != nil {
 			continue
 		}
 
 		// Older agents logged set-token str with legacy user
 		// tokens in full, so logs still on disk may hold them.
-		filtered := grepv(f, []string{"private", "password" /* who knows, whatever */, "set-token str"})
+		filtered := grepv(f, []string{"private", "password", "set-token str"})
 		f.Close()
 
-		cp(z, "agent/"+path.Base(logfile), filtered)
+		cp(z, "agent/"+logfile, filtered)
 	}
 
 	return nil
@@ -245,7 +247,7 @@ func fetchLocalDiag(ctx context.Context, z *zip.Writer) error {
 
 	client, err := imgsrc.NewLocalDockerClient()
 	if err == nil {
-		_, err = client.Ping(ctx)
+		_, err = client.Ping(ctx, dockerclient.PingOptions{NegotiateAPIVersion: true})
 	}
 	if err == nil {
 		diags["docker"] = "present"

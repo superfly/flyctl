@@ -16,11 +16,13 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/command/mpg"
+	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
-	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
@@ -54,7 +56,18 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	planStep := plan.GetPlanStep(ctx)
+	if planStep == "" && !noCreateApp(ctx) && state.willCreateManagedPostgresCluster(planStep) {
+		if err := state.checkManagedPostgresCreation(ctx, org); err != nil {
+			return err
+		}
+	}
+
 	createdAppName := ""
+	if planStep == "" || planStep == "generate" {
+		if err = state.satisfyScannerBeforeLaunch(ctx); err != nil {
+			return err
+		}
+	}
 
 	if !noCreateApp(ctx) && (planStep == "" || planStep == "create") {
 		app, err := state.createApp(ctx)
@@ -64,7 +77,7 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		createdAppName = app.Name
 
 		colorize := io.ColorScheme()
-		fmt.Fprintf(io.Out, "%s\n\n", colorize.Green(fmt.Sprintf("Created app '%s' in organization '%s'", app.Name, app.Organization.Slug)))
+		fmt.Fprintf(io.Out, "%s\n\n", colorize.Green(fmt.Sprintf("Created app '%s' in organization '%s'", app.Name, org.Slug)))
 		fmt.Fprintf(io.Out, "Admin URL: %s\n", colorize.Purple(fmt.Sprintf("https://fly.io/apps/%s", app.Name)))
 		fmt.Fprintf(io.Out, "Hostname: %s\n", colorize.Purple(fmt.Sprintf("%s.fly.dev", app.Name)))
 
@@ -109,6 +122,11 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	defer func() {
 		if dbErr != nil && err != nil && !errors.Is(err, dbErr) {
 			err = errors.Join(err, dbErr)
+			// The CLI prints only the first suggestion in an error chain.
+			// Even an empty suggestion on the later error can hide this one.
+			if hint := flyerr.GetErrorSuggestion(dbErr); hint != "" && hint != flyerr.GetErrorSuggestion(err) {
+				err = fmt.Errorf("%w\n%s", err, hint)
+			}
 		}
 	}()
 
@@ -182,23 +200,17 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		}
 	}
 
-	// Finally write application configuration to fly.toml
-	configDir, configFile := filepath.Split(state.configPath)
-	configFileOverride := flag.GetString(ctx, flagnames.AppConfigFilePath)
-	if configFileOverride != "" {
-		configFile = configFileOverride
+	// Apply the target after scanning. A saved target counts as a build
+	// strategy and would skip Dockerfile detection on a manifest rescan.
+	if build := state.appConfig.Build; build != nil && flag.IsSpecified(ctx, "build-target") {
+		// Framework callbacks can use or create a Dockerfile without listing it in the scan.
+		implicit := len(state.appConfig.BuildStrategies()) == 0 && imgsrc.ResolveDockerfile(state.workingDir) != ""
+		if implicit || build.Dockerfile != "" || build.DockerBuildTarget != "" {
+			build.DockerBuildTarget = flag.GetString(ctx, "build-target")
+		}
 	}
 
-	// Resolve config format flags if applicable
-	if flag.GetBool(ctx, "json") {
-		configFile = strings.TrimSuffix(configFile, filepath.Ext(configFile)) + ".json"
-	} else if flag.GetBool(ctx, "yaml") {
-		configFile = strings.TrimSuffix(configFile, filepath.Ext(configFile)) + ".yaml"
-	}
-
-	configPath := filepath.Join(configDir, configFile)
-	state.appConfig.SetConfigFilePath(configPath)
-	if err := state.appConfig.WriteToDisk(ctx, configPath); err != nil {
+	if err := state.writeConfig(ctx); err != nil {
 		return err
 	}
 
@@ -221,7 +233,12 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	if dbErr != nil {
-		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` doesn't provision anything: add what failed with the command above, then run %s, or run it now to deploy without it", state.Plan.AppName, dbErr, deployHint(state.workingDir, configPath))
+		hint := "Run " + deployHint(state.workingDir, state.configPath)
+		if state.sourceInfo != nil && state.sourceInfo.DeployFromWorkspaceRoot {
+			hint = state.workspaceDeployHint()
+		}
+
+		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before deploying, or deploy now without them.\n%s", state.Plan.AppName, dbErr, hint)
 	}
 
 	if state.sourceInfo != nil {
@@ -232,6 +249,8 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		if err := state.firstDeploy(ctx); err != nil {
 			return err
 		}
+	} else {
+		warnUnsavedBuildFlags(ctx)
 	}
 
 	return nil
@@ -244,6 +263,14 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 
 	io := iostreams.FromContext(ctx)
 	if !io.IsInteractive() || flag.GetYes(ctx) {
+		// Nobody is asked, so at least say what this costs. Scripts and
+		// coding agents see this.
+		notice := state.managedPostgresCreationNotice() + " Creating it without asking."
+		if planStep == "" && !explicitlyManagedPostgres(ctx) {
+			notice += " Pass --no-db to launch without a database, or --db=upg for Unmanaged Postgres instead."
+		}
+		fmt.Fprintln(io.ErrOut, notice)
+
 		return nil
 	}
 
@@ -276,21 +303,38 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 	return errors.New("launch canceled")
 }
 
+// explicitlyManagedPostgres reports whether --db asked for Managed Postgres by
+// name, so there's no point suggesting how to avoid it.
+func explicitlyManagedPostgres(ctx context.Context) bool {
+	switch flag.GetString(ctx, "db") {
+	case "mpg", "managed":
+		return true
+	}
+
+	return false
+}
+
 func (state *launchState) launchWithoutManagedPostgresCluster() {
 	state.Plan.Postgres.ManagedPostgres = nil
 }
 
 func (state *launchState) managedPostgresCreationPrompt() string {
+	return state.managedPostgresCreationNotice() + " How would you like to proceed?"
+}
+
+// managedPostgresCreationNotice says which Managed Postgres cluster the launch
+// will create and what it costs.
+func (state *launchState) managedPostgresCreationNotice() string {
 	pgPlan := state.Plan.Postgres.ManagedPostgres
 	dbName := pgPlan.GetDbName(state.Plan)
 	region := pgPlan.GetRegion(state.Plan)
 
 	if planDetails, ok := mpg.MPGPlans[pgPlan.Plan]; ok {
-		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource. How would you like to proceed?",
+		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource.",
 			dbName, planDetails.Name, planDetails.PricePerMo, region)
 	}
 
-	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource. How would you like to proceed?",
+	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource.",
 		dbName, pgPlan.Plan, region)
 }
 
@@ -372,11 +416,6 @@ func (state *launchState) updateComputeFromDeprecatedGuestFields(ctx context.Con
 	return nil
 }
 
-// isComputeValid checks if a compute configuration is valid and can be safely modified
-func isComputeValid(c *appconfig.Compute) bool {
-	return c != nil && c.MachineGuest != nil
-}
-
 // memoryEquals reports whether a fly.toml `memory` value is mb megabytes.
 func memoryEquals(memory string, mb int) bool {
 	parsed, err := helpers.ParseSize(memory, units.RAMInBytes, units.MiB)
@@ -400,43 +439,14 @@ func (state *launchState) updateConfig(ctx context.Context) {
 	}
 
 	appConfig.Compute = plan.Compute
+	state.applyPlanCompute(appConfig)
 
 	if plan.HttpServicePort != 0 {
-		autostop := fly.MachineAutostopStop
-		autostopFlag := flag.GetString(ctx, "auto-stop")
-
-		if autostopFlag == "off" {
-			autostop = fly.MachineAutostopOff
-		} else if autostopFlag == "suspend" {
-			autostop = fly.MachineAutostopSuspend
-
-			// if any compute has a GPU or more than 2GB of memory, set autostop to stop
-			for _, compute := range appConfig.Compute {
-				if !isComputeValid(compute) {
-					continue
-				}
-				if compute.GPUKind != "" {
-					autostop = fly.MachineAutostopStop
-
-					break
-				}
-
-				if compute.Memory != "" {
-					mb, err := helpers.ParseSize(compute.Memory, units.RAMInBytes, units.MiB)
-					if err != nil || mb >= 2048 {
-						autostop = fly.MachineAutostopStop
-
-						break
-					}
-				}
-			}
-		}
-
 		if appConfig.HTTPService == nil {
 			appConfig.HTTPService = &appconfig.HTTPService{
 				ForceHTTPS:         true,
 				AutoStartMachines:  new(true),
-				AutoStopMachines:   new(autostop),
+				AutoStopMachines:   new(launchAutoStop(ctx, appConfig)),
 				MinMachinesRunning: new(0),
 				Processes:          []string{"app"},
 			}
@@ -445,42 +455,108 @@ func (state *launchState) updateConfig(ctx context.Context) {
 	} else {
 		appConfig.HTTPService = nil
 	}
+}
 
-	// Apply plan-level compute overrides to all compute configurations
-	// Only set fields that haven't already been set (defensive against updateComputeFromDeprecatedGuestFields)
-	if plan.CPUKind != "" {
-		for i := range appConfig.Compute {
-			if isComputeValid(appConfig.Compute[i]) && appConfig.Compute[i].CPUKind == "" {
-				appConfig.Compute[i].CPUKind = plan.CPUKind
-			}
-		}
-	}
-
-	if plan.CPUs != 0 {
-		for i := range appConfig.Compute {
-			if isComputeValid(appConfig.Compute[i]) && appConfig.Compute[i].CPUs == 0 {
-				appConfig.Compute[i].CPUs = plan.CPUs
-			}
-		}
-	}
-
-	if plan.MemoryMB != 0 {
-		// The plan's memory describes the default process group, so it is
-		// the final word for that group's compute: a vm_memory edited in a
-		// manifest replaces the `memory` the compute came with. Other
-		// computes only take it when they have no memory of their own.
-		//
-		// It is written as `memory` alone. A memory_mb next to it would win
-		// over `memory`, so a later edit of `memory` would do nothing.
-		defaultCompute := appConfig.ComputeForGroup(appConfig.DefaultProcessName())
-		for _, compute := range appConfig.Compute {
-			if !isComputeValid(compute) || compute.MemoryMB != 0 {
+func launchAutoStop(ctx context.Context, cfg *appconfig.Config) fly.MachineAutostop {
+	switch flag.GetString(ctx, "auto-stop") {
+	case "off":
+		return fly.MachineAutostopOff
+	case "suspend":
+		// Prefer stop if any VM has a GPU or more than 2 GiB of memory.
+		for _, compute := range cfg.Compute {
+			if compute == nil {
 				continue
 			}
-			if compute.Memory == "" || (compute == defaultCompute && !memoryEquals(compute.Memory, plan.MemoryMB)) {
-				compute.Memory = memoryString(plan.MemoryMB)
+			guest, err := cfg.GuestForCompute(compute)
+			if err != nil || guest.GPUKind != "" || guest.GPUs > 0 || guest.MemoryMB > 2048 {
+				return fly.MachineAutostopStop
 			}
 		}
+
+		return fly.MachineAutostopSuspend
+	default:
+		return fly.MachineAutostopStop
+	}
+}
+
+// The plan describes the default group. A size preset already supplies CPU
+// and memory defaults. Writing them back as overrides would pin those values
+// even after the user changes size.
+func (state *launchState) applyPlanCompute(cfg *appconfig.Config) {
+	p := state.Plan
+	defaultCompute := cfg.ComputeForGroup("")
+	updateExistingMemory(defaultCompute, state.originalCompute, p.MemoryMB)
+
+	for _, compute := range cfg.Compute {
+		if compute == nil {
+			continue
+		}
+		preset := fly.MachinePresets[compute.Size]
+		if preset != nil && compute != defaultCompute {
+			continue
+		}
+		if preset == nil && compute.MachineGuest == nil {
+			continue
+		}
+
+		setKind := p.CPUKind != "" && (preset == nil || p.CPUKind != preset.CPUKind)
+		setCPUs := p.CPUs != 0 && (preset == nil || p.CPUs != preset.CPUs)
+		if (setKind || setCPUs) && compute.MachineGuest == nil {
+			compute.MachineGuest = &fly.MachineGuest{}
+		}
+		if setKind && compute.CPUKind == "" {
+			compute.CPUKind = p.CPUKind
+		}
+		if setCPUs && compute.CPUs == 0 {
+			compute.CPUs = p.CPUs
+		}
+
+		mb := p.MemoryMB
+		if compute != defaultCompute && state.otherGroupMemoryMB != nil {
+			mb = *state.otherGroupMemoryMB
+		}
+		if mb == 0 || compute.Memory != "" || explicitMemoryMB(compute) != 0 {
+			continue
+		}
+		if preset != nil && mb == preset.MemoryMB {
+			continue
+		}
+		compute.Memory = memoryString(mb)
+	}
+}
+
+func explicitMemoryMB(c *appconfig.Compute) int {
+	if c == nil || c.MachineGuest == nil {
+		return 0
+	}
+	return c.MemoryMB
+}
+
+func memoryEdited(c, original *appconfig.Compute) bool {
+	return c != nil && original != nil &&
+		(c.Memory != original.Memory || explicitMemoryMB(c) != explicitMemoryMB(original))
+}
+
+// Apply vm_memory even when memory is the only field in [[vm]].
+// Leave explicit edits to the compute's own memory keys alone.
+func updateExistingMemory(c, original *appconfig.Compute, mb int) {
+	if c == nil || c.Memory == "" || mb == 0 {
+		return
+	}
+	if memoryEdited(c, original) {
+		return
+	}
+
+	// Older launch configs also have memory_mb, which wins on deploy.
+	// Keep both keys unless the plan changes the effective memory.
+	if explicitMemoryMB(c) != 0 {
+		if c.MemoryMB == mb {
+			return
+		}
+		c.MemoryMB = 0
+	}
+	if !memoryEquals(c.Memory, mb) {
+		c.Memory = memoryString(mb)
 	}
 }
 
@@ -507,6 +583,13 @@ func findFreeAppName(ctx context.Context, prefix string) (string, bool) {
 	return "", false
 }
 
+func (state *launchState) appNameSource() string {
+	if state.PlanSource != nil && state.PlanSource.appNameSource != "" {
+		return state.PlanSource.appNameSource
+	}
+	return "launch plan"
+}
+
 // createApp creates the fly.io app for the plan
 func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 	org, err := state.orgCompact(ctx)
@@ -514,15 +597,46 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 		return nil, err
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{
+	appCtx := requestauth.WithOrganizations(ctx, org.InternalNumericID)
+	// A 502 or 503 can hide a successful create. Replaying the POST
+	// could turn our own success into a name conflict.
+	createCtx := fly.WithoutHTTPRetries(appCtx)
+	app, err := flapsutil.CreateApp(createCtx, flaps.CreateAppRequest{
 		Name: state.Plan.AppName,
 		Org:  org.Slug,
-	})
+	}, state.appNameSource())
 	if flaps.IsNameTakenError(err) && appNameIsDerived(state.PlanSource) {
+		// A fast name check can miss an app we can deploy to. Give it the
+		// normal replication wait before creating a second app.
+		if state.tentativeAppName {
+			_, lookupErr := flapsutil.ClientFromContext(ctx).GetApp(ctx, state.Plan.AppName)
+			switch {
+			case lookupErr == nil:
+				if err := confirmNewApp(ctx, state.Plan.AppName); err != nil {
+					return nil, err
+				}
+			case errors.Is(lookupErr, flaps.ErrFlapsNotFound):
+				// We still can't tell whether the app is ours. Only create
+				// a different app if the user explicitly asks for one.
+				err = flyerr.WithSuggestion(err, "App names are unique across Fly.io. To create a new app, pass --generate-name or choose another name with --name.")
+				if !iostreams.FromContext(ctx).IsInteractive() || env.IsCI() {
+					return nil, err
+				}
+				confirmed, promptErr := prompt.Confirmf(ctx, "The name %q is taken, but we couldn't find the app. Create a new app with a generated name?", state.Plan.AppName)
+				if promptErr != nil {
+					return nil, promptErr
+				}
+				if !confirmed {
+					return nil, err
+				}
+			case !flapsutil.IsAuthorizationError(lookupErr):
+				return nil, lookupErr
+			}
+		}
+
 		// The name came from the directory, not from the user, and app names
 		// are global: pick a free one instead of failing the launch.
-		if name, ok := findFreeAppName(ctx, state.Plan.AppName); ok {
+		if name, ok := findFreeAppName(flaps.WithAppNameCheck(ctx), state.Plan.AppName); ok {
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
 				"App name %q is already taken, so this app is called %q instead. Use --name to choose one.\n",
 				state.Plan.AppName, name)
@@ -536,14 +650,14 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 			state.appConfig.AppName = name
 			state.PlanSource.appNameSource = "generated"
 
-			app, err = flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{Name: name, Org: org.Slug})
+			app, err = flapsutil.CreateApp(createCtx, flaps.CreateAppRequest{Name: name, Org: org.Slug}, state.appNameSource())
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name); err != nil {
+	if err := flapsutil.WaitForApp(appCtx, app.Name); err != nil {
 		return nil, err
 	}
 
@@ -584,7 +698,7 @@ func deployHint(workingDir, configPath string) string {
 		if err != nil {
 			rel = config
 		}
-		hint += " with -c " + rel
+		hint += configHint(rel)
 	}
 
 	return hint

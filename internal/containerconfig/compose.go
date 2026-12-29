@@ -4,12 +4,16 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
-	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/mattn/go-shellwords"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/projectfile"
+	"github.com/superfly/flyctl/terminal"
 	"gopkg.in/yaml.v3"
 )
 
@@ -17,9 +21,9 @@ import (
 type ComposeService struct {
 	Image       string              `yaml:"image"`
 	Build       any                 `yaml:"build"`
-	Environment map[string]string   `yaml:"environment"`
-	Volumes     []string            `yaml:"volumes"`
-	Ports       []string            `yaml:"ports"`
+	Environment ComposeEnvironment  `yaml:"environment"`
+	Volumes     []ComposeVolume     `yaml:"volumes"`
+	Ports       []any               `yaml:"ports"`
 	Command     any                 `yaml:"command"`
 	Entrypoint  any                 `yaml:"entrypoint"`
 	WorkingDir  string              `yaml:"working_dir"`
@@ -31,6 +35,85 @@ type ComposeService struct {
 	DependsOn   any                 `yaml:"depends_on"`
 	Healthcheck *ComposeHealthcheck `yaml:"healthcheck"`
 	Extra       map[string]any      `yaml:",inline"`
+}
+
+// ComposeEnvironment holds a service's environment, written either as a
+// mapping or as a list of KEY=VALUE entries.
+type ComposeEnvironment map[string]string
+
+func (e *ComposeEnvironment) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.MappingNode:
+		var env map[string]string
+		if err := value.Decode(&env); err != nil {
+			return err
+		}
+		*e = env
+	case yaml.SequenceNode:
+		env := make(ComposeEnvironment, len(value.Content))
+		for _, item := range value.Content {
+			if item.Kind == yaml.AliasNode {
+				item = item.Alias
+			}
+			if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d: environment entries must be KEY or KEY=VALUE strings", item.Line)
+			}
+			// A bare KEY is left empty, like KEY: with no value in the mapping form.
+			key, val, _ := strings.Cut(item.Value, "=")
+			if key == "" {
+				return fmt.Errorf("line %d: environment variable name cannot be empty", item.Line)
+			}
+			env[key] = val
+		}
+		*e = env
+	default:
+		return fmt.Errorf("line %d: environment must be a mapping or a list of KEY=VALUE strings", value.Line)
+	}
+
+	return nil
+}
+
+// ComposeVolume holds a service's volume entry, written either as a
+// [HOST:]CONTAINER[:ro|:rw] string or as a mapping.
+type ComposeVolume struct {
+	Type   string `yaml:"type"`
+	Source string `yaml:"source"`
+	Target string `yaml:"target"`
+	short  string
+}
+
+func (v *ComposeVolume) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.MappingNode {
+		type mapping ComposeVolume
+		if err := value.Decode((*mapping)(v)); err != nil {
+			return err
+		}
+		if v.Type == "" || v.Target == "" {
+			return fmt.Errorf("line %d: volume mappings must have a type and a target", value.Line)
+		}
+
+		return nil
+	}
+
+	if err := value.Decode(&v.short); err != nil {
+		return err
+	}
+	v.Type = "volume"
+	v.Source, v.Target, _ = parseVolume(v.short)
+	// Compose treats a leading dot as a path even without a separator.
+	if strings.HasPrefix(v.Source, ".") || strings.ContainsAny(v.Source, `/\`) {
+		v.Type = "bind"
+	}
+
+	return nil
+}
+
+func (v ComposeVolume) String() string {
+	if v.short != "" {
+		return v.short
+	}
+
+	return v.Source + ":" + v.Target
 }
 
 // ComposeDependency represents a service dependency with conditions
@@ -59,6 +142,7 @@ type ComposeHealthcheck struct {
 	Timeout     string `yaml:"timeout"`
 	Retries     int    `yaml:"retries"`
 	StartPeriod string `yaml:"start_period"`
+	Disable     any    `yaml:"disable"`
 }
 
 // ComposeFile represents a Docker Compose file structure
@@ -71,9 +155,9 @@ type ComposeFile struct {
 	Secrets  map[string]any            `yaml:"secrets"`
 }
 
-// parseComposeFile reads and parses a Docker Compose YAML file
-func parseComposeFile(composePath string) (*ComposeFile, error) {
-	data, err := os.ReadFile(composePath)
+// ReadComposeFile reads and parses a Docker Compose YAML file
+func ReadComposeFile(root projectfile.Directory, composePath string) (*ComposeFile, error) {
+	data, err := root.ReadConfig(composePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read compose file: %w", err)
 	}
@@ -144,10 +228,223 @@ func parseDependsOn(dependsOn any) (ServiceDependencies, error) {
 	return deps, nil
 }
 
+// parseCommand parses the string and list forms of command and entrypoint.
+// Compose splits a string into arguments, but doesn't run it in a shell.
+func parseCommand(command any, entrypoint []string) ([]string, error) {
+	switch v := command.(type) {
+	case string:
+		if shellExpectsScript(entrypoint) {
+			return []string{v}, nil
+		}
+		return splitCommandWords(v, false)
+	case []any:
+		args := make([]string, 0, len(v))
+		for _, arg := range v {
+			if str, ok := arg.(string); ok {
+				args = append(args, str)
+			}
+		}
+
+		return args, nil
+	default:
+		return nil, nil
+	}
+}
+
+func splitCommandWords(s string, comments bool) ([]string, error) {
+	// Without a shell, separators are literal arguments or parts of words.
+	parser := shellwords.Parser{ParseComment: comments}
+	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
+
+	if !comments && (strings.Contains(s, "\\\n") || strings.Contains(s, "(")) {
+		var err error
+		s, err = quoteCommandLiterals(s)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return parser.Parse(s)
+}
+
+// In flyctl's Compose arguments, a backslash-newline contributes a newline
+// and $(...) is literal up to the first unescaped ')'. Since 1.0.18,
+// shellwords joins lines and parses nested groups unless we quote them.
+func quoteCommandLiterals(s string) (string, error) {
+	var out strings.Builder
+	var end, prev, beforePrev byte
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\\' && end != '\'' && i+1 < len(s):
+			i++
+			c = s[i]
+			if c == '\n' && (end == 0 || end == '"') {
+				// Spell the newline as \n so shellwords keeps it in the word.
+				out.WriteString(s[start:i])
+				out.WriteByte('n')
+				start = i + 1
+			}
+		case end == ')' && c == '(':
+			return "", fmt.Errorf("invalid command line string")
+		case end == ')' && c == ')':
+			// Quote just the parentheses and their contents, leaving
+			// the dollar as written. Even an unmatched apostrophe is data.
+			out.WriteByte('\'')
+			out.WriteString(strings.ReplaceAll(s[start:i+1], "'", `'\''`))
+			out.WriteByte('\'')
+			start = i + 1
+			end = 0
+		case end != 0 && c == end:
+			end = 0
+			if c == '\'' || c == '"' {
+				continue
+			}
+		case end == 0 && (c == '\'' || c == '"'):
+			end = c
+			continue
+		case end == 0 && c == '`':
+			end = c
+		case end == 0 && c == '(' && prev == '$':
+			// The dollar can be quoted or escaped, but a backslash
+			// that survives unquoting prevents grouping.
+			if beforePrev == '\\' {
+				return "", fmt.Errorf("invalid command line string")
+			}
+			out.WriteString(s[start:i])
+			start = i
+			end = ')'
+		}
+		beforePrev, prev = prev, c
+	}
+	if end == ')' {
+		return "", fmt.Errorf("invalid command line string")
+	}
+	if start == 0 {
+		return s, nil
+	}
+	out.WriteString(s[start:])
+
+	return out.String(), nil
+}
+
+// env takes options and NAME=value assignments before the command.
+func envCommand(args []string) []string {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		opt, value, inline := strings.Cut(args[0], "=")
+		// Short options can carry the split string directly, as in -Ssh.
+		if strings.HasPrefix(args[0], "-S") || strings.HasPrefix(args[0], "-iS") {
+			_, value, _ = strings.Cut(args[0], "S")
+			opt, inline = "-S", value != ""
+		}
+		args = args[1:]
+		if opt == "--" {
+			break
+		}
+		switch opt {
+		case "-", "-i", "--ignore-environment":
+		case "-u", "--unset", "-C", "--chdir":
+			if !inline && len(args) > 0 {
+				args = args[1:]
+			}
+		case "-S", "--split-string":
+			if !inline {
+				if len(args) == 0 {
+					return nil
+				}
+				value, args = args[0], args[1:]
+			}
+			// env -S uses \_ to separate words, as in sh\_-c. Normalize
+			// it only for detection and pass the original string to env.
+			value = strings.ReplaceAll(value, `\_`, " ")
+			// Leave variable expansion and other escapes to the container.
+			if strings.ContainsAny(value, "$\\") {
+				return nil
+			}
+			words, err := splitCommandWords(value, true)
+			if err != nil {
+				return nil
+			}
+			args = append(words, args...)
+		default:
+			return nil
+		}
+	}
+	for len(args) > 0 && strings.Contains(args[0], "=") {
+		args = args[1:]
+	}
+
+	return args
+}
+
+// Follow only wrappers that launch the next command. In "env echo sh -c",
+// the shell name is just an argument to echo.
+func unwrapEntrypoint(args []string) []string {
+	for len(args) > 0 {
+		switch path.Base(args[0]) {
+		case "env":
+			args = envCommand(args[1:])
+		case "busybox":
+			args = args[1:]
+		default:
+			return args
+		}
+	}
+
+	return nil
+}
+
+// A shell's -c takes the entire next argument as its script. Splitting it
+// would turn everything after the first word into positional parameters.
+func shellExpectsScript(entrypoint []string) bool {
+	entrypoint = unwrapEntrypoint(entrypoint)
+	if len(entrypoint) < 2 {
+		return false
+	}
+	shell := path.Base(entrypoint[0])
+	switch shell {
+	case "sh", "ash", "bash", "dash", "ksh", "zsh":
+	default:
+		return false
+	}
+
+	hasCommand := false
+	for i := 1; i < len(entrypoint); i++ {
+		arg := entrypoint[i]
+		switch {
+		case arg == "--":
+			return hasCommand && i == len(entrypoint)-1
+		case !strings.HasPrefix(arg, "-"):
+			// The entrypoint already supplies a script or file.
+			return false
+		case shell == "bash" && (arg == "--rcfile" || arg == "--init-file"):
+			i++ // Skip the startup file path.
+			continue
+		case strings.HasPrefix(arg, "--"):
+			continue
+		}
+		if strings.Contains(arg, "c") {
+			hasCommand = true
+		}
+		// -o and -O take an option name, as in bash -o pipefail -c.
+		if strings.HasSuffix(arg, "o") || strings.HasSuffix(arg, "O") {
+			i++
+		}
+	}
+
+	return hasCommand
+}
+
 // parseVolume parses a Docker Compose volume string
 // Format: [HOST:]CONTAINER[:ro|:rw]
 func parseVolume(volume string) (hostPath, containerPath string, readOnly bool) {
+	// A Windows drive letter belongs to the host path.
 	parts := strings.Split(volume, ":")
+	if len(parts) >= 3 && len(parts[0]) == 1 && parts[0] != "." && filepath.VolumeName(volume) != "" {
+		parts[1] = parts[0] + ":" + parts[1]
+		parts = parts[1:]
+	}
 
 	switch len(parts) {
 	case 1:
@@ -171,28 +468,44 @@ func parseVolume(volume string) (hostPath, containerPath string, readOnly bool) 
 
 // convertHealthcheck converts a compose healthcheck to Fly healthcheck
 func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck {
-	if composeHC == nil {
+	if composeHC == nil || healthcheckDisabled(composeHC.Disable) {
 		return nil
 	}
 
 	hc := &fly.ContainerHealthcheck{}
 
-	// Parse test command
+	// Parse test command. Exec health checks run their command without a
+	// shell, so the shell forms have to start one, as Docker does.
 	var cmd []string
 	switch test := composeHC.Test.(type) {
 	case string:
-		// HEALTHCHECK test
-		cmd = []string{test}
+		// A plain string is the same as ["CMD-SHELL", test]
+		if test != "" {
+			cmd = []string{"/bin/sh", "-c", test}
+		}
 	case []any:
 		// ["CMD", "wget", "--spider", "localhost:80"]
+		// ["CMD-SHELL", "pg_isready || exit 1"]
+		// ["NONE"] disables the health check
+		shell := false
 		for i, t := range test {
 			if str, ok := t.(string); ok {
-				// Skip "CMD" or "CMD-SHELL" prefix
-				if i == 0 && (str == "CMD" || str == "CMD-SHELL") {
-					continue
+				if i == 0 {
+					switch str {
+					case "NONE":
+						return nil
+					case "CMD":
+						continue
+					case "CMD-SHELL":
+						shell = true
+						continue
+					}
 				}
 				cmd = append(cmd, str)
 			}
+		}
+		if shell && len(cmd) > 0 {
+			cmd = append([]string{"/bin/sh", "-c"}, cmd...)
 		}
 	}
 
@@ -205,19 +518,55 @@ func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck
 		}
 	}
 
-	// Parse durations - for now just use defaults
-	// In a real implementation, you'd parse "30s" -> 30, etc.
-	if composeHC.Interval != "" {
-		hc.Interval = 30 // Default 30s
-	}
-	if composeHC.Timeout != "" {
-		hc.Timeout = 10 // Default 10s
-	}
+	hc.Interval = parseHealthcheckDuration("interval", composeHC.Interval)
+	hc.Timeout = parseHealthcheckDuration("timeout", composeHC.Timeout)
+	hc.GracePeriod = parseHealthcheckDuration("start_period", composeHC.StartPeriod)
 	if composeHC.Retries > 0 {
 		hc.FailureThreshold = int32(composeHC.Retries)
 	}
 
 	return hc
+}
+
+// healthcheckDisabled reports whether disable turns the health check off.
+// Compose also takes it as a string, including the YAML 1.1 yes, on and y.
+func healthcheckDisabled(disable any) bool {
+	switch v := disable.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(v) {
+		case "true", "y", "yes", "on":
+			return true
+		case "false", "n", "no", "off":
+			return false
+		}
+	}
+	terminal.Warnf("Ignoring Compose healthcheck disable \"%v\". Use true or false.", disable)
+
+	return false
+}
+
+// parseHealthcheckDuration converts a Compose duration such as "1m30s" to
+// the whole seconds Fly health checks use. A fraction of a second rounds up,
+// since 0 leaves the setting to Fly, as an empty or invalid value does.
+func parseHealthcheckDuration(field, value string) int64 {
+	if value == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < 0 {
+		terminal.Warnf("Ignoring Compose healthcheck %s %q. Use a duration such as 30s or 1m30s.", field, value)
+		return 0
+	}
+	seconds := int64(d / time.Second)
+	if d%time.Second != 0 {
+		seconds++
+	}
+
+	return seconds
 }
 
 // parseRestartPolicy converts a Compose service restart policy to the
@@ -264,7 +613,7 @@ func parseRestartPolicy(policy string) (*fly.MachineRestart, error) {
 
 // composeToMachineConfig converts a Docker Compose file to Fly machine configuration
 // Always uses containers for compose files, regardless of service count
-func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, composePath string) error {
+func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, root projectfile.Directory, base string) error {
 	if len(compose.Services) == 0 {
 		return fmt.Errorf("no services defined in compose file")
 	}
@@ -277,14 +626,16 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 		mConfig.Restart = &fly.MachineRestart{}
 	}
 
-	// Parse dependencies for all services
+	// Parse dependencies and health checks for all services
 	serviceDependencies := make(map[string]ServiceDependencies)
+	healthchecks := make(map[string]*fly.ContainerHealthcheck)
 	for serviceName, service := range compose.Services {
 		deps, err := parseDependsOn(service.DependsOn)
 		if err != nil {
 			return fmt.Errorf("failed to parse dependencies for service '%s': %w", serviceName, err)
 		}
 		serviceDependencies[serviceName] = deps
+		healthchecks[serviceName] = convertHealthcheck(service.Healthcheck)
 	}
 
 	// Create containers for all services
@@ -331,34 +682,13 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 		}
 
 		// Handle compose-specific entrypoint/command if specified
-		if service.Entrypoint != nil {
-			switch ep := service.Entrypoint.(type) {
-			case string:
-				container.EntrypointOverride = []string{ep}
-			case []any:
-				epSlice := make([]string, 0, len(ep))
-				for _, e := range ep {
-					if str, ok := e.(string); ok {
-						epSlice = append(epSlice, str)
-					}
-				}
-				container.EntrypointOverride = epSlice
-			}
+		container.EntrypointOverride, err = parseCommand(service.Entrypoint, nil)
+		if err != nil {
+			return fmt.Errorf("failed to parse entrypoint for service '%s': %w", serviceName, err)
 		}
-
-		if service.Command != nil {
-			switch cmd := service.Command.(type) {
-			case string:
-				container.CmdOverride = []string{cmd}
-			case []any:
-				cmdSlice := make([]string, 0, len(cmd))
-				for _, c := range cmd {
-					if str, ok := c.(string); ok {
-						cmdSlice = append(cmdSlice, str)
-					}
-				}
-				container.CmdOverride = cmdSlice
-			}
+		container.CmdOverride, err = parseCommand(service.Command, container.EntrypointOverride)
+		if err != nil {
+			return fmt.Errorf("failed to parse command for service '%s': %w", serviceName, err)
 		}
 
 		// If no entrypoint/command specified in compose, let container use image defaults
@@ -373,40 +703,42 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 
 		// Handle volume mounts
 		for _, vol := range service.Volumes {
-			hostPath, containerPath, _ := parseVolume(vol)
-			if hostPath != "" {
-				// Make host path absolute if relative
-				if !filepath.IsAbs(hostPath) {
-					hostPath = filepath.Join(filepath.Dir(composePath), hostPath)
+			switch vol.Type {
+			case "bind":
+			case "volume":
+				if _, declared := compose.Volumes[vol.Source]; vol.Source != "" && !declared {
+					hint := "./" + vol.Source
+					if vol.short == "" {
+						hint = "type: bind"
+					}
+					terminal.Warnf("Skipping named volume %q. To include a local file, use %s.", vol.Source, hint)
 				}
 
-				// Read the file content
-				content, err := os.ReadFile(hostPath)
-				if err != nil {
-					// Log warning but continue
-					fmt.Printf("Warning: Could not read volume file %s: %v\n", hostPath, err)
-
-					continue
-				}
-
-				// Add file to container
-				encodedContent := base64.StdEncoding.EncodeToString(content)
-
-				files = append(files, &fly.File{
-					GuestPath: containerPath,
-					RawValue:  &encodedContent,
-				})
+				continue
+			case "tmpfs":
+				// Nothing to copy, like an anonymous volume.
+				continue
+			default:
+				terminal.Warnf("Skipping Compose mount %q: type %q is not supported.", vol, vol.Type)
+				continue
 			}
+			content, err := root.Read(base, vol.Source)
+			if err != nil {
+				terminal.Warnf("Skipping Compose mount %q: %v. To include a file, use a readable path inside the project.", vol, err)
+
+				continue
+			}
+			files = append(files, &fly.File{
+				GuestPath: vol.Target,
+				RawValue:  new(base64.StdEncoding.EncodeToString(content)),
+			})
 		}
 
 		container.Files = files
 
 		// Handle health checks
-		if service.Healthcheck != nil {
-			healthcheck := convertHealthcheck(service.Healthcheck)
-			if healthcheck != nil {
-				container.Healthchecks = []fly.ContainerHealthcheck{*healthcheck}
-			}
+		if healthcheck := healthchecks[serviceName]; healthcheck != nil {
+			container.Healthchecks = []fly.ContainerHealthcheck{*healthcheck}
 		}
 
 		// Handle dependencies
@@ -419,6 +751,14 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 					condition = fly.Started
 				case DependencyConditionHealthy:
 					condition = fly.Healthy
+					// An omitted check may come from the image. Only an explicit disable conflicts.
+					if compose.Services[depName].Healthcheck != nil && healthchecks[depName] == nil {
+						if dep.Required {
+							return fmt.Errorf("service %q requires %q to be healthy (service_healthy), but its health check is disabled", serviceName, depName)
+						}
+						terminal.Warnf("Service %q only waits for %q to start, because its health check is disabled.", serviceName, depName)
+						condition = fly.Started
+					}
 				case DependencyConditionCompletedSuccessfully:
 					condition = fly.ExitedSuccessfully
 				default:
@@ -449,10 +789,18 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 
 // ParseComposeFileWithPath parses a Docker Compose file and converts it to machine config
 func ParseComposeFileWithPath(mConfig *fly.MachineConfig, composePath string) error {
-	compose, err := parseComposeFile(composePath)
+	return parseProjectCompose(mConfig, projectfile.At(filepath.Dir(composePath)), filepath.Base(composePath))
+}
+
+func parseProjectCompose(mConfig *fly.MachineConfig, root projectfile.Directory, composePath string) error {
+	compose, err := ReadComposeFile(root, composePath)
 	if err != nil {
 		return err
 	}
 
-	return composeToMachineConfig(mConfig, compose, composePath)
+	// Preserve symlinks followed by .. so the YAML and its mounts use
+	// the same directory. The project reader resolves absolute paths too.
+	base, _ := filepath.Split(composePath)
+
+	return composeToMachineConfig(mConfig, compose, root, base)
 }

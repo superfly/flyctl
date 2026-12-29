@@ -64,6 +64,11 @@ is required without a terminal.`
 		SharedFlags,
 	)
 
+	// The bucket is found by its name, so these don't select anything.
+	for _, name := range []string{"app", "config", "org"} {
+		_ = cmd.Flags().MarkDeprecated(name, "it is ignored; the bucket is found by its name")
+	}
+
 	return cmd
 }
 

@@ -41,7 +41,10 @@ func newDashboardMetrics() *cobra.Command {
 		short = "Open the app's metrics dashboard in a browser"
 		long  = `Open the app's metrics page in the Fly.io dashboard in your browser. With
 --grafana, open the app's dashboard on Fly.io's hosted Grafana
-(fly-metrics.net) instead. The app comes from --app, FLY_APP or fly.toml.`
+(fly-metrics.net) instead. The app comes from --app, FLY_APP or fly.toml.
+
+To read the same metrics in the terminal, run ` + "`fly apps metrics`" + `, or
+` + "`fly apps metrics query`" + ` for your own PromQL.`
 	)
 	cmd := command.New("metrics", short, long, runDashboardMetrics,
 		command.RequireSession,

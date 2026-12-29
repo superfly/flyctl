@@ -11,16 +11,23 @@ import (
 	"time"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
 type DeployManifest struct {
 	AppName               string
+	DetectedComposeFile   string                    `json:"detected_compose_file,omitempty"`
+	StoredRelease         bool                      `json:"stored_release,omitempty"`
 	Config                *appconfig.Config         `json:"config"`
 	DeploymentImage       string                    `json:"deployment_image,omitempty"`
+	ImagePin              string                    `json:"image_pin,omitempty"`
+	ExplicitPin           bool                      `json:"explicit_pin,omitempty"`
 	Strategy              string                    `json:"strategy,omitempty"`
 	EnvFromFlags          []string                  `json:"env_from_flags,omitempty"`
 	PrimaryRegionFlag     string                    `json:"primary_region_flag,omitempty"`
@@ -57,7 +64,10 @@ func NewManifest(AppName string, config *appconfig.Config, args MachineDeploymen
 	return &DeployManifest{
 		AppName:               AppName,
 		Config:                config,
+		StoredRelease:         config != nil && config.IsStoredRelease(),
 		DeploymentImage:       args.DeploymentImage,
+		ImagePin:              args.ImagePin,
+		ExplicitPin:           args.ExplicitPin,
 		Strategy:              args.Strategy,
 		EnvFromFlags:          args.EnvFromFlags,
 		PrimaryRegionFlag:     args.PrimaryRegionFlag,
@@ -96,6 +106,14 @@ func manifestFromReader(r io.Reader) (*DeployManifest, error) {
 		return nil, err
 	}
 
+	if manifest.Config != nil {
+		if manifest.StoredRelease {
+			manifest.Config.MarkStoredRelease()
+		} else {
+			manifest.Config.DetectedComposeFile = manifest.DetectedComposeFile
+		}
+	}
+
 	return manifest, nil
 }
 
@@ -111,7 +129,16 @@ func manifestFromFile(filename string) (*DeployManifest, error) {
 	return manifestFromReader(file)
 }
 
-func (m *DeployManifest) Encode(w io.Writer) error {
+func (m DeployManifest) Encode(w io.Writer) error {
+	// The original fly.toml path isn't serialized. Resume with the same
+	// Compose file even if another candidate appears or this one disappears.
+	if cfg := m.Config; cfg != nil && !m.StoredRelease && cfg.Build != nil && cfg.Build.Compose != nil && cfg.Build.Compose.File == "" {
+		path, err := cfg.DetectComposeFile()
+		if err != nil {
+			return err
+		}
+		m.DetectedComposeFile = path
+	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 
@@ -119,15 +146,12 @@ func (m *DeployManifest) Encode(w io.Writer) error {
 }
 
 func (m *DeployManifest) WriteToFile(filename string) error {
-	file, err := os.Create(filename)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := m.Encode(&buf); err != nil {
 		return err
 	}
-	defer func() {
-		_ = file.Close()
-	}()
 
-	return m.Encode(file)
+	return helpers.WriteFileAtomically(filename, buf.Bytes(), 0o600)
 }
 
 func (m *DeployManifest) ToBase64() (string, error) {
@@ -140,19 +164,23 @@ func (m *DeployManifest) ToBase64() (string, error) {
 	return base64Encoded, nil
 }
 
-func deployFromManifest(ctx context.Context, manifest *DeployManifest) error {
+func deployFromManifest(ctx context.Context, manifest *DeployManifest) (err error) {
+	// The manifest overrides the app selected during command preparation.
+	defer func() {
+		err = flapsutil.WithAppAuthorizationHint(ctx, err, manifest.AppName, "--from-manifest")
+	}()
+
 	var (
 		io = iostreams.FromContext(ctx)
 	)
 
 	fmt.Fprintf(io.Out, "Resuming %s deploy from manifest\n", manifest.AppName)
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.GetApp(ctx, manifest.AppName)
+	app, err := flapsutil.GetInitialApp(tracing.WithHTTPAttemptCounter(ctx), manifest.AppName)
 	if err != nil {
 		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 
-		return err
+		return command.WithLookupTimeout(ctx, "app", err)
 	}
 
 	recordDeployIdentity(ctx, app)

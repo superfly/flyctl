@@ -381,8 +381,17 @@ func TestRemoveSkillFiles(t *testing.T) {
 	})
 }
 
+func clearAgentOverrides(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR", "GEMINI_CLI_HOME", "DELTA_CONFIG_DIR", "APPDATA"} {
+		t.Setenv(key, "")
+	}
+}
+
 func TestResolveTools(t *testing.T) {
-	home := t.TempDir()
+	clearAgentOverrides(t)
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	t.Setenv("HOME", home)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".config", "opencode"), 0o755))

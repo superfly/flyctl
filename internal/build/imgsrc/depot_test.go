@@ -11,7 +11,6 @@ import (
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
-	"github.com/superfly/flyctl/iostreams"
 )
 
 // Ensure builder setup returns the API error without reporting an acquisition target.
@@ -26,11 +25,10 @@ func TestInitBuilder(t *testing.T) {
 	}
 	ctx = uiexutil.NewContextWithClient(ctx, mockUiex)
 
-	ios, _, _, _ := iostreams.Test()
 	build := newBuild(1, false)
 
 	// The invocation below doesn't test things much, but it may be better than nothing.
-	_, _, err := initBuilder(ctx, ctx, build, "app1", ios, DepotBuilderScopeOrganization)
+	_, _, err := initBuilder(ctx, ctx, build, "app1", func(string) { t.Fatal("unexpected worker acquisition") }, DepotBuilderScopeOrganization)
 	require.ErrorContains(t, err, `unsupported protocol scheme "invalid"`)
 	require.Empty(t, build.BuilderMeta.DepotAcquisitionTarget)
 }

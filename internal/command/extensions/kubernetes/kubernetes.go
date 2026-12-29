@@ -17,7 +17,9 @@ kubectl. Fetch that file again later with ` + "`fly ext k8s save-kubeconfig`" + 
 	cmd = command.New("kubernetes", short, long, nil)
 	cmd.Aliases = []string{"k8s"}
 	cmd.AddCommand(create(), destroy(), list(), kubectlToken(), saveKubeconfig())
-	cmd.Hidden = false
+	// Fly Kubernetes is deprecated. Hidden rather than removed because internal
+	// tooling still uses list and save-kubeconfig.
+	cmd.Hidden = true
 
 	return cmd
 }

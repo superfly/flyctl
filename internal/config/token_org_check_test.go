@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +19,9 @@ import (
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/macaroon"
+	"github.com/superfly/macaroon/flyio"
+	"github.com/superfly/macaroon/tp"
 )
 
 func noJitter(d time.Duration) time.Duration { return d }
@@ -359,6 +364,152 @@ func TestRefreshTokensAtStartup(t *testing.T) {
 	require.True(t, orgCheck.due(time.Now(), []string{"fo1_user"}), "a dropped result is checked again")
 	require.True(t, orgCheck.dischargeFailing)
 }
+
+func TestRefreshTokensAtStartupReplacesDischargeBeforeFirstTick(t *testing.T) {
+	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))
+	var discharges int
+	thirdParty := fakeAuthenticationThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
+		discharges++
+		validFor := 45 * time.Second
+		if discharges > 1 {
+			validFor = 10 * time.Minute
+		}
+		party.RespondDischarge(w, r, &macaroon.ValidityWindow{
+			NotBefore: time.Now().Add(-time.Second).Unix(),
+			NotAfter:  time.Now().Add(validFor).Unix(),
+		})
+	})
+	toks := fakeThirdPartyTokens(t, thirdParty, 1)
+	changed, err := refreshDischargeTokens(ctx, toks, nil, 0)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, 1, discharges)
+
+	_, err = refreshTokensAtStartup(ctx, &tokenMonitor{disk: toks.Copy()}, toks, nil, defaultTokenRefreshOps, noJitter)
+
+	require.NoError(t, err)
+	require.Equal(t, 2, discharges, "the startup pass left a discharge that expires before the first background refresh")
+	bundle, err := macaroon.Parse(toks.Docker())
+	require.NoError(t, err)
+	var authExpiry time.Time
+	for _, raw := range bundle {
+		token, err := macaroon.Decode(raw)
+		require.NoError(t, err)
+		if token.Location == flyio.LocationAuthentication {
+			authExpiry = token.Expiration()
+		}
+	}
+	require.Greater(t, time.Until(authExpiry), 5*time.Minute, "BuildKit would receive the expiring registry credential")
+}
+
+func TestRefreshDischargeTokensKeepsUsableCredentialOnRenewalFailure(t *testing.T) {
+	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))
+	failing := false
+	thirdParty := fakeAuthenticationThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
+		if failing {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+
+			return
+		}
+		party.RespondDischarge(w, r, &macaroon.ValidityWindow{
+			NotBefore: time.Now().Add(-time.Second).Unix(),
+			NotAfter:  time.Now().Add(45 * time.Second).Unix(),
+		})
+	})
+	toks := fakeThirdPartyTokens(t, thirdParty, 1)
+	changed, err := refreshDischargeTokens(ctx, toks, nil, 0)
+	require.NoError(t, err)
+	require.True(t, changed)
+	original := toks.Docker()
+
+	failing = true
+	changed, err = refreshDischargeTokens(ctx, toks, nil, 2*time.Minute)
+	require.Error(t, err)
+	require.Equal(t, original, toks.Docker(), "failed speculative renewal discarded a usable registry credential")
+	require.False(t, changed)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	changed, err = refreshDischargeTokens(canceled, toks, nil, 2*time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, changed)
+	require.Equal(t, original, toks.Docker(), "cancellation discarded a usable registry credential")
+}
+
+func TestPreserveUsableDischarges(t *testing.T) {
+	now := time.Now()
+	permission := fakePermissionToken(t, &flyio.Organization{ID: 1})
+	discharge := fakeAuthToken(t, permission)
+	require.NoError(t, discharge.Add(&macaroon.ValidityWindow{
+		NotBefore: now.Add(-time.Minute).Unix(),
+		NotAfter:  now.Add(time.Minute).Unix(),
+	}))
+	permissionBytes, err := permission.Encode()
+	require.NoError(t, err)
+	dischargeBytes, err := discharge.Encode()
+	require.NoError(t, err)
+	before := tokens.Parse(macaroon.ToAuthorizationHeader(permissionBytes, dischargeBytes))
+	permissionOnly, err := permission.String()
+	require.NoError(t, err)
+
+	t.Run("expired discharge", func(t *testing.T) {
+		current := tokens.Parse(permissionOnly)
+
+		preserveUsableDischarges(before, current, now.Add(2*time.Minute))
+
+		require.Equal(t, permissionOnly, current.Docker())
+	})
+
+	t.Run("malformed credential", func(t *testing.T) {
+		current := tokens.Parse("fm2_invalid")
+
+		preserveUsableDischarges(before, current, now)
+
+		require.Equal(t, "fm2_invalid", current.Docker())
+	})
+
+	t.Run("bundled token entry", func(t *testing.T) {
+		bundled := tokens.Parse("")
+		bundled.ReplaceMacaroonTokens([]string{
+			strings.TrimPrefix(macaroon.ToAuthorizationHeader(permissionBytes, dischargeBytes), "FlyV1 "),
+		})
+		current := tokens.Parse(permissionOnly)
+
+		preserveUsableDischarges(bundled, current, now)
+
+		raw, err := macaroon.Parse(current.Docker())
+		require.NoError(t, err)
+		require.Len(t, raw, 2)
+		restored, err := macaroon.Decode(raw[1])
+		require.NoError(t, err)
+		require.Equal(t, flyio.LocationAuthentication, restored.Location)
+	})
+}
+
+func fakeAuthenticationThirdParty(t *testing.T, respond func(http.ResponseWriter, *http.Request, *tp.TP)) *tp.TP {
+	t.Helper()
+	thirdParty := fakeThirdParty(t, respond)
+	serverURL, err := url.Parse(thirdParty.Location)
+	require.NoError(t, err)
+	thirdParty.Location = flyio.LocationAuthentication
+
+	transport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = serverURL.Scheme
+		clone.URL.Host = serverURL.Host
+		clone.URL.Path = strings.TrimPrefix(clone.URL.Path, "/aaa/v1")
+
+		return transport.RoundTrip(clone)
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+
+	return thirdParty
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestEnsureOrgToken(t *testing.T) {
 	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))

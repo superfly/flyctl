@@ -2,22 +2,33 @@
 
 ## Notes on versioning
 
-There are two version types, in line with semver. Releases with major.minor.patch versions and prereleases with major.minor.patch-pre-incnumber versions.
+Stable releases are created automatically from `master`. To request a patch release manually, run `scripts/bump_version.sh`; it dispatches the trusted release workflow on `master`.
 
-The process has been for a release
+Prereleases and major or minor version bumps are not supported by this workflow.
 
-scripts/bump-version.sh [increment field]
+## Verify a release archive
 
-the version field named (major/minor/patch (the default)) would be incremented and the act of the new tag being pushed trigger a goreleaser instance to publish.
+Before extracting a release, check its signed archive digest with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify).
+Set `archive` to the downloaded file, `tag` to the expected tag (including `v`), and
+`commit` to the full release commit SHA you trust. The publishing workflow can run
+at a newer revision of master, so check the release commit in the signed statement.
 
-With prerel support, a new optional parameter, prerel can be used along with the version field. It's action depends on the current version number.
+```bash
+set -eo pipefail
+gh attestation verify "$archive" -R superfly/flyctl \
+  --signer-workflow superfly/flyctl/.github/workflows/publish-release.yml \
+  --source-ref refs/heads/master \
+  --predicate-type https://github.com/superfly/flyctl/attestations/release/v1 \
+  --format json |
+  jq -e --arg tag "$tag" --arg commit "$commit" \
+    'any(.[]; .verificationResult.statement.predicate | .tag == $tag and .commit == $commit)'
+```
 
-v0.0.100 -> where the number is a release version, the (default) patch is incremented, then a -pre-1 prerelease tag is added
-
-v0.0.101-pre-1 -> if the prerel parameter is present, then the tag is incremented to -pre-2 and so on
-                    if the prerel parameter is not present, then the prerel tag is removed and the new version is v0.0.101 -> a
-                    release
-
+Wait for verification to succeed before using the archive. Attestations are created
+after publication. Earlier releases may have none. If signing fails, maintainers
+can rerun just the `attest` job in the original publish run. If the `release` job
+failed to save its checksums, check the published release first. Rerunning that
+job also reruns publication.
 
 ## Install logic
 

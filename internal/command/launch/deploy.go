@@ -87,12 +87,39 @@ func (state *launchState) firstDeploy(ctx context.Context) error {
 		return deploy.DeployWithConfig(ctx, state.appConfig, 0, flag.GetBool(ctx, "now"))
 	}
 
-	// Alternative deploy documentation if our standard deploy method is not correct
-	if state.sourceInfo.DeployDocs != "" {
-		fmt.Fprintln(io.Out, state.sourceInfo.DeployDocs)
+	warnUnsavedBuildFlags(ctx)
+
+	// Keep the scanner's setup instructions. A workspace member builds
+	// from the workspace root, so its config path must work from there.
+	hint := deployHint(state.workingDir, state.configPath)
+	if state.sourceInfo.DeployFromWorkspaceRoot {
+		fmt.Fprintln(io.Out, state.workspaceDeployHint())
+	} else if docs := state.sourceInfo.DeployDocs; docs != "" {
+		fmt.Fprintln(io.Out, docs)
+		if hint != "`fly deploy`" {
+			fmt.Fprintf(io.Out, "For this app, run %s\n", hint)
+		}
 	} else {
-		fmt.Fprintln(io.Out, "Your app is ready! Deploy with `flyctl deploy`")
+		fmt.Fprintf(io.Out, "Your app is ready! Deploy with %s\n", hint)
 	}
 
 	return nil
+}
+
+func (state *launchState) workspaceDeployHint() string {
+	return state.sourceInfo.DeployDocs + configHint(state.configPath)
+}
+
+// Show paths separately so shell expansion cannot change a pasted command.
+func configHint(path string) string {
+	return "\nSet `--config` to " + path
+}
+
+func warnUnsavedBuildFlags(ctx context.Context) {
+	if flag.IsSpecified(ctx, "build-arg") {
+		fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Warning: fly launch did not save --build-arg values. Pass --build-arg again on `fly deploy` or add non-sensitive values to [build.args].")
+	}
+	if flag.IsSpecified(ctx, "build-secret") {
+		fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Warning: fly launch did not save build secrets. Pass --build-secret again on `fly deploy`.")
+	}
 }

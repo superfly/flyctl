@@ -21,11 +21,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	depotmachine "github.com/depot/depot-go/machine"
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	control "github.com/moby/buildkit/api/services/control"
+	"github.com/moby/buildkit/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
@@ -34,6 +35,11 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -67,33 +73,38 @@ func TestDepotFailureReporting(t *testing.T) {
 		target               bool // a builder was acquired, so its target is reported
 		wantIs               error
 		wantText             []string
-		budget               time.Duration
 	}{
-		{"ensure_error", "ensure_builder", "error", false, nil, []string{"ensure sentinel"}, 0},
-		{"acquire_timeout", "acquire", "deadline_exceeded", false, context.DeadlineExceeded, nil, 0},
-		{"tls_eof_timeout", "tls_handshake", "deadline_exceeded", true, context.DeadlineExceeded, []string{"timed out connecting to machine", "authentication handshake failed"}, 0},
-		{"stalled_timeout", "connecting", "deadline_exceeded", true, context.DeadlineExceeded, []string{"timed out connecting to machine"}, 0},
-		// Exceed gRPC's 20-second attempt timeout so a stalled handshake becomes a
-		// completed, classifiable error instead of only the outer deadline.
-		{"stalled_handshake_30s", "tls_handshake", "deadline_exceeded", true, context.DeadlineExceeded, []string{"authentication handshake failed"}, 30 * time.Second},
-		{"cancel_handshake", "connecting", "canceled", true, context.Canceled, nil, 0},
-		{"cancel_after_tls_eof", "tls_handshake", "canceled", true, context.Canceled, []string{"authentication handshake failed"}, 0},
+		{"ensure_error", "ensure_builder", "error", false, nil, []string{"ensure sentinel"}},
+		{"acquire_timeout", "acquire", "deadline_exceeded", false, context.DeadlineExceeded, nil},
+		{"tls_eof_timeout", "tls_handshake", "deadline_exceeded", true, context.DeadlineExceeded, []string{"timed out connecting to machine", "authentication handshake failed"}},
+		{"stalled_timeout", "connecting", "deadline_exceeded", true, context.DeadlineExceeded, []string{"timed out connecting to machine"}},
+		{"cancel_handshake", "connecting", "canceled", true, context.Canceled, nil},
+		{"cancel_after_tls_eof", "tls_handshake", "canceled", true, context.Canceled, []string{"authentication handshake failed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.budget == 0 {
-				tc.budget = 800 * time.Millisecond
-			} else if testing.Short() {
-				t.Skip("requires the real gRPC handshake timeout")
-			}
 			ctx := config.NewContext(context.Background(), &config.Config{Tokens: &tokens.Tokens{}})
-			ctx, cancel := context.WithTimeout(ctx, tc.budget)
+			var cancel context.CancelFunc
+			var cancellationWatchdog *time.Timer
+			var cancellationWatchdogFired atomic.Bool
+			if strings.HasPrefix(tc.name, "cancel_") {
+				ctx, cancel = context.WithCancel(ctx)
+				cancellationWatchdog = time.AfterFunc(10*time.Second, func() {
+					cancellationWatchdogFired.Store(true)
+					cancel()
+				})
+				defer cancellationWatchdog.Stop()
+			} else {
+				ctx, cancel = context.WithTimeout(ctx, 800*time.Millisecond)
+			}
 			defer cancel()
 
 			// A raw TCP builder that never completes a TLS handshake.
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			done := make(chan struct{})
-			canceled := ctx.Done()
+			// Keep stalled handshakes open until depotBuild has returned.
+			// Closing on ctx.Done races gRPC cancellation with a real TLS EOF.
+			release := make(chan struct{})
 			go func() {
 				defer close(done)
 				for {
@@ -113,12 +124,12 @@ func TestDepotFailureReporting(t *testing.T) {
 						if tc.name == "cancel_handshake" {
 							cancel()
 						}
-						<-canceled
+						<-release
 						conn.Close()
 					}
 				}
 			}()
-			defer func() { listener.Close(); <-done }()
+			defer func() { listener.Close(); close(release); <-done }()
 
 			connection := activeConnection("tcp://"+listener.Addr().String(), "82d1104c0034d8", certPEM, keyPEM)
 			if tc.name == "acquire_timeout" {
@@ -134,8 +145,9 @@ func TestDepotFailureReporting(t *testing.T) {
 			}})
 			ios, _, _, _ := iostreams.Test()
 			b := newBuild(42, false)
-			_, buildErr := depotBuild(ctx, ios, ImageOptions{AppName: "test"}, "", b, DepotBuilderScopeOrganization)
+			_, buildErr := depotBuild(ctx, ios, ImageOptions{AppName: "test"}, "", b, DepotBuilderScopeOrganization, depotProvisionTimeout)
 			require.Error(t, buildErr)
+			require.False(t, cancellationWatchdogFired.Load(), "cancellation did not reach the Depot connection")
 			if tc.wantIs != nil {
 				require.ErrorIs(t, buildErr, tc.wantIs)
 			}
@@ -235,31 +247,33 @@ func TestDepotFinishDeadlineAndOtherBuilders(t *testing.T) {
 		{"depot notification bounded", string(depotBuilderType), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			b := newBuild(42, false)
-			b.BuilderMeta.BuilderType = tc.builder
-			called := 0
-			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{FinishBuildFunc: func(callCtx context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error) {
-				called++
-				if !tc.detached {
-					require.ErrorIs(t, callCtx.Err(), context.Canceled)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				b := newBuild(42, false)
+				b.BuilderMeta.BuilderType = tc.builder
+				called := 0
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{FinishBuildFunc: func(callCtx context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error) {
+					called++
+					if !tc.detached {
+						require.ErrorIs(t, callCtx.Err(), context.Canceled)
+
+						return nil, callCtx.Err()
+					}
+					require.NoError(t, callCtx.Err())
+					select {
+					case <-callCtx.Done():
+					case <-time.After(10 * time.Second):
+						t.Fatal("canceled notification exceeded grace period")
+					}
 
 					return nil, callCtx.Err()
-				}
-				require.NoError(t, callCtx.Err())
-				select {
-				case <-callCtx.Done():
-				case <-time.After(10 * time.Second):
-					t.Fatal("canceled notification exceeded grace period")
-				}
-
-				return nil, callCtx.Err()
-			}})
-			r := &Resolver{appName: "test", dockerFactory: &dockerClientFactory{appName: "test"}}
-			_, err := r.finishBuild(ctx, b, true, "canceled", nil)
-			require.ErrorIs(t, err, context.Canceled)
-			require.Equal(t, 1, called)
+				}})
+				r := &Resolver{appName: "test", dockerFactory: &dockerClientFactory{appName: "test"}}
+				_, err := r.finishBuild(ctx, b, true, "canceled", nil)
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, 1, called)
+			})
 		})
 	}
 }
@@ -283,9 +297,26 @@ func TestDepotFinishLiveParent(t *testing.T) {
 	}
 }
 
-// A retry reuses the SDK client with Release as the sole connection owner, and a
+// Let the client timeout cancel the stalled RPC through Done. Forwarding the
+// deadline to gRPC starts a separate server timer that can fire first and
+// trigger another retry before the client context expires.
+type depotClientOnlyDeadline struct{ context.Context }
+
+func (depotClientOnlyDeadline) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
+// Ensure a retry reuses the SDK client with Release as the sole connection owner, and a
 // completed readiness error survives the later deadline.
 func TestDepotSDKReadinessRetry(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
 	for _, tc := range []struct {
 		name  string
 		stall bool
@@ -304,16 +335,26 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			control.RegisterControlServer(server, service)
 			go server.Serve(listener)
 			defer server.Stop()
-			// Machine.Release also owns the acquisition health reporter, so obtain the
-			// machine through the SDK Acquire path rather than constructing it directly.
 			fakeDepotAPI(t, activeConnection("tcp://"+listener.Addr().String(), "builder.test", certPEM, keyPEM))
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer cancel()
-			machine, err := depotmachine.Acquire(ctx, "local-build", "local-token", "amd64")
+			machine, err := acquireDepotWorker(ctx, "local-build", "local-token")
 			require.NoError(t, err)
-			defer func() { require.NoError(t, machine.Release()) }()
+			defer func() { require.NoError(t, machine.release()) }()
 			meta := &uiex.BuilderMeta{}
-			c, _, err := connectDepotSDK(ctx, machine, meta)
+			recorder.Reset()
+			if tc.stall {
+				ctx = depotClientOnlyDeadline{ctx}
+			}
+			c, _, err := connectDepotSDKWithRetry(ctx, machine.buildkitClient, meta, 10*time.Millisecond)
+			spans := recorder.Ended()
+			require.NotEmpty(t, spans)
+			span := spans[len(spans)-1]
+			require.Equal(t, "depot.connect_worker", span.Name())
+			require.Contains(t, span.Attributes(), attribute.Int("depot.connect.list_workers_calls", 2))
+			require.Contains(t, span.Attributes(), attribute.String("depot.connect.stage", meta.DepotConnectionStage))
+			require.Contains(t, span.Attributes(), attribute.String("depot.connect.outcome", meta.DepotConnectionOutcome))
+			require.Contains(t, span.Attributes(), attribute.Int("depot.connect.tls_errors", 0))
 			require.Equal(t, int32(2), service.calls.Load())
 			if tc.stall {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -327,6 +368,160 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 				require.Equal(t, "ready", meta.DepotConnectionStage)
 				require.Equal(t, "success", meta.DepotConnectionOutcome)
 			}
+		})
+	}
+}
+
+// Ensure a final deadline preserves earlier transport observations without exposing the endpoint.
+func TestDepotConnectionTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+	synctest.Test(t, func(t *testing.T) {
+		recorder.Reset()
+		ctx, parent := provider.Tracer("test").Start(t.Context(), "depot_build")
+		defer parent.End()
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		calls := 0
+		_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+			calls++
+			switch calls {
+			case 1:
+				return nil, status.Error(codes.Unavailable, "transport: Error while dialing: private-worker")
+			case 2:
+				return nil, status.Error(codes.Unavailable, "transport: authentication handshake failed: private-worker")
+			default:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+		}, &uiex.BuilderMeta{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		spans := recorder.Ended()
+		require.Len(t, spans, 1)
+		span := spans[0]
+		require.Equal(t, parent.SpanContext().SpanID(), span.Parent().SpanID())
+		require.Equal(t, otelcodes.Error, span.Status().Code)
+		require.Empty(t, span.Events())
+		require.NotContains(t, fmt.Sprint(span.Attributes(), span.Status()), "private-worker")
+		for _, want := range []attribute.KeyValue{
+			attribute.Int64("depot.connect.budget_ms", 4000),
+			attribute.Int64("depot.connect.client_duration_ms", 2000),
+			attribute.Int("depot.connect.attempts", 3),
+			attribute.Int("depot.connect.list_workers_calls", 0),
+			attribute.Int("depot.connect.dial_errors", 1),
+			attribute.Int("depot.connect.tls_errors", 1),
+			attribute.String("depot.connect.stage", "tls_handshake"),
+			attribute.String("depot.connect.outcome", "deadline_exceeded"),
+		} {
+			require.Contains(t, span.Attributes(), want)
+		}
+	})
+}
+
+func TestDepotProxyRefusalAfterContextEnds(t *testing.T) {
+	refusal := status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: builder proxy CONNECT returned HTTP 403"`)
+	for _, tc := range []struct {
+		outcome string
+		want    error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline_exceeded", context.DeadlineExceeded},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				meta := &uiex.BuilderMeta{}
+				_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					<-ctx.Done()
+
+					return nil, fmt.Errorf("failed to list workers: %w", refusal)
+				}, meta)
+				require.ErrorIs(t, err, tc.want)
+				require.ErrorIs(t, err, errDepotProxyForbidden)
+				require.Equal(t, "tcp_connect", meta.DepotConnectionStage)
+				require.Equal(t, tc.outcome, meta.DepotConnectionOutcome)
+			})
+		})
+	}
+}
+
+func TestDepotUnknownAuthorityHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "worker CA mismatch", err: errors.New(`transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority`), want: true},
+		{name: "expired certificate", err: errors.New(`transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate has expired`), want: false},
+		{name: "unrelated unknown authority", err: errors.New(`registry request failed: x509: certificate signed by unknown authority`), want: false},
+		{name: "nil", err: nil, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isDepotUnknownAuthorityHandshake(tc.err))
+		})
+	}
+}
+
+func TestDepotTLSHandshakeEOFLimit(t *testing.T) {
+	fakeDepotAPI(t, serveDepotHandshakeEOF(t, "builder.test"))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	machine, err := acquireDepotWorker(ctx, "local-build", "local-token")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, machine.release()) }()
+
+	var attempts int
+	_, _, err = connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
+		attempts++
+		return machine.buildkitClient(ctx)
+	}, &uiex.BuilderMeta{}, 10*time.Millisecond)
+	require.Error(t, err)
+	require.True(t, isDepotTLSHandshakeEOF(err), err)
+	require.Equal(t, depotTLSHandshakeEOFLimit, attempts)
+	require.NoError(t, ctx.Err())
+}
+
+func TestDepotTLSHandshakeEOFLimitRequiresConsecutiveFailures(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	other := status.Error(codes.Unavailable, "worker still starting")
+	var attempts int
+	_, _, err := connectDepotSDKWithRetry(t.Context(), func(context.Context) (*client.Client, error) {
+		attempts++
+		if attempts == depotTLSHandshakeEOFLimit {
+			return nil, other
+		}
+
+		return nil, handshakeEOF
+	}, &uiex.BuilderMeta{}, 0)
+	require.ErrorIs(t, err, handshakeEOF)
+	require.Equal(t, 2*depotTLSHandshakeEOFLimit, attempts)
+}
+
+func TestDepotTLSHandshakeEOF(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "production error", err: handshakeEOF, want: true},
+		{name: "wrapped production error", err: fmt.Errorf("connecting to Depot builder: %w", handshakeEOF), want: true},
+		{name: "wrong status", err: status.Error(codes.Unknown, `connection error: desc = "transport: authentication handshake failed: EOF"`)},
+		{name: "other EOF", err: status.Error(codes.Unavailable, "error reading from server: EOF")},
+		{name: "plain text", err: errors.New(`transport: authentication handshake failed: EOF`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isDepotTLSHandshakeEOF(tc.err))
 		})
 	}
 }
@@ -378,11 +573,11 @@ func fakeDepotAPI(t *testing.T, connection *cliv1.GetBuildKitConnectionResponse)
 	t.Setenv("DEPOT_API_URL", api.URL)
 }
 
-func depotTestCert(t *testing.T) (string, string) {
+func depotTestCert(t *testing.T, serverNames ...string) (string, string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "depot test"}, DNSNames: []string{"builder.test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "depot test"}, DNSNames: append([]string{"builder.test"}, serverNames...), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})

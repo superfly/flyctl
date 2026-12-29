@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -60,11 +61,11 @@ func runUpdate(ctx context.Context) error {
 		volumeID = flag.FirstArg(ctx)
 	)
 
-	appName := appconfig.NameFromContext(ctx)
-	if volumeID == "" && appName == "" {
-		return fmt.Errorf("volume ID or app required")
+	if volumeID == "" {
+		return fmt.Errorf("volume ID required")
 	}
 
+	appName := appconfig.NameFromContext(ctx)
 	if appName == "" {
 		n, err := client.GetAppNameFromVolume(ctx, volumeID)
 		if err != nil {
@@ -72,6 +73,8 @@ func runUpdate(ctx context.Context) error {
 		}
 		appName = *n
 	}
+
+	metrics.SetAppName(appName)
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 

@@ -370,3 +370,46 @@ func TestWarnAboutIncorrectListenAddress_HonorsContextCancellation(t *testing.T)
 	assert.Less(t, elapsed, 5*time.Second,
 		"cancelled context should cut the polling short, took %s", elapsed)
 }
+
+func TestListenAddressDeadlineCancelsStalledRead(t *testing.T) {
+	client := &mockFlapsClient{GetProcessesFunc: func(ctx context.Context, a, id string) (fly.MachinePsResponse, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+			return processesWithListener(3000), nil
+		}
+	}}
+	md, ios, stderr := newListenAddressDeployment(t, client)
+	lm := machine.NewLeasableMachine(client, ios, "test-app", &fly.Machine{ID: "m1"}, false)
+
+	_, _, _, ok := md.waitForExpectedListenAddresses(context.Background(), lm, map[int]struct{}{3000: {}}, 20*time.Millisecond)
+	require.Empty(t, stderr())
+	require.False(t, ok)
+}
+
+func TestWarnAboutIncorrectListenAddress_StalledReadAfterSnapshot(t *testing.T) {
+	previousTimeout := defaultListenAddressCheckTimeout
+	defaultListenAddressCheckTimeout = time.Second
+	t.Cleanup(func() { defaultListenAddressCheckTimeout = previousTimeout })
+
+	calls := 0
+	client := &mockFlapsClient{GetProcessesFunc: func(ctx context.Context, _, _ string) (fly.MachinePsResponse, error) {
+		calls++
+		if calls == 1 {
+			return processesWithoutListener(), nil
+		}
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}}
+	md, ios, stderr := newListenAddressDeployment(t, client)
+	lm := machine.NewLeasableMachine(client, ios, "test-app", &fly.Machine{ID: "m1"}, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	md.warnAboutIncorrectListenAddress(ctx, lm)
+
+	require.Equal(t, 2, calls)
+	require.Contains(t, stderr(), "not listening on the expected address")
+}

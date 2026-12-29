@@ -6,11 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -1103,6 +1108,129 @@ func TestRunUsersSetDatabasesRefusesUsersBeforePrompting(t *testing.T) {
 
 			require.EqualError(t, RunUsersSetDatabases(ctx, "mpg-123"), tt.wantErr)
 			require.Empty(t, stdout.String())
+		})
+	}
+}
+
+// A create user error from the public API names the cluster, shortens the
+// body, keeps the Request ID and, when the user may exist, says to check.
+func TestRunUsersCreatePublicAPIError(t *testing.T) {
+	ctx, _, _ := usersTestContext(t, false)
+	require.NoError(t, flag.SetString(ctx, "username", "new_user"))
+	require.NoError(t, flag.SetString(ctx, "role", "writer"))
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(context.Context, string, flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+		return flaps.ManagedPostgresUser{}, fmt.Errorf("failed to create Managed Postgres user: %w", &flaps.FlapsError{
+			OriginalError:      errors.New("request returned non-2xx status: 502: <html>bad gateway</html>"),
+			ResponseStatusCode: http.StatusBadGateway,
+			ResponseBody:       []byte("<html>bad gateway</html>"),
+			FlyRequestId:       "req-1",
+		})
+	}})
+
+	err := RunUsersCreate(ctx, "mpg-123")
+	require.EqualError(t, err, "failed to create user: the API returned status 502 for cluster mpg-123: <html>bad gateway</html>"+
+		"; the user may have been created anyway, so run `fly mpg users list mpg-123` before retrying")
+	require.Equal(t, "req-1", flaps.GetErrorRequestID(err))
+}
+
+// An ambiguous 502 or 503 may follow successful creation. Retrying would
+// then fail with "already exists".
+func TestRunUsersCreateIsNotRetried(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	httpClient, err := fly.NewHTTPClient(nil, http.DefaultTransport)
+	require.NoError(t, err)
+
+	ctx, _, _ := usersTestContext(t, false)
+	require.NoError(t, flag.SetString(ctx, "username", "new_user"))
+	require.NoError(t, flag.SetString(ctx, "role", "writer"))
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(ctx context.Context, _ string, _ flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, nil)
+		require.NoError(t, err)
+		res, err := httpClient.Do(req)
+		require.NoError(t, err)
+		res.Body.Close()
+
+		return flaps.ManagedPostgresUser{}, &flaps.FlapsError{OriginalError: errors.New("unavailable"), ResponseStatusCode: res.StatusCode}
+	}})
+
+	require.Error(t, RunUsersCreate(ctx, "mpg-123"))
+	require.Equal(t, 1, hits)
+}
+
+func TestRunUsersCreateWakingCluster(t *testing.T) {
+	const waking = `{"error":"The cluster is waking up. Please retry shortly."}`
+	const unavailable = `{"error":"The cluster's pg-admin service is temporarily unavailable. Please retry shortly."}`
+	const listHint = "fly mpg users list mpg-123"
+	for _, tc := range []struct {
+		name     string
+		status   int
+		bodies   []string
+		timeout  time.Duration
+		wantAt   []time.Duration
+		wantErr  string
+		wantHint bool
+	}{
+		{name: "recovers", status: 503, bodies: []string{waking}, wantAt: []time.Duration{0, 5 * time.Second}},
+		{name: "attempt limit", status: 503, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 5 * time.Second, 10 * time.Second}, wantErr: "The cluster is waking up."},
+		{name: "ambiguous 503", status: 503, bodies: []string{unavailable}, wantAt: []time.Duration{0}, wantErr: "temporarily unavailable", wantHint: true},
+		{name: "waking text outside error field", status: 503, bodies: []string{`{"message":"The cluster is waking up. Please retry shortly."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is waking up.", wantHint: true},
+		{name: "ambiguous 502", status: 502, bodies: []string{waking}, wantAt: []time.Duration{0}, wantErr: "status 502", wantHint: true},
+		{name: "ambiguous after waking", status: 503, bodies: []string{waking, unavailable}, wantAt: []time.Duration{0, 5 * time.Second}, wantErr: "temporarily unavailable", wantHint: true},
+		{name: "deadline during wait", status: 503, bodies: []string{waking}, timeout: time.Second, wantAt: []time.Duration{0}, wantErr: "context deadline exceeded"},
+		{name: "waking 409 recovers", status: 409, bodies: []string{waking}, wantAt: []time.Duration{0, 5 * time.Second}},
+		{name: "waking 409 attempt limit", status: 409, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 5 * time.Second, 10 * time.Second}, wantErr: "The cluster is waking up."},
+		{name: "paused 409", status: 409, bodies: []string{`{"error":"The cluster is paused."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is paused."},
+		{name: "user exists 409", status: 409, bodies: []string{`{"error":"User already exists"}`}, wantAt: []time.Duration{0}, wantErr: "User already exists"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stdout, _ := usersTestContext(t, false)
+				if tc.timeout != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+					defer cancel()
+				}
+				require.NoError(t, flag.SetString(ctx, "username", "new_user"))
+				require.NoError(t, flag.SetString(ctx, "role", "writer"))
+
+				var calls []time.Duration
+				start := time.Now()
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(_ context.Context, id string, req flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+					require.Equal(t, "mpg-123", id)
+					require.Equal(t, flaps.CreateManagedPostgresUserRequest{Username: "new_user", Role: "writer"}, req)
+					call := len(calls)
+					calls = append(calls, time.Since(start))
+					if call >= len(tc.bodies) {
+						return flaps.ManagedPostgresUser{Username: req.Username, Role: flaps.ManagedPostgresUserRole(req.Role)}, nil
+					}
+
+					return flaps.ManagedPostgresUser{}, fmt.Errorf("create user: %w", &flaps.FlapsError{
+						ResponseStatusCode: tc.status,
+						ResponseBody:       []byte(tc.bodies[call]),
+						FlyRequestId:       fmt.Sprintf("req-%d", call+1),
+					})
+				}})
+
+				err := RunUsersCreate(ctx, "mpg-123")
+				if tc.wantErr == "" {
+					require.NoError(t, err)
+					require.Contains(t, stdout.String(), "User created successfully!")
+				} else {
+					require.ErrorContains(t, err, tc.wantErr)
+					require.Equal(t, tc.wantHint, strings.Contains(err.Error(), listHint))
+					if tc.timeout == 0 {
+						require.Equal(t, fmt.Sprintf("req-%d", len(tc.wantAt)), flaps.GetErrorRequestID(err))
+					} else {
+						require.ErrorIs(t, err, context.DeadlineExceeded)
+					}
+				}
+				require.Equal(t, tc.wantAt, calls)
+			})
 		})
 	}
 }

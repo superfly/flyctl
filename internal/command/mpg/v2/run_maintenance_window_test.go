@@ -76,7 +76,7 @@ func TestRunMaintenanceWindowShowJSON(t *testing.T) {
 	}, got)
 }
 
-func TestRunMaintenanceWindowShowAnyTime(t *testing.T) {
+func TestRunMaintenanceWindowShowPlanControlled(t *testing.T) {
 	ctx, stdout := maintenanceWindowTestContext(t, false, &mock.FlapsClient{
 		GetManagedPostgresMaintenanceWindowFunc: func(context.Context, string) (*flaps.ManagedPostgresMaintenanceWindow, error) {
 			return nil, nil
@@ -84,10 +84,10 @@ func TestRunMaintenanceWindowShowAnyTime(t *testing.T) {
 	})
 
 	require.NoError(t, RunMaintenanceWindowShow(ctx, "mpg-123"))
-	require.Equal(t, "Maintenance can run at any time on cluster mpg-123.\n", stdout.String())
+	require.Equal(t, "Cluster mpg-123 has no configurable maintenance window; its plan controls when maintenance runs.\n", stdout.String())
 }
 
-func TestRunMaintenanceWindowShowAnyTimeJSON(t *testing.T) {
+func TestRunMaintenanceWindowShowPlanControlledJSON(t *testing.T) {
 	ctx, stdout := maintenanceWindowTestContext(t, true, &mock.FlapsClient{
 		GetManagedPostgresMaintenanceWindowFunc: func(context.Context, string) (*flaps.ManagedPostgresMaintenanceWindow, error) {
 			return nil, nil

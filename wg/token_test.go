@@ -318,10 +318,12 @@ func TestConnectTokenUDPFollowsReprovision(t *testing.T) {
 	pub, priv := testKeypair(t)
 	state := &WireGuardState{Org: "test-org", LocalPublic: pub, LocalPrivate: priv}
 
-	tunnel, err := ConnectToken(context.Background(), state, gateway.endpoint(), &TokenAuth{
+	ctx, cancel := context.WithCancel(t.Context())
+	tunnel, err := ConnectToken(ctx, state, gateway.endpoint(), &TokenAuth{
 		Token:   func() string { return "FlyV1 fm2_test" },
 		OrgSlug: "test-org",
 	}, true)
+	cancel() // The establish command has finished before the gateway drops.
 	require.NoError(t, err)
 	defer tunnel.Close()
 
@@ -329,7 +331,11 @@ func TestConnectTokenUDPFollowsReprovision(t *testing.T) {
 	assert.Equal(t, directUDP("192.0.2.10"), tunnel.sendingTo())
 
 	gateway.drop(0)
-	<-gateway.ready
+	select {
+	case <-gateway.ready:
+	case <-time.After(10 * time.Second):
+		t.Fatal("tunnel did not reconnect after the establish command ended")
+	}
 
 	waitFor(t, "tunnel rebuild", func() bool {
 		st, _ := tunnel.StateAndConfig()
@@ -391,4 +397,34 @@ func TestTokenTunnelStatus(t *testing.T) {
 			}, tunnel.Status())
 		})
 	}
+}
+
+type exchangeDeadlineRecorder struct {
+	net.Conn
+	deadlines []time.Time
+}
+
+func (c *exchangeDeadlineRecorder) SetDeadline(deadline time.Time) error {
+	c.deadlines = append(c.deadlines, deadline)
+	return c.Conn.SetDeadline(deadline)
+}
+
+func TestTokenExchangeSharesPrefetchedHelloDeadline(t *testing.T) {
+	client, gateway := net.Pipe()
+	defer client.Close()
+	defer gateway.Close()
+	first, err := jsonFrame(&tokenHello{Type: "hello", Version: tokenProtoVersion, Pubkey: testGatewayPubkey})
+	require.NoError(t, err)
+	go func() {
+		var auth tokenAuthPacket
+		if readJSONFrame(gateway, &auth) == nil {
+			_ = writeJSONFrame(gateway, &tokenResult{Type: "ok", PeerIP: "fdaa::1"})
+		}
+	}()
+	start := time.Now().Add(-tokenHelloTimeout / 2)
+	recorder := &exchangeDeadlineRecorder{Conn: client}
+	conn := &gatewayHelloConn{Conn: recorder, first: first, exchangeStart: start}
+	_, err = tokenExchange(conn, &TokenAuth{}, "test-token")
+	require.NoError(t, err)
+	require.Equal(t, []time.Time{start.Add(tokenHelloTimeout), start.Add(tokenExchangeTimeout), {}}, recorder.deadlines)
 }
