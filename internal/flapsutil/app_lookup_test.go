@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -125,6 +126,66 @@ func TestInitialAppLookup(t *testing.T) {
 					require.Contains(t, flyerr.GetErrorSuggestion(err), "Retry the command")
 				} else {
 					require.Empty(t, flyerr.GetErrorSuggestion(err))
+				}
+			})
+		})
+	}
+}
+
+// Two ten-minute GETs exhaust fly-go's elapsed budget before its third attempt.
+func TestInitialAppLookupElapsedBudget(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "")
+	for _, outcome := range []string{"success", "persistent EOF", "redirect", "partial headers"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				transport := lookupRoundTrip(func(r *http.Request) (*http.Response, error) {
+					require.Equal(t, http.MethodGet, r.Method)
+					require.Equal(t, "/v1/apps/example", r.URL.Path)
+					calls++
+					if calls <= 2 {
+						time.Sleep(10 * time.Minute)
+						if calls == 1 && outcome == "partial headers" {
+							httptrace.ContextClientTrace(r.Context()).GotFirstResponseByte()
+						}
+						return nil, io.EOF
+					}
+
+					require.Equal(t, 3, calls)
+					deadline, ok := r.Context().Deadline()
+					require.True(t, ok)
+					require.Equal(t, 5*time.Second, time.Until(deadline))
+					switch outcome {
+					case "success":
+						body := io.NopCloser(strings.NewReader(`{"name":"example"}`))
+						return &http.Response{Request: r, StatusCode: http.StatusOK, Body: body}, nil
+					case "redirect":
+						header := http.Header{"Location": {"/v1/apps/example"}}
+						return &http.Response{Request: r, StatusCode: http.StatusTemporaryRedirect, Header: header, Body: http.NoBody}, nil
+					default:
+						return nil, io.EOF
+					}
+				})
+				ctx := t.Context()
+				client, err := NewClientWithOptions(ctx, flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: transport})
+				require.NoError(t, err)
+				app, err := GetInitialApp(NewContextWithClient(ctx, client), "example")
+				if outcome == "partial headers" {
+					require.Equal(t, 2, calls)
+					require.ErrorIs(t, err, io.EOF)
+					require.Empty(t, flyerr.GetErrorSuggestion(err))
+					return
+				}
+				require.Equal(t, 3, calls)
+				switch outcome {
+				case "success":
+					require.NoError(t, err)
+					require.Equal(t, "example", app.Name)
+				case "persistent EOF":
+					require.ErrorIs(t, err, io.EOF)
+					require.Contains(t, flyerr.GetErrorSuggestion(err), "Retry the command")
+				case "redirect":
+					require.ErrorContains(t, err, "app lookup retry limit reached")
 				}
 			})
 		})
