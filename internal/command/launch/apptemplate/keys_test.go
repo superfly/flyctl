@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -206,12 +207,16 @@ func TestLoadRefusesKeys(t *testing.T) {
 	}
 }
 
-func launchKeys(t *testing.T, root, failOn string) (printed string, secrets map[string]string, err error) {
+func fakeLaunch(t *testing.T, root, target, failOn string) (printed, input string, err error) {
+	t.Helper()
 	fake := t.TempDir()
 	stdin := filepath.Join(fake, "stdin")
 	script := fmt.Sprintf(`#!/bin/sh
 echo "$@" >> '%s/args'
-[ "$1 $2" = "secrets import" ] && cat > '%s'
+case "$1 $2" in
+"secrets import" | "sprites exec") cat > '%s' ;;
+"sprites url") echo '{"url":"https://example.sprites.app"}' ;;
+esac
 if [ "$1 $2" = '%s' ]; then echo "refused" >&2; exit 1; fi
 exit 0
 `, root, stdin, failOn)
@@ -226,13 +231,16 @@ exit 0
 	t.Setenv("TMPDIR", filepath.Join(root, "tmp"))
 	t.Setenv("LOG_LEVEL", "debug")
 
-	dir := writeTemplate(t, "example", map[string]string{TemplateFile: keySpec()})
+	dir := writeTemplate(t, "example", map[string]string{
+		TemplateFile:      keySpec() + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n",
+		"sprite/setup.sh": "#!/bin/sh\necho ready\n",
+	})
 	flags := pflag.NewFlagSet("launch", pflag.ContinueOnError)
 	flags.String("name", "example-test-abcd", "")
-	flags.String("target", "", "")
+	flags.String("target", target, "")
 	flags.String("region", "iad", "")
 	flags.Bool("yes", true, "")
-	flags.StringArray("input", []string{"ADMIN_EMAIL=me@example.com"}, "")
+	flags.StringArray("input", []string{"ADMIN_EMAIL=o'brien@example.com"}, "")
 
 	ios, _, out, errOut := iostreams.Test()
 	ctx := iostreams.NewContext(context.Background(), ios)
@@ -254,11 +262,17 @@ exit 0
 
 	data, readErr := os.ReadFile(stdin)
 	require.NoError(t, readErr)
+	return out.String() + errOut.String() + fmt.Sprint(err), string(data), err
+}
+
+func launchKeys(t *testing.T, root, failOn string) (printed string, secrets map[string]string, err error) {
+	t.Helper()
+	printed, input, err := fakeLaunch(t, root, "machine", failOn)
 	secrets = map[string]string{}
-	for _, m := range regexp.MustCompile(`(?ms)^([A-Z_]+)="""(.*?)"""$`).FindAllStringSubmatch(string(data), -1) {
+	for _, m := range regexp.MustCompile(`(?ms)^([A-Z_]+)="""(.*?)"""$`).FindAllStringSubmatch(input, -1) {
 		secrets[m[1]] = m[2]
 	}
-	return out.String() + errOut.String() + fmt.Sprint(err), secrets, err
+	return printed, secrets, err
 }
 
 func keyParts(t *testing.T, secrets map[string]string) []string {
@@ -333,4 +347,42 @@ func TestFailedLaunchNeverShowsAKey(t *testing.T) {
 			assertNoKey(t, root, printed, secrets)
 		})
 	}
+}
+
+func TestSpriteInputsStayOffTheCommandLine(t *testing.T) {
+	root := t.TempDir()
+	printed, input, err := fakeLaunch(t, root, "sprite", "")
+	require.NoError(t, err)
+
+	password := regexp.MustCompile(`(?m)^export ADMIN_PASSWORD='([A-Za-z0-9]{24})'$`).FindStringSubmatch(input)
+	require.NotNil(t, password)
+	assert.Contains(t, input, "export PUBLIC_URL='https://example.sprites.app'\n")
+	assert.Contains(t, input, `export ADMIN_EMAIL='o'\''brien@example.com'`+"\n")
+
+	args, err := os.ReadFile(filepath.Join(root, "args"))
+	require.NoError(t, err)
+	assert.Contains(t, string(args), "sprites exec -o acme -s example-test-abcd -- bash\n")
+	for _, value := range []string{"brien@example.com", password[1], "https://one.example"} {
+		assert.NotContains(t, string(args), value)
+	}
+	assert.NotContains(t, printed, "brien@example.com")
+	assert.Equal(t, 1, strings.Count(printed, password[1]))
+}
+
+func TestSpriteSetupRuns(t *testing.T) {
+	home := t.TempDir()
+	value := `it's "$(id)" \ $HOME`
+	inputs := []InputValue{{Input: Input{Name: "NOTE"}, Value: value}}
+	cmd := exec.Command("bash")
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	cmd.Stdin = strings.NewReader(spriteSetup("#!/bin/bash\nprintf '%s|%s' \"$PUBLIC_URL\" \"$NOTE\"\nexit 7\n\n", "https://a.example", inputs))
+	out, err := cmd.Output()
+
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 7, exit.ExitCode())
+	assert.Equal(t, "https://a.example|"+value, string(out))
+	saved, err := os.ReadFile(filepath.Join(home, "setup.sh"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(saved), value)
 }

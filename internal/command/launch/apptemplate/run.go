@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -510,7 +509,7 @@ func (l *launch) machine(ctx context.Context) error {
 }
 
 // sprite runs the template's setup script on a new Sprite, with each input
-// and PUBLIC_URL as environment variables.
+// and PUBLIC_URL as environment variables, all sent on standard input.
 func (l *launch) sprite(ctx context.Context) error {
 	t, r := l.t, l.r
 
@@ -547,23 +546,35 @@ func (l *launch) sprite(ctx context.Context) error {
 	}
 	l.keepShown(given)
 
-	setup := filepath.ToSlash(t.Targets.Sprite.Setup)
-	if err := os.Chmod(filepath.Join(r.dir, filepath.FromSlash(setup)), 0o644); err != nil {
+	script, err := os.ReadFile(filepath.Join(t.Dir, t.Targets.Sprite.Setup))
+	if err != nil {
 		return err
 	}
-	args = []string{"sprites", "exec", "-o", l.org, "-s", l.app, "--file", setup + ":/home/sprite/setup.sh", "-e", "PUBLIC_URL=" + l.values.AppURL}
-	shown := slices.Clone(args)
+	sent := []string{"PUBLIC_URL"}
 	for _, in := range l.inputs {
-		args = append(args, "-e", in.Input.Name+"="+in.Value)
-		shown = append(shown, "-e", in.Input.Name+"=…")
+		sent = append(sent, in.Input.Name)
 	}
-	args = append(args, "--", "bash", "/home/sprite/setup.sh")
-	shown = append(shown, "--", "bash", "/home/sprite/setup.sh")
-
-	r.show("input values not shown", shown...)
+	args = []string{"sprites", "exec", "-o", l.org, "-s", l.app, "--", "bash"}
+	r.show("standard input: "+strings.Join(append(sent, t.Targets.Sprite.Setup), ", "), args...)
 	cmd := exec.CommandContext(ctx, r.self, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = r.dir, r.errOut, r.errOut
+	cmd.Stdin = strings.NewReader(spriteSetup(string(script), l.values.AppURL, l.inputs))
 	return cmd.Run()
+}
+
+func spriteSetup(script, url string, inputs []InputValue) string {
+	var b strings.Builder
+	export := func(name, value string) {
+		fmt.Fprintf(&b, "export %s='%s'\n", name, strings.ReplaceAll(value, "'", `'\''`))
+	}
+	export("PUBLIC_URL", url)
+	for _, in := range inputs {
+		export(in.Input.Name, in.Value)
+	}
+	b.WriteString("set -e\ncat > ~/setup.sh <<'SETUP_SH'\n")
+	b.WriteString(strings.TrimRight(script, "\n"))
+	b.WriteString("\nSETUP_SH\nbash ~/setup.sh\n")
+	return b.String()
 }
 
 // secrets fills [secrets] and [secret_files] and adds the inputs: the app's
