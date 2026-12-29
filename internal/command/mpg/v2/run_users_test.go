@@ -281,6 +281,7 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		username       string
 		role           string
 		databases      []string
+		wantDatabases  []string // the request's, when not databases itself
 		publicErr      error
 		legacyErr      error
 		wantPublic     bool
@@ -294,6 +295,7 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		{name: "public success", username: "new_user", role: "writer", wantPublic: true, wantContains: []string{"Databases: all"}, wantMissing: []string{"grants access with SQL"}},
 		{name: "custom accepted with every database", username: "analyst", role: "custom", wantPublic: true, wantContains: []string{"Role: custom", "Databases: all", "custom users can't read or write anything until an admin user grants access with SQL."}},
 		{name: "custom limited to databases", username: "analyst", role: "custom", databases: []string{"app1", "app2"}, wantPublic: true, wantContains: []string{"Databases: app1, app2", "grants access with SQL"}},
+		{name: "databases sorted and sent once", username: "analyst", role: "custom", databases: []string{"b", "a", "b"}, wantDatabases: []string{"a", "b"}, wantPublic: true, wantContains: []string{"Databases: a, b"}},
 		{name: "database without role means custom", username: "analyst", databases: []string{"app1"}, wantPublic: true, wantContains: []string{"Using role custom", "Role: custom", "Databases: app1"}},
 		{name: "404 with databases does not fall back", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: wrappedNotFound(), wantPublic: true, wantErr: "failed to create user: limiting a user to databases isn't available yet", wantSuggestion: "Leave out --database to give the user every database, or try again later."},
 		{name: "wrapped 404 fallback", username: "new_user", role: "reader", publicErr: wrappedNotFound(), wantPublic: true, wantLegacy: true},
@@ -323,7 +325,11 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 				if wantRole == "" {
 					wantRole = "custom"
 				}
-				require.Equal(t, flaps.CreateManagedPostgresUserRequest{Username: tt.username, Role: wantRole, Databases: tt.databases}, req)
+				wantDatabases := tt.databases
+				if tt.wantDatabases != nil {
+					wantDatabases = tt.wantDatabases
+				}
+				require.Equal(t, flaps.CreateManagedPostgresUserRequest{Username: tt.username, Role: wantRole, Databases: wantDatabases}, req)
 
 				return flaps.ManagedPostgresUser{
 					Username:         tt.username,
@@ -509,6 +515,14 @@ func TestRunUsersSetDatabases(t *testing.T) {
 			yes:        true,
 			wantReq:    &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1", "app2"}},
 			wantStdout: []string{"Updating databases for user analyst in cluster mpg-123...", "User databases updated successfully!", "Name: analyst", "Databases: app1, app2"},
+		},
+		{
+			name:       "databases sorted and sent once",
+			username:   "analyst",
+			databases:  []string{"b", "a", "b"},
+			yes:        true,
+			wantReq:    &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"a", "b"}},
+			wantStdout: []string{"  Databases: a, b\n"},
 		},
 		{
 			name:       "every database needs no confirmation",

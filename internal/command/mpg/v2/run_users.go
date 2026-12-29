@@ -127,15 +127,34 @@ func promptUserDatabases(ctx context.Context, clusterID string, limited bool, cu
 	return selected, nil
 }
 
-// databasesFlag returns --database, or nil when it isn't given. The API
-// rejects an empty list, so nil is what means every database.
-func databasesFlag(ctx context.Context) []string {
-	databases := flag.GetStringArray(ctx, "database")
-	if len(databases) == 0 {
+// CheckDatabasesFlag refuses a --database that names nothing. An empty value
+// would otherwise read as "no limit".
+func CheckDatabasesFlag(ctx context.Context) error {
+	if !flag.IsSpecified(ctx, "database") {
 		return nil
 	}
 
-	return databases
+	databases := flag.GetStringArray(ctx, "database")
+	empty := func(database string) bool { return strings.TrimSpace(database) == "" }
+	if len(databases) == 0 || slices.ContainsFunc(databases, empty) {
+		return errors.New("--database can't be empty")
+	}
+
+	return nil
+}
+
+// databasesFlag returns --database sorted and without duplicates, or nil when
+// it isn't given. The API rejects an empty list, so nil is what means every
+// database.
+func databasesFlag(ctx context.Context) []string {
+	if !flag.IsSpecified(ctx, "database") {
+		return nil
+	}
+
+	databases := slices.Clone(flag.GetStringArray(ctx, "database"))
+	slices.Sort(databases)
+
+	return slices.Compact(databases)
 }
 
 // publicUserToLegacy converts the public response to the legacy output shape.

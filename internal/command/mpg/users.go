@@ -137,9 +137,12 @@ To give an app a connection string for the new user, use
 }
 
 func runUsersCreate(ctx context.Context) error {
-	// Refused before any lookup or prompt: no answer can make it valid.
+	// Refused before any lookup or prompt: no answer can make them valid.
+	if err := cmdv2.CheckDatabasesFlag(ctx); err != nil {
+		return err
+	}
 	role := flag.GetString(ctx, "role")
-	if len(flag.GetStringArray(ctx, "database")) > 0 && role != "" && role != string(flaps.ManagedPostgresUserRoleCustom) {
+	if flag.IsSpecified(ctx, "database") && role != "" && role != string(flaps.ManagedPostgresUserRoleCustom) {
 		return errors.New("--database needs --role custom: only custom users can be limited to databases")
 	}
 
@@ -150,7 +153,7 @@ func runUsersCreate(ctx context.Context) error {
 	}
 
 	if cluster.Version == mpg.VersionV1 {
-		if len(flag.GetStringArray(ctx, "database")) > 0 {
+		if flag.IsSpecified(ctx, "database") {
 			return fmt.Errorf("--database is not supported for v1 clusters; migrate the cluster to v2 first")
 		}
 
@@ -270,6 +273,14 @@ cluster from lists in a terminal. Not available for v1 clusters.`
 }
 
 func runUsersSetDatabases(ctx context.Context) error {
+	// Refused before any lookup or prompt: no answer can make them valid.
+	if err := cmdv2.CheckDatabasesFlag(ctx); err != nil {
+		return err
+	}
+	if flag.IsSpecified(ctx, "database") && flag.GetBool(ctx, "all-databases") {
+		return errors.New("use either --database or --all-databases")
+	}
+
 	clusterID := flag.FirstArg(ctx)
 	if config.FromContext(ctx).JSONOutput {
 		// Prompts write to stdout, so with --json nothing may be asked.

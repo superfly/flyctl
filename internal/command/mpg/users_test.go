@@ -137,3 +137,37 @@ func TestRunUsersCreateRefusesDatabaseWithBuiltInRoleBeforeAnyCall(t *testing.T)
 	require.EqualError(t, runUsersCreate(ctx), "--database needs --role custom: only custom users can be limited to databases")
 	require.Empty(t, stdout.String())
 }
+
+func TestUsersEmptyDatabaseRefusedBeforeLookup(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cmd  *cobra.Command
+		run  func(context.Context) error
+		args []string
+	}{
+		"create":        {newUsersCreate(), runUsersCreate, []string{"mpg-123", "-u", "x", "-r", "custom", "--database", ""}},
+		"set-databases": {newUsersSetDatabases(), runUsersSetDatabases, []string{"mpg-123", "-u", "x", "--database", "", "--all-databases", "--yes"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, tc.cmd.Flags().Parse(tc.args))
+			io, _, stdout, _ := iostreams.Test()
+			ctx := iostreams.NewContext(context.Background(), io)
+			ctx = config.NewContext(ctx, &config.Config{})
+			ctx = flagctx.NewContext(ctx, tc.cmd.Flags())
+			// No client context: a cluster lookup would panic.
+			require.EqualError(t, tc.run(ctx), "--database can't be empty")
+			require.Empty(t, stdout.String())
+		})
+	}
+}
+
+func TestUsersSetDatabasesBothFlagsRefusedFirst(t *testing.T) {
+	cmd := newUsersSetDatabases()
+	require.NoError(t, cmd.Flags().Parse([]string{"mpg-123", "-u", "x", "--database", "a", "--all-databases"}))
+	io, _, stdout, _ := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), io)
+	ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+	ctx = flagctx.NewContext(ctx, cmd.Flags())
+	// No client context: a cluster lookup would panic.
+	require.EqualError(t, runUsersSetDatabases(ctx), "use either --database or --all-databases")
+	require.Empty(t, stdout.String())
+}
