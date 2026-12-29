@@ -74,6 +74,8 @@ type dockerClientFactory struct {
 	// usedManagedBuilder records the builder path actually selected after
 	// applying the per-user managed-builder override.
 	usedManagedBuilder bool
+	// trialBuilder records whether the selected builder is subject to the trial runtime limit.
+	trialBuilder bool
 }
 
 func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Client, appName string, streams *iostreams.IOStreams, connectOverWireguard, recreateBuilder bool, fallback *DepotFallback) *dockerClientFactory {
@@ -120,6 +122,8 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 				}
 
 				provisioner := NewProvisionerUiexOrg(org)
+				_, hostOverride := os.LookupEnv("FLY_RCHAB_OVERRIDE_HOST")
+				f.trialBuilder = provisioner.orgTrial && !hostOverride
 				provisioner.preserveExisting = fallback.usingDocker()
 				builderMachine, builderApp, err = provisioner.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), recreateBuilder)
 				if err != nil {
