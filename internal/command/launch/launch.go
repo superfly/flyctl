@@ -600,7 +600,7 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 	appCtx := requestauth.WithOrganizations(ctx, org.InternalNumericID)
 	createCtx := appCtx
 	derived := appNameIsDerived(state.PlanSource)
-	if derived && state.tentativeAppName {
+	if derived {
 		// A 502 or 503 can hide a successful create. Replaying the POST
 		// could turn our own success into a name conflict.
 		createCtx = fly.WithoutHTTPRetries(appCtx)

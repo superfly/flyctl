@@ -131,6 +131,7 @@ func TestLaunchDirectoryNameConflict(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer string
 		ci, noPrompt bool
+		yes          bool
 		failCreate   int
 		wantErr      error
 	}{
@@ -143,12 +144,19 @@ func TestLaunchDirectoryNameConflict(t *testing.T) {
 		{name: "CI with a terminal", answer: "y\r", ci: true, wantErr: conflict},
 		{name: "ambiguous first create", failCreate: 1, wantErr: unavailable},
 		{name: "ambiguous second create", answer: "y\r", failCreate: 2, wantErr: unavailable},
+		{name: "--yes with a name conflict", yes: true},
+		{name: "--yes ambiguous first create", yes: true, failCreate: 1, wantErr: unavailable},
+		{name: "--yes ambiguous second create", yes: true, failCreate: 2, wantErr: unavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "my-app")
 			writeFiles(t, dir, dockerfileApp)
 			t.Chdir(dir)
-			ctx, _, _ := newManifestEnv().launchContext(t, dir, "--no-deploy")
+			args := []string{"--no-deploy"}
+			if tc.yes {
+				args = append(args, "--yes")
+			}
+			ctx, _, _ := newManifestEnv().launchContext(t, dir, args...)
 			if tc.ci {
 				t.Setenv("CI", "1")
 			}
@@ -203,10 +211,10 @@ func TestLaunchDirectoryNameConflict(t *testing.T) {
 			err = run(ctx)
 			server.Close()
 			require.ErrorIs(t, err, tc.wantErr)
-			wantPrompt := !tc.ci && !tc.noPrompt && tc.failCreate != 1
+			wantPrompt := !tc.yes && !tc.ci && !tc.noPrompt && tc.failCreate != 1
 			assert.Equal(t, wantPrompt, strings.Contains(out.String(), "Create a new app with a generated name?"))
 			want := []string{"GET /v1/apps/my-app?wait=false", "POST /v1/apps?wait=true my-app"}
-			if tc.failCreate != 1 {
+			if !tc.yes && tc.failCreate != 1 {
 				want = append(want, "GET /v1/apps/my-app")
 			}
 			if tc.wantErr == nil || tc.failCreate == 2 {
