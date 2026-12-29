@@ -641,7 +641,7 @@ func TestValidateVolumeConfigVolumeNotInConfig(t *testing.T) {
 		err := run(t, false)
 		require.ErrorIs(t, err, prompt.ErrNonInteractive)
 		require.ErrorContains(t, err, "[mounts]")
-		require.True(t, flyerr.IsExpected(err))
+		require.False(t, flyerr.IsExpected(err))
 	})
 
 	t.Run("--yes confirms", func(t *testing.T) {
