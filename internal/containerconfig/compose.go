@@ -256,9 +256,9 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	parser := shellwords.Parser{ParseComment: comments}
 	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
 
-	if !comments && strings.Contains(s, "$") && strings.Contains(s, "(") {
+	if !comments && (strings.Contains(s, "\\\n") || strings.Contains(s, "(")) {
 		var err error
-		s, err = literalDollarGroups(s)
+		s, err = quoteCommandLiterals(s)
 		if err != nil {
 			return nil, err
 		}
@@ -267,19 +267,35 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	return parser.Parse(s)
 }
 
-// shellwords 1.0.15 recognized $(...) from the word after unquoting.
-// 1.0.17 looks at the input instead. Move a quoted or escaped dollar next
-// to the opening parenthesis so "pre$"(date) becomes "pre"$(date).
-func literalDollarGroups(s string) (string, error) {
+// In flyctl's Compose arguments, a backslash-newline contributes a newline
+// and $(...) is literal up to the first unescaped ')'. Since 1.0.18,
+// shellwords joins lines and parses nested groups unless we quote them.
+func quoteCommandLiterals(s string) (string, error) {
 	var out strings.Builder
-	var end, prev byte
-	start, dollar := 0, -1
+	var end, prev, beforePrev byte
+	start := 0
 	for i := 0; i < len(s); i++ {
-		pos, c := i, s[i]
+		c := s[i]
 		switch {
 		case c == '\\' && end != '\'' && i+1 < len(s):
 			i++
 			c = s[i]
+			if c == '\n' && (end == 0 || end == '"') {
+				// Spell the newline as \n so shellwords keeps it in the word.
+				out.WriteString(s[start:i])
+				out.WriteByte('n')
+				start = i + 1
+			}
+		case end == ')' && c == '(':
+			return "", fmt.Errorf("invalid command line string")
+		case end == ')' && c == ')':
+			// Quote just the parentheses and their contents, leaving
+			// the dollar as written. Even an unmatched apostrophe is data.
+			out.WriteByte('\'')
+			out.WriteString(strings.ReplaceAll(s[start:i+1], "'", `'\''`))
+			out.WriteByte('\'')
+			start = i + 1
+			end = 0
 		case end != 0 && c == end:
 			end = 0
 			if c == '\'' || c == '"' {
@@ -291,28 +307,19 @@ func literalDollarGroups(s string) (string, error) {
 		case end == 0 && c == '`':
 			end = c
 		case end == 0 && c == '(' && prev == '$':
-			// A backslash that survives unquoting prevents grouping in 1.0.15.
-			if dollar < 0 {
+			// The dollar can be quoted or escaped, but a backslash
+			// that survives unquoting prevents grouping.
+			if beforePrev == '\\' {
 				return "", fmt.Errorf("invalid command line string")
 			}
-			if dollar != i-1 {
-				out.WriteString(s[start:dollar])
-				if s[dollar] == '\\' {
-					dollar++
-				}
-				out.WriteString(s[dollar+1 : i])
-				out.WriteByte('$')
-				start = i
-			}
+			out.WriteString(s[start:i])
+			start = i
 			end = ')'
 		}
-		if c == '$' {
-			dollar = pos
-			if prev == '\\' {
-				dollar = -1
-			}
-		}
-		prev = c
+		beforePrev, prev = prev, c
+	}
+	if end == ')' {
+		return "", fmt.Errorf("invalid command line string")
 	}
 	if start == 0 {
 		return s, nil

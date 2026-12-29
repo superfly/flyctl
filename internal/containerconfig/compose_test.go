@@ -134,6 +134,14 @@ func TestComposeCommandForms(t *testing.T) {
 	}{
 		{name: "string command", yaml: `command: redis-server  --appendonly yes`, command: []string{"redis-server", "--appendonly", "yes"}},
 		{name: "folded command", yaml: "command: >\n      echo a\n      b\n", command: []string{"echo", "a", "b"}},
+		{name: "escaped newlines", yaml: `command: |-
+  worker --label=first\
+  second \
+   --flag`, command: []string{"worker", "--label=first\nsecond", "\n", "--flag"}},
+		{name: "literal backslashes", yaml: `entrypoint: |-
+  worker 'first\
+  second' end\\
+  next`, entrypoint: []string{"worker", "first\\\nsecond", "end\\", "next"}},
 		{name: "quoted entrypoint", yaml: `entrypoint: sh -c "a && b"`, entrypoint: []string{"sh", "-c", "a && b"}},
 		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
 		{name: "escaped dollar in command", yaml: `command: 'echo \$(date) $HOME'`, command: []string{"echo", "$(date)", "$HOME"}},
@@ -212,6 +220,7 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"nested quotes", `echo "quoted 'a b' $(date)" \$(date)`, []string{"echo", "quoted 'a b' $(date)", "$(date)"}},
 		{"mixed groups", `echo $(date) \$(printf "%s" 'a b')`, []string{"echo", "$(date)", `$(printf "%s" 'a b')`}},
 		{"quotes inside group", `echo \$(echo 'hi') \$(date)`, []string{"echo", "$(echo 'hi')", "$(date)"}},
+		{"apostrophe inside group", `echo $(don't stop)`, []string{"echo", "$(don't stop)"}},
 		{"quoted nested group", `echo "$(outer $(inner))" \$(date)`, []string{"echo", "$(outer $(inner))", "$(date)"}},
 		{"escaped closing parenthesis", `echo \$(a\)b) \$(date)`, []string{"echo", `$(a\)b)`, "$(date)"}},
 		{"adjacent groups", `echo \$(date)\$(uname)`, []string{"echo", "$(date)$(uname)"}},
@@ -222,6 +231,7 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"escaped newline", "echo a\\\nb \\$(date)", []string{"echo", "a\nb", "$(date)"}},
 		{"escaped newline in quotes", "echo \"a\\\nb\" \\$(date)", []string{"echo", "a\nb", "$(date)"}},
 		{"escaped newline in group", "echo \\$(echo a\\\nb)", []string{"echo", "$(echo a\\\nb)"}},
+		{"escaped newline in backticks", "echo `a\\\nb`", []string{"echo", "`a\\\nb`"}},
 
 		// A literal backslash before the dollar makes the unquoted '(' invalid.
 		{"double backslash", `echo \\$(date)`, nil},
@@ -238,6 +248,7 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"unclosed quote", `echo \$(date) "`, nil},
 		{"extra closing parenthesis", `echo \$(date) )`, nil},
 		{"newline before parenthesis", "echo \\$\\\n(date)", nil},
+		{"newline after plain dollar", "echo $\\\n(date)", nil},
 		{"trailing escape", `echo \$(date) \`, nil},
 	} {
 		for _, field := range []string{"command", "entrypoint"} {
