@@ -81,6 +81,34 @@ func accessCell(access []accessJSON) string {
 	return strings.Join(cells, ", ")
 }
 
+// accessColumn fills the access of a list, one grantee at a time. After the
+// first call that fails it says why on stderr, stops asking, and leaves the
+// rest nil: the list itself is never lost to it.
+type accessColumn struct {
+	clusterID string
+	stopped   bool
+}
+
+func (c *accessColumn) of(ctx context.Context, grantee string) ([]accessJSON, error) {
+	if c.stopped {
+		return nil, nil
+	}
+	access, err := listAccess(ctx, c.clusterID, grantee)
+	if err == nil || ctx.Err() != nil {
+		return access, ctx.Err()
+	}
+	c.stopped = true
+	errOut := iostreams.FromContext(ctx).ErrOut
+	switch {
+	case !notUpdatedYet(err):
+		fmt.Fprintf(errOut, "Warning: %v\n", err)
+	case !config.FromContext(ctx).JSONOutput:
+		fmt.Fprintln(errOut, "This cluster doesn't report access yet.")
+	}
+
+	return nil, nil
+}
+
 // CheckAccessFlags refuses the flags of grant, or of revoke, that can't work,
 // before any lookup.
 func CheckAccessFlags(ctx context.Context, kind GranteeKind, grant bool) error {

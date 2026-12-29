@@ -70,7 +70,16 @@ func selectRole(ctx context.Context, clusterID string) (string, error) {
 	return roles[index].Name, nil
 }
 
-// RunRolesList lists a cluster's group roles. It calls the Machines API only.
+// roleJSON is a group role in roles list --json. Access is null when it isn't
+// known.
+type roleJSON struct {
+	Name        string       `json:"name"`
+	MemberCount int          `json:"member_count"`
+	Access      []accessJSON `json:"access"`
+}
+
+// RunRolesList lists a cluster's group roles and the access each was given.
+// It calls the Machines API only.
 func RunRolesList(ctx context.Context, clusterID string) error {
 	cfg := config.FromContext(ctx)
 	io := iostreams.FromContext(ctx)
@@ -80,7 +89,15 @@ func RunRolesList(ctx context.Context, clusterID string) error {
 	if err != nil {
 		return err
 	}
-	roles := list.Roles
+	column := accessColumn{clusterID: clusterID}
+	roles := make([]roleJSON, 0, len(list.Roles))
+	for _, role := range list.Roles {
+		access, err := column.of(ctx, role.Name)
+		if err != nil {
+			return err
+		}
+		roles = append(roles, roleJSON{Name: role.Name, MemberCount: role.MemberCount, Access: access})
+	}
 
 	if cfg.JSONOutput {
 		return render.JSON(out, roles)
@@ -94,9 +111,13 @@ func RunRolesList(ctx context.Context, clusterID string) error {
 	} else {
 		rows := make([][]string, 0, len(roles))
 		for _, role := range roles {
-			rows = append(rows, []string{role.Name, fmt.Sprint(role.MemberCount)})
+			access := "-"
+			if role.Access != nil {
+				access = accessCell(role.Access)
+			}
+			rows = append(rows, []string{role.Name, fmt.Sprint(role.MemberCount), access})
 		}
-		if err := render.Table(out, "", rows, "Name", "Members"); err != nil {
+		if err := render.Table(out, "", rows, "Name", "Members", "Access"); err != nil {
 			return err
 		}
 	}
