@@ -495,7 +495,7 @@ func TestAllMachinesHealthyNeedsEveryCheckPassing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bg := &blueGreen{}
-			require.Equal(t, tc.want, bg.allMachinesHealthy(tc.states))
+			require.Equal(t, tc.want, bg.allMachinesHealthy(&greenHealthResults{checks: tc.states}))
 		})
 	}
 }
