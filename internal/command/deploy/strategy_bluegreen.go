@@ -707,8 +707,8 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 					bg.healthLock.Unlock()
 				}
 				next := time.Now().Add(interval)
-				status, verified := checks.status(m.Machine(), updateMachine, func() int64 {
-					return bg.greenStart(waitCtx, updateMachine, diagnostics)
+				status, verified := checks.status(m.Machine(), updateMachine, func() []*fly.MachineEvent {
+					return bg.greenHistory(waitCtx, updateMachine, diagnostics)
 				})
 				if waitCtx.Err() != nil {
 					return

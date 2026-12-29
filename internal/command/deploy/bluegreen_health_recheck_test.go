@@ -3,6 +3,7 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -58,6 +59,7 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 		{"duplicate", fallback, nil},
 		{"unrelated", fallback, nil},
 		{"stale", fallback, nil},
+		{"passing before start recorded", fallback, nil},
 		{"missing timestamp", fallback, nil},
 		{"missing start", fallback, nil},
 		{"wrong machine", fallback, nil},
@@ -165,6 +167,10 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 						case "stale":
 							old := start.Add(-second)
 							got.Checks[1].UpdatedAt = &old
+						case "passing before start recorded":
+							got.Events = append(got.Events, &fly.MachineEvent{Type: "launch", Status: "created", Timestamp: start.Add(-second).UnixMilli()})
+							stamp := start.Add(-time.Millisecond)
+							got.Checks[1].UpdatedAt = &stamp
 						case "missing timestamp":
 							got.Checks[1].UpdatedAt = nil
 						case "missing start":
@@ -232,6 +238,84 @@ func (c *greenHistoryClient) GetMachineEvents(ctx context.Context, _, _ string, 
 	*out.(*[]*fly.MachineEvent) = c.events
 
 	return nil
+}
+
+func TestBlueGreenHealthFirstPass(t *testing.T) {
+	for _, tc := range []struct {
+		name, event, state string
+		metadata           int
+		offset             time.Duration
+		wantErr            error
+	}{
+		{"launch", "launch", "created", 0, -time.Millisecond, nil},
+		{"restart", "restart", "starting", 0, -40 * time.Millisecond, nil},
+		{"metadata during startup", "start", "starting", 1, -40 * time.Millisecond, nil},
+		{"launch outside snapshot", "launch", "created", 4, -time.Millisecond, nil},
+		{"start outside snapshot", "start", "starting", 5, -40 * time.Millisecond, nil},
+		{"previous run", "restart", "starting", 0, -time.Second, ErrWaitTimeout},
+		{"exit without a new run boundary", "exit", "stopped", 0, -40 * time.Millisecond, ErrWaitTimeout},
+		{"before shutdown", "restart", "stopping", 0, -40 * time.Millisecond, ErrWaitTimeout},
+		{"previous run outside snapshot", "restart", "starting", 5, -time.Second, ErrWaitTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &greenHistoryClient{mockFlapsClient: &mockFlapsClient{}}
+			bg := newBlueGreenStrategy(client, 1)
+			t.Cleanup(bg.ctrlcHook.Done)
+			bg.greenMachines = bg.blueMachines
+			bg.timeout = 45 * time.Second
+			entry := bg.greenMachines[0]
+			cfg := entry.launchInput.Config
+			cfg.Checks = nil
+			cfg.Services = []fly.MachineService{{InternalPort: 8080, Checks: []fly.MachineServiceCheck{{Interval: fly.MustParseDuration("15s")}}}}
+			m := entry.leasableMachine.Machine()
+			m.Config, m.Version = cfg, "v1"
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				stamp := start.Add(tc.offset)
+				for i := tc.metadata; i > 0; i-- {
+					client.events = append(client.events, &fly.MachineEvent{
+						ID: fmt.Sprint(i), Type: "metadata_update", Status: "started",
+						Timestamp: start.Add(time.Duration(i) * time.Millisecond).UnixMilli(),
+					})
+				}
+				client.events = append(client.events, &fly.MachineEvent{ID: "started", Type: "start", Status: "started", Timestamp: start.UnixMilli()})
+				if tc.name == "metadata during startup" {
+					client.events = append(client.events, &fly.MachineEvent{Type: "metadata_update", Status: "starting", Timestamp: start.Add(-time.Millisecond).UnixMilli()})
+				}
+				client.events = append(client.events, &fly.MachineEvent{ID: "begin", Type: tc.event, Status: tc.state, Timestamp: start.Add(-300 * time.Millisecond).UnixMilli()})
+				if tc.event == "restart" {
+					if tc.state == "starting" {
+						client.events = append(client.events, &fly.MachineEvent{Type: "exit", Status: "stopped", Timestamp: start.Add(-500 * time.Millisecond).UnixMilli()})
+					}
+					client.events = append(client.events, &fly.MachineEvent{Type: "start", Status: "started", Timestamp: start.Add(-time.Minute).UnixMilli()})
+				}
+				var polls []time.Duration
+				client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+					polls = append(polls, time.Since(start))
+					got := passingGreen(id, start, "servicecheck-00-tcp-8080")
+					got.Events = client.events[:min(5, len(client.events))]
+					// The API can mask a pre-start pass during grace, then
+					// report the original timestamp while it stays passing.
+					if time.Since(start) < 22*time.Second {
+						got.Checks[0].Status = fly.Warning
+					} else {
+						got.Checks[0].UpdatedAt = &stamp
+					}
+
+					return got, nil
+				}
+				err := bg.WaitForGreenMachinesToBeHealthy(t.Context())
+				synctest.Wait()
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, []time.Duration{time.Second, 16 * time.Second, 31 * time.Second}, polls)
+				if tc.metadata >= 4 {
+					require.Equal(t, 1, client.reads)
+				} else {
+					require.Zero(t, client.reads)
+				}
+			})
+		})
+	}
 }
 
 func TestBlueGreenHealthTruncatedHistory(t *testing.T) {
