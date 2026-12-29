@@ -301,6 +301,7 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		{name: "custom accepted with every database", username: "analyst", role: "custom", wantPublic: true, wantContains: []string{"Role: custom", "Databases: all", "custom users can't read or write anything until an admin user grants access with SQL."}},
 		{name: "custom limited to databases", username: "analyst", role: "custom", databases: []string{"app1", "app2"}, wantPublic: true, wantContains: []string{"Databases: app1, app2", "grants access with SQL"}},
 		{name: "databases sorted and sent once", username: "analyst", role: "custom", databases: []string{"b", "a", "b"}, wantDatabases: []string{"a", "b"}, wantPublic: true, wantContains: []string{"Databases: a, b"}},
+		{name: "--role given: no support check", username: "x", role: "custom", wantPublic: true},
 		{name: "database without role means custom", username: "analyst", databases: []string{"app1"}, wantPublic: true, wantContains: []string{"Using role custom", "Role: custom", "Databases: app1"}},
 		{name: "404 with databases does not fall back", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: wrappedNotFound(), wantPublic: true, wantErr: "failed to create user: limiting a user to databases isn't available yet", wantSuggestion: "Leave out --database to give the user every database, or try again later."},
 		{name: "token without write access, with databases", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: apiAnswer(404, clusterNotFoundBody), wantPublic: true, wantErr: "failed to create user: the cluster was not found, or your token doesn't have access to do this", wantErrMissing: "isn't available yet"},
@@ -324,7 +325,14 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 			}
 			setDatabases(t, ctx, tt.databases...)
 			publicCalls, legacyCalls := 0, 0
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(_ context.Context, id string, req flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+			// With the role on the command line, or no terminal to ask in,
+			// nothing needs the users list.
+			list := func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+				t.Error("users listed")
+
+				return flaps.ManagedPostgresUserList{}, nil
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: list, CreateManagedPostgresUserFunc: func(_ context.Context, id string, req flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
 				publicCalls++
 				require.Equal(t, "mpg-123", id)
 				// nil, never an empty list, when no database was named.
@@ -512,6 +520,11 @@ func TestRunUsersSetRoleLimitedUser(t *testing.T) {
 			require.Equal(t, 1, lists)
 		})
 	}
+}
+
+func TestUserRoleOptions(t *testing.T) {
+	require.Equal(t, []string{"schema_admin", "writer", "reader"}, userRoleOptions(false))
+	require.Equal(t, []string{"schema_admin", "writer", "reader", "custom"}, userRoleOptions(true))
 }
 
 // A user with a built-in role that becomes custom loses all access, so

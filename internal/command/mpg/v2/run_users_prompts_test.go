@@ -4,6 +4,7 @@ package cmdv2
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
+	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 )
 
 // A limited user picked from the list is refused before any write: the list
@@ -35,4 +37,42 @@ func TestSetRoleRefusesPickedLimitedUser(t *testing.T) {
 	require.EqualError(t, err, "user analyst is limited to some databases, and only custom users can be")
 	require.Equal(t, "Give it every database first: fly mpg users set-databases mpg-123 --username analyst --all-databases", flyerr.GetErrorSuggestion(err))
 	require.Empty(t, input.keys)
+}
+
+// The role question offers custom only when the cluster supports it, and
+// still offers it when the users can't be listed.
+func TestCreateRoleQuestion(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		listErr  error
+		keys     []string
+		wantRole string
+	}{
+		// Three times down among three choices is back at the first one.
+		{name: "without custom", keys: []string{keyDown, keyDown, keyDown, keyEnter}, wantRole: "schema_admin"},
+		// The last Enter answers the question about databases.
+		{name: "role question when the list fails", listErr: errors.New("list boom"), keys: []string{keyDown, keyDown, keyDown, keyEnter, keyEnter}, wantRole: "custom"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _, _ := usersTestContext(t, false)
+			require.NoError(t, flag.SetString(ctx, "username", "x"))
+			ctx, input, _ := withKeys(ctx, tt.keys...)
+			var got []string
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+					return flaps.ManagedPostgresUserList{CustomUsersSupported: false}, tt.listErr
+				},
+				CreateManagedPostgresUserFunc: func(_ context.Context, _ string, req flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+					got = append(got, req.Role)
+
+					return flaps.ManagedPostgresUser{Username: req.Username, Role: flaps.ManagedPostgresUserRole(req.Role)}, nil
+				},
+			})
+			ctx = mpgv2.NewContextWithClient(ctx, nil)
+
+			require.NoError(t, RunUsersCreate(ctx, "mpg-123"))
+			require.Equal(t, []string{tt.wantRole}, got)
+			require.Empty(t, input.keys)
+		})
+	}
 }

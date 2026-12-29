@@ -55,8 +55,29 @@ func validateUserRole(role string) error {
 	return fmt.Errorf("invalid role %q. Must be one of: %s", role, strings.Join(managedPostgresUserRoleOptions, ", "))
 }
 
+// userRoleOptions are the roles the prompt offers: the built-in ones, and
+// custom when the cluster supports it.
+func userRoleOptions(customSupported bool) []string {
+	options := slices.Clone(builtInUserRoles)
+	if customSupported {
+		options = append(options, string(flaps.ManagedPostgresUserRoleCustom))
+	}
+
+	return options
+}
+
+// customUsersSupported reports whether the cluster can have custom users.
+// When the users can't be listed it says yes: the API still refuses custom
+// where it can't be done.
+func customUsersSupported(ctx context.Context, clusterID string) bool {
+	list, err := listUsersWithSupport(ctx, clusterID)
+
+	return err != nil || list.CustomUsersSupported
+}
+
 // promptUserRole asks for a role when none was given, and checks it otherwise.
-func promptUserRole(ctx context.Context, role string) (string, error) {
+// customSupported is only called to ask.
+func promptUserRole(ctx context.Context, role string, customSupported func() bool) (string, error) {
 	if role != "" {
 		return role, validateUserRole(role)
 	}
@@ -64,12 +85,13 @@ func promptUserRole(ctx context.Context, role string) (string, error) {
 		return "", prompt.NonInteractiveError("user role must be specified with --role flag when not running interactively")
 	}
 
+	options := userRoleOptions(customSupported())
 	var roleIndex int
-	if err := prompt.Select(ctx, &roleIndex, "Select user role:", "", roleOptionLabels(managedPostgresUserRoleOptions)...); err != nil {
+	if err := prompt.Select(ctx, &roleIndex, "Select user role:", "", roleOptionLabels(options)...); err != nil {
 		return "", err
 	}
 
-	return managedPostgresUserRoleOptions[roleIndex], nil
+	return options[roleIndex], nil
 }
 
 const (
@@ -330,7 +352,7 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 		role = string(flaps.ManagedPostgresUserRoleCustom)
 		fmt.Fprintln(out, "Using role custom, the only role that can be limited to databases.")
 	}
-	role, err := promptUserRole(ctx, role)
+	role, err := promptUserRole(ctx, role, func() bool { return customUsersSupported(ctx, clusterID) })
 	if err != nil {
 		return err
 	}
@@ -371,6 +393,7 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 	// user is the picked user, so its current role is known without
 	// another list.
 	var user *mpgv2.User
+	customSupported := func() bool { return customUsersSupported(ctx, clusterID) }
 	if username == "" {
 		io := iostreams.FromContext(ctx)
 		if !io.IsInteractive() {
@@ -378,10 +401,12 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		}
 
 		// Get list of users to prompt from
-		users, err := listUsers(ctx, clusterID)
+		list, err := listUsersWithSupport(ctx, clusterID)
 		if err != nil {
 			return fmt.Errorf("failed to list users: %w", err)
 		}
+		users := list.Users
+		customSupported = func() bool { return list.CustomUsersSupported }
 
 		if len(users) == 0 {
 			return fmt.Errorf("no users found in cluster %s", clusterID)
@@ -403,7 +428,7 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		user = &users[userIndex]
 	}
 
-	role, err := promptUserRole(ctx, flag.GetString(ctx, "role"))
+	role, err := promptUserRole(ctx, flag.GetString(ctx, "role"), customSupported)
 	if err != nil {
 		return err
 	}
