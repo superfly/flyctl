@@ -90,6 +90,17 @@ func TestFillLeavesSecretsPlaceholder(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestSecretsWithLineBreaks(t *testing.T) {
+	l := &launch{t: &Template{Secrets: []Pair{{Name: "PEM", Value: "first\nsecond\n"}}}, values: NewValues("a")}
+	got, err := l.secrets()
+	require.NoError(t, err)
+	assert.Equal(t, "first\nsecond\n", got["PEM"])
+
+	l.t.Secrets[0].Value = "first\r\nsecond"
+	_, err = l.secrets()
+	assert.ErrorContains(t, err, "[secrets] PEM: the value can't hold a carriage return")
+}
+
 func inputsTemplate(t *testing.T) *Template {
 	tmpl, err := Load(writeTemplate(t, "example", nil))
 	require.NoError(t, err)

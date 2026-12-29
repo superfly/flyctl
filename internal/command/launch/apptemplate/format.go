@@ -740,7 +740,7 @@ func (t *Template) checkConfig(c *checker) {
 func (t *Template) checkFiles(parent *checker) {
 	c := &checker{file: "the folder"}
 	defer func() { parent.problems = append(parent.problems, c.problems...) }()
-	allowed := map[string]bool{ConfigFile: true, TemplateFile: true, "README.md": true}
+	allowed := map[string]bool{ConfigFile: true, TemplateFile: true, "README.md": true, "about.md": true}
 	if t.Logo != "" {
 		allowed[t.Logo] = true
 	}

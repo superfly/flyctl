@@ -183,6 +183,7 @@ func TestLoadAllowsFilesItNeeds(t *testing.T) {
 		"containers.json": `{"containers":[{"name":"app","image":"."}]}`,
 		"sprite/setup.sh": "#!/bin/sh\n",
 		"app.conf":        "x\n",
+		"about.md":        "# About Example\n",
 		".DS_Store":       "x",
 	})
 

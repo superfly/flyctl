@@ -549,6 +549,9 @@ func (l *launch) sprite(ctx context.Context) error {
 	}
 
 	setup := filepath.ToSlash(t.Targets.Sprite.Setup)
+	if err := os.Chmod(filepath.Join(r.dir, filepath.FromSlash(setup)), 0o644); err != nil {
+		return err
+	}
 	args = []string{"sprites", "exec", "-o", l.org, "-s", l.app, "--file", setup + ":/home/sprite/setup.sh", "-e", "PUBLIC_URL=" + l.values.AppURL}
 	shown := slices.Clone(args)
 	for _, in := range l.inputs {
@@ -572,8 +575,8 @@ func (l *launch) secrets() (map[string]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("[secrets] %s: %w", s.Name, err)
 		}
-		if strings.ContainsAny(v, "\r\n") || strings.Contains(v, `"""`) {
-			return nil, fmt.Errorf("[secrets] %s: the value can't hold a line break or \"\"\"", s.Name)
+		if strings.Contains(v, "\r") || strings.Contains(v, `"""`) {
+			return nil, fmt.Errorf("[secrets] %s: the value can't hold a carriage return or \"\"\"", s.Name)
 		}
 		out[s.Name] = v
 	}
