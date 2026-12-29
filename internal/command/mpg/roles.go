@@ -27,6 +27,8 @@ that all its members share. Built-in and system roles aren't listed.`
 	cmd.AddCommand(
 		newRolesList(),
 		newRolesMembers(),
+		newRolesCreate(),
+		newRolesDelete(),
 	)
 
 	return cmd

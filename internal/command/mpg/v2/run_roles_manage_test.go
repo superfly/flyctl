@@ -4,13 +4,19 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
+	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -68,6 +74,152 @@ func TestCheckRequiredFlags(t *testing.T) {
 				return
 			}
 			requireTypedError(t, err, tt.want)
+		})
+	}
+}
+
+// quickWake makes a test that answers the waking 409 look again at once. The
+// long timeout is so a slow machine doesn't end the wait early.
+func quickWake(ctx context.Context) context.Context {
+	return mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
+}
+
+// answerNo returns the answer for the call with the given number, which
+// starts at 1: nil once the listed ones are used up.
+func answerNo(answers []error, call int) error {
+	if call <= len(answers) {
+		return answers[call-1]
+	}
+
+	return nil
+}
+
+func TestRunRolesCreate(t *testing.T) {
+	const what = "failed to create role analytics in cluster mpg-123: "
+	const created = `Group role analytics created in cluster mpg-123
+Give it access: fly mpg roles grant mpg-123 --role analytics --database <database> --level read
+Add a member:   fly mpg roles add-member mpg-123 --role analytics --member <user>
+`
+	const badName = `role name \"Team B\" contains invalid characters: must match [a-z0-9]([-_a-z0-9]*[a-z0-9])?`
+
+	for _, tt := range []struct {
+		name       string
+		jsonOutput bool
+		answers    []error
+		wantCalls  int // 1 when left out
+		wantOut    string
+		wantJSON   string
+		wantErr    string
+		wantHint   string
+	}{
+		{name: "creates", wantOut: created},
+		{name: "json", jsonOutput: true, wantJSON: `{"name":"analytics","member_count":0}`},
+		{name: "name taken", answers: []error{apiAnswer(409, `{"error":"A user or role named \"analytics\" already exists"}`)}, wantErr: what + `A user or role named "analytics" already exists`},
+		{name: "bad name", answers: []error{apiAnswer(400, `{"error":"`+badName+`"}`)}, wantErr: what + `role name "Team B" contains invalid characters: must match [a-z0-9]([-_a-z0-9]*[a-z0-9])?`},
+		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: what + "Customer roles are not available on this cluster yet", wantHint: "Nothing was changed."},
+		{name: "waking cluster", answers: []error{apiAnswer(409, wakingBody)}, wantCalls: 2, wantOut: created},
+		{name: "token without write access", answers: []error{apiAnswer(404, `{"error":"Cluster not found"}`)}, wantErr: what + "the cluster was not found, or your token doesn't have access to do this"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, _ := manageTestContext(t, tt.jsonOutput)
+			ctx = quickWake(ctx)
+			setFlags(t, ctx, map[string]string{"role": "analytics"})
+			calls := 0
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresRoleFunc: func(_ context.Context, id, name string) (flaps.ManagedPostgresRole, error) {
+				calls++
+				require.Equal(t, "mpg-123", id)
+				require.Equal(t, "analytics", name)
+				if err := answerNo(tt.answers, calls); err != nil {
+					return flaps.ManagedPostgresRole{}, err
+				}
+
+				return flaps.ManagedPostgresRole{Name: name}, nil
+			}})
+
+			err := RunRolesCreate(ctx, "mpg-123")
+			require.Equal(t, max(tt.wantCalls, 1), calls)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				require.Equal(t, tt.wantHint, flyerr.GetErrorSuggestion(err))
+				require.Empty(t, stdout.String())
+
+				return
+			}
+			require.NoError(t, err)
+			if tt.wantJSON != "" {
+				require.JSONEq(t, tt.wantJSON, stdout.String())
+			} else {
+				require.Equal(t, tt.wantOut, stdout.String())
+			}
+		})
+	}
+}
+
+// Without a terminal the command stops before any call: its check refuses.
+func TestRunRolesCreateNeedsRole(t *testing.T) {
+	ctx, _, _ := manageTestContext(t, false)
+
+	requireTypedError(t, CheckRequiredFlags(ctx, "role"), "role must be specified with --role flag when not running interactively")
+}
+
+func TestRunRolesDelete(t *testing.T) {
+	const what = "failed to delete role analytics from cluster mpg-123: "
+	const deleted = "Group role analytics deleted from cluster mpg-123\n"
+
+	for _, tt := range []struct {
+		name       string
+		jsonOutput bool
+		noYes      bool
+		answers    []error
+		wantCalls  int
+		wantOut    string
+		wantJSON   string
+		wantErr    string
+		wantTyped  string
+	}{
+		{name: "deletes with --yes", wantCalls: 1, wantOut: deleted},
+		{name: "json", jsonOutput: true, wantCalls: 1, wantJSON: `{"name":"analytics"}`},
+		{name: "refuses without --yes", noYes: true, wantTyped: "--yes flag must be specified when not running interactively"},
+		{name: "json refuses without --yes", jsonOutput: true, noYes: true, wantTyped: "--yes flag must be specified when using --json"},
+		{name: "no such role", answers: []error{apiAnswer(404, `{"error":"role \"analytics\" does not exist"}`)}, wantCalls: 1, wantErr: what + `role "analytics" does not exist`},
+		{name: "owns objects", answers: []error{apiAnswer(400, `{"error":"role \"analytics\" owns objects in database \"app\"; reassign or drop them before dropping the role"}`)}, wantCalls: 1, wantErr: what + `role "analytics" owns objects in database "app"; reassign or drop them before dropping the role`},
+		{name: "waking cluster", answers: []error{apiAnswer(409, wakingBody)}, wantCalls: 2, wantOut: deleted},
+		{name: "lock busy", answers: []error{apiAnswer(503, `{"error":"the backend's text"}`)}, wantCalls: 1, wantErr: what + "the backend's text"},
+		{name: "not managed by the admins", answers: []error{apiAnswer(400, `{"error":"role \"analytics\" is not managed by this cluster's admins"}`)}, wantCalls: 1, wantErr: what + `role "analytics" is not managed by this cluster's admins`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, _ := manageTestContext(t, tt.jsonOutput)
+			ctx = quickWake(ctx)
+			setFlags(t, ctx, map[string]string{"role": "analytics"})
+			if !tt.noYes {
+				setFlags(t, ctx, map[string]string{"yes": "true"})
+			}
+			calls := 0
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{DeleteManagedPostgresRoleFunc: func(_ context.Context, id, role string) error {
+				calls++
+				require.Equal(t, "mpg-123", id)
+				require.Equal(t, "analytics", role)
+
+				return answerNo(tt.answers, calls)
+			}})
+
+			err := RunRolesDelete(ctx, "mpg-123")
+			require.Equal(t, tt.wantCalls, calls)
+			switch {
+			case tt.wantTyped != "":
+				requireTypedError(t, err, tt.wantTyped)
+				require.Empty(t, stdout.String())
+			case tt.wantErr != "":
+				require.EqualError(t, err, tt.wantErr)
+				require.Empty(t, flyerr.GetErrorSuggestion(err))
+				require.Empty(t, stdout.String())
+			case tt.wantJSON != "":
+				require.NoError(t, err)
+				require.JSONEq(t, tt.wantJSON, stdout.String())
+			default:
+				require.NoError(t, err)
+				require.Equal(t, tt.wantOut, stdout.String())
+			}
 		})
 	}
 }

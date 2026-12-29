@@ -4,8 +4,10 @@ import (
 	"context"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -31,4 +33,21 @@ func TestRolesMembersJSONNeedsRoleBeforeLookup(t *testing.T) {
 	})
 
 	require.EqualError(t, runRolesMembers(ctx), "role must be specified with --role flag when using --json")
+}
+
+func TestNewCommandsRefusedOnV1(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cmd  *cobra.Command
+		run  command.Runner
+		args []string
+	}{
+		{name: "roles create", cmd: newRolesCreate(), run: runRolesCreate, args: []string{"--role", "analytics"}},
+		{name: "roles delete", cmd: newRolesDelete(), run: runRolesDelete, args: []string{"--role", "analytics", "--yes"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := v1ClusterContext(t, tt.cmd, append([]string{"mpg-v1"}, tt.args...)...)
+			require.EqualError(t, tt.run(ctx), "'fly mpg "+tt.name+"' is not supported for v1 clusters; migrate the cluster to v2 first")
+		})
+	}
 }
