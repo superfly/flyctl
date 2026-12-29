@@ -1213,8 +1213,9 @@ func TestRunAttach_limitedDefaultUser(t *testing.T) {
 				require.NoError(t, flags.Set("database", tt.database))
 			}
 
-			secretWritten := false
+			var created []createdSecret
 			flapsClient := minimalAttachFlapsClient(t)
+			flapsClient.NewRequestFunc = recordingCreateSecretAPI(t, &created)
 			flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
 				if tt.listErr != nil {
 					return nil, tt.listErr
@@ -1226,11 +1227,6 @@ func TestRunAttach_limitedDefaultUser(t *testing.T) {
 					{Username: "default_user", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}, DatabasesLimited: true, Databases: tt.databases},
 				}, nil
 			}
-			flapsClient.UpdateAppSecretsFunc = func(context.Context, string, map[string]*string) (*fly.UpdateAppSecretsResp, error) {
-				secretWritten = true
-
-				return &fly.UpdateAppSecretsResp{Version: 1}, nil
-			}
 			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 			ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
 
@@ -1238,13 +1234,14 @@ func TestRunAttach_limitedDefaultUser(t *testing.T) {
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
 				require.Equal(t, tt.wantSuggestion, flyerr.GetErrorSuggestion(err))
-				require.False(t, secretWritten)
+				require.Empty(t, created)
 				require.Empty(t, stdout.String())
 
 				return
 			}
 			require.NoError(t, err)
-			require.True(t, secretWritten)
+			require.Len(t, created, 1)
+			require.Equal(t, tt.wantURI, created[0].Value)
 			require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", tt.wantURI), stdout.String())
 		})
 	}
