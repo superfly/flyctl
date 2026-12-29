@@ -41,11 +41,12 @@ type Template struct {
 	Storage  bool
 	IPv4     string
 
-	Secrets []Pair
-	Env     []Pair
-	Inputs  []Input
-	Steps   []Step
-	Targets Targets
+	Secrets     []Pair
+	SecretFiles []Pair
+	Env         []Pair
+	Inputs      []Input
+	Steps       []Step
+	Targets     Targets
 
 	MachineConfig string
 }
@@ -119,7 +120,7 @@ var (
 	namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	inputHeader = regexp.MustCompile(`(?m)^[ \t]*\[[ \t]*inputs\.([A-Za-z0-9_]+)[ \t]*\]`)
 
-	topFields    = []string{"format", "name", "summary", "category", "logo", "website", "source", "ha", "postgres", "redis", "storage", "ipv4", "secrets", "env", "inputs", "steps", "targets"}
+	topFields    = []string{"format", "name", "summary", "category", "logo", "website", "source", "ha", "postgres", "redis", "storage", "ipv4", "secrets", "secret_files", "env", "inputs", "steps", "targets"}
 	inputFields  = []string{"label", "type", "required", "default", "options", "max_bytes", "help", "link", "link_text"}
 	stepFields   = []string{"title", "text", "copy", "link", "link_text"}
 	categories   = []string{"agents", "ai", "self-hosted", "data"}
@@ -243,6 +244,7 @@ func (t *Template) parseSpec(c *checker, spec map[string]any, text string) {
 	}
 
 	t.Secrets = stringTable(c, spec, "secrets")
+	t.SecretFiles = stringTable(c, spec, "secret_files")
 	t.Env = stringTable(c, spec, "env")
 	t.parseInputs(c, spec, text)
 	t.parseSteps(c, spec)
@@ -250,6 +252,16 @@ func (t *Template) parseSpec(c *checker, spec map[string]any, text string) {
 
 	for _, s := range t.Secrets {
 		checkValue(c, "[secrets] "+s.Name, s.Value, inSecrets, t)
+	}
+	t.checkKeys(c)
+	for _, f := range t.SecretFiles {
+		t.checkSecretFile(c, f)
+		if slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == f.Name }) {
+			c.add("[secret_files] "+f.Name, "also in [secrets]")
+		}
+		if slices.ContainsFunc(t.Env, func(e Pair) bool { return e.Name == f.Name }) {
+			c.add("[secret_files] "+f.Name, "also in [env]")
+		}
 	}
 	for _, e := range t.Env {
 		checkValue(c, "[env] "+e.Name, e.Value, inEnv, t)
@@ -260,6 +272,9 @@ func (t *Template) parseSpec(c *checker, spec map[string]any, text string) {
 	for _, in := range t.Inputs {
 		if slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == in.Name }) {
 			c.add("[inputs."+in.Name+"]", "a secret has the same name")
+		}
+		if slices.ContainsFunc(t.SecretFiles, func(f Pair) bool { return f.Name == in.Name }) {
+			c.add("[inputs."+in.Name+"]", "a secret file has the same name")
 		}
 		if slices.ContainsFunc(t.Env, func(e Pair) bool { return e.Name == in.Name }) {
 			c.add("[inputs."+in.Name+"]", "an [env] value has the same name")
@@ -551,10 +566,10 @@ func (t *Template) checkStep(c *checker, n int, step Step) {
 		c.add(where, "link and link_text go together")
 	}
 
-	checkValue(c, where+" copy", step.Copy, inStepValue, t)
+	checkValue(c, where+" copy", step.Copy, inStepCopy, t)
 	checkValue(c, where+" link", step.Link, inStep, t)
 	checkValue(c, where+" title", step.Title, inStep, t)
-	checkValue(c, where+" text", step.Text, inStepValue, t)
+	checkValue(c, where+" text", step.Text, inStepText, t)
 }
 
 func (t *Template) parseTargets(c *checker, spec map[string]any) {

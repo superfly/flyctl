@@ -40,8 +40,10 @@ type runner struct {
 	errOut io.Writer
 }
 
+var executable = os.Executable
+
 func newRunner(dir string, errOut io.Writer) (*runner, error) {
-	self, err := os.Executable()
+	self, err := executable()
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +310,7 @@ func (l *launch) describe(out io.Writer) {
 	if l.target == "sprite" {
 		fmt.Fprintf(out, "  Inputs        %d, passed to the setup script with PUBLIC_URL\n", len(l.inputs))
 	} else {
-		fmt.Fprintf(out, "  Secrets       %d from [secrets], %d from inputs\n", len(t.Secrets), len(l.inputs))
+		fmt.Fprintf(out, "  Secrets       %d from [secrets], %d from [secret_files], %d from inputs\n", len(t.Secrets), len(t.SecretFiles), len(l.inputs))
 	}
 	fmt.Fprintln(out)
 }
@@ -564,11 +566,17 @@ func (l *launch) sprite(ctx context.Context) error {
 	return cmd.Run()
 }
 
-// secrets fills [secrets] and adds the inputs: the app's secrets, by name.
+// secrets fills [secrets] and [secret_files] and adds the inputs: the app's
+// secrets, by name.
 func (l *launch) secrets() (map[string]string, error) {
 	out := map[string]string{}
+	var made keys
 	for _, s := range l.t.Secrets {
-		v, err := l.values.Fill(s.Value)
+		fill := l.values.Fill
+		if isKey(s.Value) {
+			fill = made.fill
+		}
+		v, err := fill(s.Value)
 		if err != nil {
 			return nil, fmt.Errorf("[secrets] %s: %w", s.Name, err)
 		}
@@ -577,6 +585,9 @@ func (l *launch) secrets() (map[string]string, error) {
 		}
 		out[s.Name] = v
 	}
+	for _, f := range l.t.SecretFiles {
+		out[f.Name] = fillSecretFile(f.Value, out)
+	}
 	for _, in := range l.inputs {
 		out[in.Input.Name] = in.Value
 	}
@@ -584,12 +595,11 @@ func (l *launch) secrets() (map[string]string, error) {
 	return out, nil
 }
 
-// keepShown keeps the values that the steps name, for finish to print once.
 func (l *launch) keepShown(values map[string]string) {
 	l.shown = map[string]string{}
 	for _, step := range l.t.Steps {
 		for _, name := range StepNames(step.Copy + " " + step.Text) {
-			if v, ok := values[name]; ok {
+			if v, ok := values[name]; ok && !l.t.keyNamed(name) {
 				l.shown[name] = v
 			}
 		}
@@ -650,11 +660,14 @@ func (l *launch) finish(out io.Writer, took time.Duration) {
 				fmt.Fprintf(out, "%s%s\n", pad, l.values.FillStep(step.Text, l.shown, false))
 			}
 			if name, ok := SecretCopy(step.Copy); ok {
-				fmt.Fprintf(out, "%s%s\n", pad, l.shown[name])
-				if l.target == "sprite" {
-					fmt.Fprintf(out, "%s(shown once)\n", pad)
-				} else {
-					fmt.Fprintf(out, "%s(shown once; later: fly ssh console -a %s -C \"printenv %s\")\n", pad, l.app, name)
+				printenv := fmt.Sprintf("fly ssh console -a %s -C \"printenv %s\"", l.app, name)
+				switch {
+				case l.target == "sprite":
+					fmt.Fprintf(out, "%s%s\n%s(shown once)\n", pad, l.shown[name], pad)
+				case l.t.keyNamed(name):
+					fmt.Fprintf(out, "%s$ %s\n", pad, printenv)
+				default:
+					fmt.Fprintf(out, "%s%s\n%s(shown once; later: %s)\n", pad, l.shown[name], pad, printenv)
 				}
 			} else if step.Copy != "" {
 				fmt.Fprintf(out, "%s$ %s\n", pad, l.values.FillStep(step.Copy, l.shown, true))

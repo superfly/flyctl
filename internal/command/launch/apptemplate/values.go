@@ -18,12 +18,13 @@ const (
 	inEnv
 	inDefault
 	inStep
-	inStepValue
+	inStepCopy
+	inStepText
 )
 
 type placeholder struct {
 	raw     string
-	kind    string // random, hex, app, org, postgres, redis, storage, secrets, inputs
+	kind    string // random, hex, rsa_pem, rsa_jwks, vapid, app, org, postgres, redis, storage, secrets, inputs
 	arg     string
 	secret  bool
 	unknown bool
@@ -36,6 +37,7 @@ var serviceParts = map[string]map[string]bool{
 	"org":      {"slug": false},
 	"postgres": {"url": true, "host": false, "port": false, "user": false, "password": true, "database": false},
 	"redis":    {"url": true},
+	"vapid":    {"private_key": true, "public_key": true},
 	"storage":  {"bucket": false, "endpoint": false, "region": false, "access_key_id": true, "secret_access_key": true},
 }
 
@@ -49,6 +51,14 @@ func parsePlaceholder(raw string) placeholder {
 			if v, err := strconv.Atoi(n); err != nil || v < 1 || v > 999 || n != strconv.Itoa(v) {
 				p.unknown = true
 			}
+			return p
+		}
+	}
+
+	for _, kind := range []string{"rsa_pem", "rsa_jwks"} {
+		if bits, ok := strings.CutPrefix(inner, kind+":"); ok {
+			p.kind, p.arg, p.secret = kind, bits, true
+			p.unknown = rsaBits[bits] == 0
 			return p
 		}
 	}
@@ -69,11 +79,15 @@ func parsePlaceholder(raw string) placeholder {
 	return p
 }
 
+func hasUnclosed(value string) bool {
+	return strings.Count(value, "${") != len(placeholderPattern.FindAllString(value, -1))
+}
+
 func checkValue(c *checker, where, value string, ctx valueContext, t *Template) {
 	if value == "" {
 		return
 	}
-	if strings.Count(value, "${") != len(placeholderPattern.FindAllString(value, -1)) {
+	if hasUnclosed(value) {
 		c.add(where, "an unclosed ${ in %q", value)
 	}
 
@@ -83,6 +97,11 @@ func checkValue(c *checker, where, value string, ctx valueContext, t *Template) 
 		case p.unknown:
 			c.add(where, "%s isn't a placeholder (FORMAT.md, Values)", raw)
 			continue
+		case p.isKey() && ctx != inSecrets:
+			c.add(where, "%s goes only in [secrets]", raw)
+			continue
+		case p.isKey() && raw != value:
+			c.add(where, "%s must be the whole value, with nothing around it", raw)
 		case p.kind == "postgres" && t.Postgres == nil:
 			c.add(where, "%s needs postgres = \"<plan>\"", raw)
 		case p.kind == "redis" && t.Redis == nil:
@@ -109,7 +128,7 @@ func checkValue(c *checker, where, value string, ctx valueContext, t *Template) 
 			if p.kind != "random" && p.kind != "hex" {
 				c.add(where, "a default is plain text, ${random:N} or ${hex:N}, not %s", raw)
 			}
-		case inStep, inStepValue:
+		case inStep, inStepCopy, inStepText:
 			isInput := slices.ContainsFunc(t.Inputs, func(in Input) bool { return in.Name == p.arg })
 			isSecret := slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == p.arg })
 			switch p.kind {
@@ -122,6 +141,8 @@ func checkValue(c *checker, where, value string, ctx valueContext, t *Template) 
 					c.add(where, "%s isn't an input", raw)
 				case !isInput && !isSecret:
 					c.add(where, "%s is neither a secret nor an input", raw)
+				case t.keyNamed(p.arg) && (ctx != inStepCopy || raw != value):
+					c.add(where, "%s is a key: it goes only in a step's copy, with nothing around it", raw)
 				}
 			default:
 				c.add(where, "a step can hold ${app.name}, ${app.host}, ${app.url} and ${org.slug}, not %s", raw)
@@ -179,6 +200,9 @@ func (v *Values) Fill(value string) (string, error) {
 		case "org":
 			return v.OrgSlug
 		case "secrets", "inputs":
+			return raw
+		case "rsa_pem", "rsa_jwks", "vapid":
+			err = fmt.Errorf("%s goes only in [secrets]", raw)
 			return raw
 		}
 		filled, ok := v.Service[p.kind+"."+p.arg]
@@ -297,12 +321,10 @@ var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 func stripANSI(s string) string { return ansiPattern.ReplaceAllString(s, "") }
 
 var (
-	stepValue = regexp.MustCompile(`\$\{(?:secrets|inputs)\.([A-Za-z0-9_]+)\}`)
-	// plainInShell matches a value that a shell reads as text and nothing more.
+	stepValue    = regexp.MustCompile(`\$\{(?:secrets|inputs)\.([A-Za-z0-9_]+)\}`)
 	plainInShell = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 )
 
-// StepNames lists the secrets and inputs that a step's copy or text names.
 func StepNames(value string) []string {
 	var names []string
 	for _, m := range stepValue.FindAllStringSubmatch(value, -1) {
@@ -321,9 +343,6 @@ func SecretCopy(copy string) (string, bool) {
 	return m[1], true
 }
 
-// FillStep fills a step's copy or text, with shown holding the secrets and
-// inputs by name. A value that isn't in shown becomes <NAME>, and so does a
-// value in a command that a shell would read as more than text.
 func (v *Values) FillStep(value string, shown map[string]string, command bool) string {
 	filled, _ := v.Fill(value)
 	return stepValue.ReplaceAllStringFunc(filled, func(raw string) string {
