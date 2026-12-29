@@ -3,13 +3,16 @@ package cmdv2
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
+	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 )
 
 func rolesNotAvailable() error {
@@ -17,49 +20,84 @@ func rolesNotAvailable() error {
 }
 
 func TestRunRolesList(t *testing.T) {
+	const creationNote = "Group roles can't be created or given members on this cluster yet.\n"
 	for _, tt := range []struct {
-		name       string
-		jsonOutput bool
-		roles      []flaps.ManagedPostgresRole
-		err        error
-		wantRows   [][]string
-		wantOut    string
-		wantJSON   string
-		wantErr    string
+		name             string
+		jsonOutput       bool
+		roles            []flaps.ManagedPostgresRole
+		creationDisabled bool
+		answers          []error // one per call; the calls after them succeed
+		wantCalls        int     // 1 when left out
+		wantRows         [][]string
+		wantOut          string
+		wantJSON         string
+		wantErrOut       string
+		wantErr          string
 	}{
 		{
 			name:  "table",
 			roles: []flaps.ManagedPostgresRole{{Name: "Team B", MemberCount: 1}, {Name: "analytics", MemberCount: 3}, {Name: "etl"}},
 			wantRows: [][]string{
-				{"NAME", "MEMBERS"},
-				{"Team B", "1"},
-				{"analytics", "3"},
-				{"etl", "0"},
+				{"NAME", "MEMBERS", "ACCESS"},
+				{"Team B", "1", "none"},
+				{"analytics", "3", "none"},
+				{"etl", "0", "none"},
 			},
 		},
-		{name: "json", jsonOutput: true, roles: []flaps.ManagedPostgresRole{{Name: "analytics", MemberCount: 3}}, wantJSON: `[{"name":"analytics","member_count":3}]`},
-		{name: "empty", roles: []flaps.ManagedPostgresRole{}, wantOut: "No roles found in cluster mpg-123\n"},
-		{name: "empty json", jsonOutput: true, roles: []flaps.ManagedPostgresRole{}, wantJSON: `[]`},
-		{name: "cluster not updated yet", err: rolesNotAvailable(), wantErr: "failed to list roles for cluster mpg-123: Customer roles are not available on this cluster yet"},
+		{name: "json", jsonOutput: true, roles: []flaps.ManagedPostgresRole{{Name: "analytics", MemberCount: 3}}, wantJSON: `[{"name":"analytics","member_count":3,"access":[]}]`},
+		{
+			name:      "waking cluster",
+			roles:     []flaps.ManagedPostgresRole{{Name: "analytics", MemberCount: 3}, {Name: "etl"}},
+			answers:   []error{apiAnswer(409, wakingBody)},
+			wantCalls: 2,
+			wantRows: [][]string{
+				{"NAME", "MEMBERS", "ACCESS"},
+				{"analytics", "3", "none"},
+				{"etl", "0", "none"},
+			},
+			wantErrOut: wakingNotice,
+		},
+		{
+			name:             "creation not available",
+			roles:            []flaps.ManagedPostgresRole{{Name: "analytics", MemberCount: 3}},
+			creationDisabled: true,
+			wantRows:         [][]string{{"NAME", "MEMBERS", "ACCESS"}, {"analytics", "3", "none"}},
+			wantErrOut:       creationNote,
+		},
+		{name: "none, creation available", roles: []flaps.ManagedPostgresRole{}, wantOut: "No group roles in cluster mpg-123\nCreate one with fly mpg roles create.\n"},
+		{name: "none, creation not available", roles: []flaps.ManagedPostgresRole{}, creationDisabled: true, wantOut: "No group roles in cluster mpg-123\n", wantErrOut: creationNote},
+		{name: "empty json", jsonOutput: true, roles: []flaps.ManagedPostgresRole{}, creationDisabled: true, wantJSON: `[]`},
+		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: "failed to list roles for cluster mpg-123: Customer roles are not available on this cluster yet"},
+		{name: "token of another org", answers: []error{apiAnswer(404, `{"error":"Cluster not found"}`)}, wantErr: "failed to list roles for cluster mpg-123: the cluster was not found, or your token doesn't have access to do this"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, stdout, _ := usersTestContext(t, tt.jsonOutput)
+			ctx, stdout, stderr := usersTestContext(t, tt.jsonOutput)
+			ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
 			calls := 0
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresRolesFunc: func(_ context.Context, id string) (flaps.ManagedPostgresRoleList, error) {
-				calls++
-				require.Equal(t, "mpg-123", id)
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresRolesFunc: func(_ context.Context, id string) (flaps.ManagedPostgresRoleList, error) {
+					calls++
+					require.Equal(t, "mpg-123", id)
+					if calls <= len(tt.answers) {
+						return flaps.ManagedPostgresRoleList{}, tt.answers[calls-1]
+					}
 
-				return flaps.ManagedPostgresRoleList{Roles: tt.roles}, tt.err
-			}})
+					return flaps.ManagedPostgresRoleList{Roles: tt.roles, RoleCreationEnabled: !tt.creationDisabled}, nil
+				},
+				ListManagedPostgresAccessFunc: func(context.Context, string, string) ([]flaps.ManagedPostgresAccess, error) {
+					return nil, nil
+				},
+			})
 
 			err := RunRolesList(ctx, "mpg-123")
-			require.Equal(t, 1, calls)
+			require.Equal(t, max(tt.wantCalls, 1), calls)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
 				require.Empty(t, flyerr.GetErrorSuggestion(err))
 			} else {
 				require.NoError(t, err)
 			}
+			require.Equal(t, tt.wantErrOut, stderr.String())
 			if tt.wantRows != nil {
 				require.Equal(t, tt.wantRows, tableCells(stdout.String()))
 			}
@@ -73,14 +111,126 @@ func TestRunRolesList(t *testing.T) {
 	}
 }
 
+func TestRunRolesListAccess(t *testing.T) {
+	const (
+		notYet = "This cluster doesn't report access yet.\n"
+		failed = "Warning: failed to list access for analytics in cluster mpg-123: Failed to list access (status 500)\n"
+	)
+	analytics := []flaps.ManagedPostgresAccess{
+		{Database: "app", Level: flaps.ManagedPostgresAccessLevelRead},
+		{Database: "billing", Schema: fly.Pointer("reports"), Level: flaps.ManagedPostgresAccessLevelReadWrite},
+	}
+	accessNotYet := notUpdatedYetError("Access management is not available on this cluster yet")
+	serverError := apiAnswer(500, `{"error":"Failed to list access (status 500)"}`)
+	const unknownJSON = `[{"name":"analytics","member_count":2,"access":null},{"name":"ops","member_count":0,"access":null}]`
+
+	for _, tt := range []struct {
+		name       string
+		jsonOutput bool
+		err        error // of every access call
+		wantCalls  []string
+		wantRows   [][]string
+		wantJSON   string
+		wantErrOut string
+	}{
+		{
+			name:      "access in the table",
+			wantCalls: []string{"analytics", "ops"},
+			wantRows: [][]string{
+				{"NAME", "MEMBERS", "ACCESS"},
+				{"analytics", "2", "app (read), billing.reports (read_write)"},
+				{"ops", "0", "none"},
+			},
+		},
+		{
+			name:       "access in json",
+			jsonOutput: true,
+			wantCalls:  []string{"analytics", "ops"},
+			wantJSON: `[
+				{"name":"analytics","member_count":2,"access":[
+					{"database":"app","schema":null,"level":"read"},
+					{"database":"billing","schema":"reports","level":"read_write"}]},
+				{"name":"ops","member_count":0,"access":[]}]`,
+		},
+		{
+			name:       "cluster without access yet",
+			err:        accessNotYet,
+			wantCalls:  []string{"analytics"},
+			wantRows:   [][]string{{"NAME", "MEMBERS", "ACCESS"}, {"analytics", "2", "-"}, {"ops", "0", "-"}},
+			wantErrOut: notYet,
+		},
+		{name: "cluster without access yet, json", jsonOutput: true, err: accessNotYet, wantCalls: []string{"analytics"}, wantJSON: unknownJSON},
+		{
+			name:       "access call fails",
+			err:        serverError,
+			wantCalls:  []string{"analytics"},
+			wantRows:   [][]string{{"NAME", "MEMBERS", "ACCESS"}, {"analytics", "2", "-"}, {"ops", "0", "-"}},
+			wantErrOut: failed,
+		},
+		{name: "access call fails, json", jsonOutput: true, err: serverError, wantCalls: []string{"analytics"}, wantJSON: unknownJSON, wantErrOut: failed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, stderr := usersTestContext(t, tt.jsonOutput)
+			var calls []string
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresRolesFunc: func(context.Context, string) (flaps.ManagedPostgresRoleList, error) {
+					return flaps.ManagedPostgresRoleList{Roles: []flaps.ManagedPostgresRole{{Name: "analytics", MemberCount: 2}, {Name: "ops"}}, RoleCreationEnabled: true}, nil
+				},
+				ListManagedPostgresAccessFunc: func(_ context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+					require.Equal(t, "mpg-123", id)
+					calls = append(calls, grantee)
+					if tt.err != nil {
+						return nil, tt.err
+					}
+					if grantee == "analytics" {
+						return analytics, nil
+					}
+
+					return nil, nil
+				},
+			})
+
+			require.NoError(t, RunRolesList(ctx, "mpg-123"))
+			require.Equal(t, tt.wantCalls, calls)
+			require.Equal(t, tt.wantErrOut, stderr.String())
+			if tt.wantJSON != "" {
+				require.JSONEq(t, tt.wantJSON, stdout.String())
+			} else {
+				require.Equal(t, tt.wantRows, tableCells(stdout.String()))
+			}
+		})
+	}
+}
+
+// A cancelled command stops; it isn't a list with unknown access.
+func TestRunRolesListCancelled(t *testing.T) {
+	ctx, stdout, stderr := usersTestContext(t, false)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListManagedPostgresRolesFunc: func(context.Context, string) (flaps.ManagedPostgresRoleList, error) {
+			return flaps.ManagedPostgresRoleList{Roles: []flaps.ManagedPostgresRole{{Name: "analytics"}}, RoleCreationEnabled: true}, nil
+		},
+		ListManagedPostgresAccessFunc: func(context.Context, string, string) ([]flaps.ManagedPostgresAccess, error) {
+			cancel()
+
+			return nil, context.Canceled
+		},
+	})
+
+	require.ErrorIs(t, RunRolesList(ctx, "mpg-123"), context.Canceled)
+	require.Empty(t, stdout.String())
+	require.Empty(t, stderr.String())
+}
+
 func TestRunRolesMembers(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		jsonOutput bool
 		role       string
 		members    []flaps.ManagedPostgresRoleMember
-		err        error
-		wantCall   bool
+		answers    []error // one per call; the calls after them succeed
+		wantCalls  int     // 1 when left out
 		wantRows   [][]string
 		wantOut    string
 		wantJSON   string
@@ -90,35 +240,42 @@ func TestRunRolesMembers(t *testing.T) {
 			name:     "table, role sent verbatim",
 			role:     "Mixed Case/role",
 			members:  []flaps.ManagedPostgresRoleMember{{Name: "analyst"}, {Name: "writer"}},
-			wantCall: true,
 			wantRows: [][]string{{"NAME"}, {"analyst"}, {"writer"}},
 		},
-		{name: "json", jsonOutput: true, role: "analytics", members: []flaps.ManagedPostgresRoleMember{{Name: "analyst"}}, wantCall: true, wantJSON: `[{"name":"analyst"}]`},
-		{name: "empty", role: "analytics", members: []flaps.ManagedPostgresRoleMember{}, wantCall: true, wantOut: "Role analytics has no members\n"},
-		{name: "empty json", jsonOutput: true, role: "analytics", members: []flaps.ManagedPostgresRoleMember{}, wantCall: true, wantJSON: `[]`},
-		{name: "role required when not interactive", wantErr: "role must be specified with --role flag when not running interactively"},
-		{name: "role required with json", jsonOutput: true, wantErr: "role must be specified with --role flag when using --json"},
-		{name: "missing role", role: "gone", err: flaps.ErrFlapsNotFound, wantCall: true, wantErr: "failed to list members of role gone in cluster mpg-123"},
-		{name: "cluster not updated yet", role: "analytics", err: rolesNotAvailable(), wantCall: true, wantErr: "failed to list members of role analytics in cluster mpg-123: Customer roles are not available on this cluster yet"},
+		{name: "json", jsonOutput: true, role: "analytics", members: []flaps.ManagedPostgresRoleMember{{Name: "analyst"}}, wantJSON: `[{"name":"analyst"}]`},
+		{name: "empty", role: "analytics", members: []flaps.ManagedPostgresRoleMember{}, wantOut: "Group role analytics has no members\n"},
+		{name: "empty json", jsonOutput: true, role: "analytics", members: []flaps.ManagedPostgresRoleMember{}, wantJSON: `[]`},
+		{
+			name:      "waking cluster",
+			role:      "analytics",
+			members:   []flaps.ManagedPostgresRoleMember{{Name: "analyst"}},
+			answers:   []error{apiAnswer(409, wakingBody)},
+			wantCalls: 2,
+			wantRows:  [][]string{{"NAME"}, {"analyst"}},
+		},
+		{name: "no such role", role: "analytics", answers: []error{apiAnswer(404, `{"error":"Role not found"}`)}, wantErr: "failed to list members of role analytics in cluster mpg-123: Role not found"},
+		{name: "cluster not updated yet", role: "analytics", answers: []error{rolesNotAvailable()}, wantErr: "failed to list members of role analytics in cluster mpg-123: Customer roles are not available on this cluster yet"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, _ := usersTestContext(t, tt.jsonOutput)
-			if tt.role != "" {
-				require.NoError(t, flag.SetString(ctx, "role", tt.role))
-			}
+			ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
+			require.NoError(t, flag.SetString(ctx, "role", tt.role))
 			calls := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresRoleMembersFunc: func(_ context.Context, id, role string) ([]flaps.ManagedPostgresRoleMember, error) {
 				calls++
 				require.Equal(t, "mpg-123", id)
 				require.Equal(t, tt.role, role)
+				if calls <= len(tt.answers) {
+					return nil, tt.answers[calls-1]
+				}
 
-				return tt.members, tt.err
+				return tt.members, nil
 			}})
 
 			err := RunRolesMembers(ctx, "mpg-123")
-			require.Equal(t, tt.wantCall, calls == 1)
+			require.Equal(t, max(tt.wantCalls, 1), calls)
 			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
+				require.EqualError(t, err, tt.wantErr)
 				require.Empty(t, flyerr.GetErrorSuggestion(err))
 				require.Empty(t, stdout.String())
 			} else {
