@@ -650,6 +650,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 			m := gm.leasableMachine
 			id := m.Machine().ID
 			interval, delay := m.GetMinIntervalAndMinGracePeriod()
+			checks := configuredGreenChecks(gm.launchInput.Config)
 			grace := delay
 			diagnostics.graceStarted(grace)
 			// Only this deployment's newly created greens get extra reads on 404.
@@ -698,16 +699,15 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 					return
 				}
 
-				status := updateMachine.AllHealthChecks()
+				status, verified := checks.status(m.Machine(), updateMachine)
 				passing := status.Total > 0 && status.AllPassing()
-				unverified := passing && !verifiedGreenChecks(m.Machine(), updateMachine, greenCheckNames(gm.launchInput.Config))
 				key := m.FormattedMachineId()
 				diagnostics.observeChecks(key, status)
 				bg.healthLock.Lock()
 				delete(missing, id)
 				delete(results.earlyUntil, key)
 				results.checks[key] = status
-				results.unverifiedPass = results.unverifiedPass || unverified
+				results.unverifiedPass = results.unverifiedPass || (passing && !verified)
 				bg.healthLock.Unlock()
 
 				if passing {
@@ -716,9 +716,9 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 
 				// Allow one second to wait and one to read, without moving the next
 				// regular poll. Keep that poll if other greens still aren't ready.
-				if firstPoll && status.Total == 0 && interval > 2*time.Second {
+				if firstPoll && len(updateMachine.Checks) == 0 && interval > 2*time.Second {
 					next := time.Now().Add(interval)
-					if early := bg.recheckGreenHealth(waitCtx, gm, diagnostics); early != nil {
+					if early := bg.recheckGreenHealth(waitCtx, m.Machine(), &checks, diagnostics); early != nil {
 						diagnostics.observeChecks(key, early)
 						bg.healthLock.Lock()
 						results.checks[key] = early

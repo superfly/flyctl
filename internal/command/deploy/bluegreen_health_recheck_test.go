@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"testing"
 	"testing/synctest"
@@ -41,6 +42,14 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 		{"warning", regular, nil},
 		{"critical", regular, nil},
 		{"ambiguous names", regular, nil},
+		{"legacy names", regular, nil},
+		{"partial service checks", regular, nil},
+		{"regular duplicate", regular, nil},
+		{"regular unrelated", regular, nil},
+		{"regular wrong version", regular, nil},
+		{"regular starting", regular, nil},
+		{"regular after restart", regular, nil},
+		{"start no longer visible", regular, ErrWaitTimeout},
 		{"short interval", []time.Duration{second, 3 * second}, nil},
 		{"no results", []time.Duration{second, 2 * second, 16 * second, 31 * second}, ErrWaitTimeout},
 		{"missing then critical", fallback, ErrWaitTimeout},
@@ -64,12 +73,14 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 			bg := newBlueGreenStrategy(client, 1)
 			t.Cleanup(bg.ctrlcHook.Done)
 			bg.greenMachines = bg.blueMachines
+			var output bytes.Buffer
+			bg.io.ErrOut = &output
 			bg.timeout = 20 * second
 			interval := &fly.Duration{Duration: 15 * second}
 			cfg := &fly.MachineConfig{Checks: map[string]fly.MachineCheck{"one": {Interval: interval}, "two": {Interval: interval}}}
 			names := []string{"one", "two"}
 			switch tc.name {
-			case "service checks", "mixed checks", "ambiguous names":
+			case "service checks", "mixed checks", "ambiguous names", "partial service checks", "legacy names":
 				http, port := "http", 8000
 				cfg.Services = []fly.MachineService{{InternalPort: 8080, Checks: []fly.MachineServiceCheck{
 					{Interval: interval}, {Type: &http, Port: &port, Interval: interval},
@@ -77,7 +88,9 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 				cfg.Checks = nil
 				names = []string{"servicecheck-00-tcp-8080", "servicecheck-01-http-8080", "bg_deployments_compat-00-tcp-8080"}
 				switch tc.name {
-				case "mixed checks":
+				case "legacy names":
+					cfg.Checks = map[string]fly.MachineCheck{"bg_deployments_http": {}}
+				case "mixed checks", "partial service checks":
 					cfg.Checks = map[string]fly.MachineCheck{"one": {}}
 					names = append(names, "one")
 				case "ambiguous names":
@@ -109,7 +122,26 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 						switch tc.name {
 						case "critical":
 							got.Checks[0].Status = fly.Critical
-						case "warning":
+						case "partial service checks":
+							// The compatibility copy cannot replace a missing named check.
+							got.Checks = got.Checks[:3]
+						case "regular duplicate":
+							got.Checks[1].Name = "one"
+						case "regular unrelated":
+							got.Checks[1].Name = "other"
+						case "regular wrong version":
+							got.InstanceID = "v0"
+						case "regular starting":
+							got.State = "starting"
+						case "regular after restart":
+							old := start.Add(-second)
+							got.Checks[1].UpdatedAt = &old
+							got.Events = []*fly.MachineEvent{
+								{Type: "metadata_update", Status: "started", Timestamp: time.Now().UnixMilli()},
+								got.Events[0],
+								{Type: "start", Status: "started", Timestamp: start.Add(-2 * second).UnixMilli()},
+							}
+						case "warning", "start no longer visible":
 							got.Checks[0].Status = fly.Warning
 						case "ready immediately":
 						default:
@@ -151,6 +183,11 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 							<-readCtx.Done()
 						}
 					default:
+						if tc.name == "start no longer visible" {
+							got.Events = nil
+							old := start.Add(-second)
+							got.Checks[1].UpdatedAt = &old
+						}
 						if tc.name == "missing then critical" {
 							got.Checks[1].Status = fly.Critical
 						}
@@ -165,6 +202,9 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 				synctest.Wait()
 				require.ErrorIs(t, err, tc.wantErr)
 				require.Equal(t, tc.want, reads)
+				if tc.name == "failed recheck" {
+					require.Contains(t, output.String(), "1/2 passing")
+				}
 			})
 		})
 	}
@@ -178,6 +218,7 @@ func TestBlueGreenHealthRecheckWithAnotherMachine(t *testing.T) {
 		{"verified sibling", nil},
 		{"partial sibling", ErrWaitTimeout},
 		{"slow sibling", ErrWaitTimeout},
+		{"partial sibling then critical", ErrWaitTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &mockFlapsClient{}
@@ -202,17 +243,23 @@ func TestBlueGreenHealthRecheckWithAnotherMachine(t *testing.T) {
 						case time.Second:
 							got.Checks = nil
 						case 16 * time.Second:
+							if tc.name == "partial sibling then critical" {
+								// This pass must not release the fleet while a check is missing.
+								return got, nil
+							}
 							// The slow sibling passes while this regular poll is in flight.
 							time.Sleep(time.Second)
 							got.Checks[0].Status = fly.Critical
 						}
 					} else if elapsed == time.Second {
 						switch tc.name {
-						case "partial sibling":
+						case "partial sibling", "partial sibling then critical":
 							got.Checks = got.Checks[:1]
 						case "slow sibling":
 							got.Checks[0].Status = fly.Critical
 						}
+					} else if tc.name == "partial sibling then critical" {
+						got.Checks[1].Status = fly.Critical
 					}
 
 					return got, nil

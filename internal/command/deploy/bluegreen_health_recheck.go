@@ -3,20 +3,30 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
 	fly "github.com/superfly/fly-go"
 )
 
+// Each worker tracks its own Machine across regular polls and the early recheck.
+type greenHealthChecks struct {
+	names     map[string]bool
+	exact     bool
+	startedAt int64
+}
+
 // The API numbers checks within each service and uses the service's internal
-// port even when the check probes a different port. A collision makes the
-// result ambiguous, so leave those Machines on the normal polling schedule.
-func greenCheckNames(cfg *fly.MachineConfig) map[string]bool {
+// port even when the check probes a different port. With collisions or legacy
+// names, require each distinct known check but leave polling on its usual schedule.
+func configuredGreenChecks(cfg *fly.MachineConfig) greenHealthChecks {
+	exact := true
 	names := make(map[string]bool)
 	for name := range cfg.Checks {
 		if name == "" || strings.HasPrefix(name, "bg_deployments") {
-			return nil
+			exact = false
+			continue
 		}
 		names[name] = true
 	}
@@ -32,22 +42,20 @@ func greenCheckNames(cfg *fly.MachineConfig) map[string]bool {
 			}
 			name := fmt.Sprintf("servicecheck-%02d-%s-%d", i, kind, port)
 			if names[name] || (kind != "tcp" && kind != "http") {
-				return nil
+				exact = false
+				continue
 			}
 			names[name] = true
 		}
 	}
 
-	return names
+	return greenHealthChecks{names: names, exact: exact}
 }
 
 // Only report a complete set of results from this run.
 // Errors and inconclusive responses leave the regular poll and its retries alone.
-func (bg *blueGreen) recheckGreenHealth(ctx context.Context, entry *machineUpdateEntry, diagnostics *blueGreenHealthDiagnostics) *fly.HealthCheckStatus {
-	want := entry.leasableMachine.Machine()
-	version := blueStopVersion(want)
-	names := greenCheckNames(entry.launchInput.Config)
-	if want.ID == "" || version == "" || len(names) == 0 {
+func (bg *blueGreen) recheckGreenHealth(ctx context.Context, want *fly.Machine, checks *greenHealthChecks, diagnostics *blueGreenHealthDiagnostics) *fly.HealthCheckStatus {
+	if want.ID == "" || blueStopVersion(want) == "" || !checks.exact || len(checks.names) == 0 {
 		return nil
 	}
 	select {
@@ -73,33 +81,68 @@ func (bg *blueGreen) recheckGreenHealth(ctx context.Context, entry *machineUpdat
 	if err != nil || got == nil {
 		return nil
 	}
-	status := got.AllHealthChecks() // strips compatibility copies of service checks
-	if !verifiedGreenChecks(want, got, names) {
+	status, verified := checks.status(want, got)
+	if !verified {
 		return nil
 	}
 
 	return status
 }
 
-// Call after AllHealthChecks. A version can restart, so each passing result
-// must also be at least as recent as the current start event.
-func verifiedGreenChecks(want, got *fly.Machine, names map[string]bool) bool {
-	version := blueStopVersion(want)
-	if want.ID == "" || got.ID != want.ID || version == "" || blueStopVersion(got) != version ||
-		!hostIsOk(got) || !got.Cordoned || got.State != fly.MachineStateStarted ||
-		len(got.Events) == 0 || len(names) == 0 || len(got.Checks) != len(names) {
-		return false
-	}
-	start := got.Events[0]
-	if start == nil || start.Type != "start" || start.Status != fly.MachineStateStarted || start.Timestamp <= 0 {
-		return false
-	}
-	for _, check := range got.Checks {
-		if !names[check.Name] || check.UpdatedAt == nil || check.UpdatedAt.Before(start.Time()) {
-			return false
-		}
-		delete(names, check.Name)
+// Return an unchecked status for a pass we cannot use. Both the worker and
+// the fleet decide whether to finish from this status. The bool says whether
+// the evidence also suffices to advance before the next regular poll.
+func (checks *greenHealthChecks) status(want, got *fly.Machine) (*fly.HealthCheckStatus, bool) {
+	status := got.AllHealthChecks() // strips compatibility copies of service checks
+	// Keep warnings and failures visible even if other results are missing.
+	pending := status
+	if status.AllPassing() {
+		pending = &fly.HealthCheckStatus{}
 	}
 
-	return true
+	version := blueStopVersion(want)
+	if want.Version != "" || want.InstanceID != "" {
+		if version == "" || blueStopVersion(got) != version || got.ID != want.ID ||
+			!hostIsOk(got) || !got.Cordoned || got.State != fly.MachineStateStarted {
+			return pending, false
+		}
+	} else if (got.ID != "" && got.ID != want.ID) || (got.State != "" && got.State != fly.MachineStateStarted) ||
+		(got.HostStatus != "" && !hostIsOk(got)) {
+		return pending, false
+	}
+
+	// A restart doesn't change the version. Metadata events can push the
+	// latest start down or out of the response's short event history.
+	var start *fly.MachineEvent
+	for _, event := range got.Events {
+		if event == nil || event.Status != fly.MachineStateStarted {
+			return pending, false
+		}
+		if event.Type == "start" {
+			if event.Timestamp <= 0 || event.Timestamp < checks.startedAt {
+				return pending, false
+			}
+			start = event
+			checks.startedAt = event.Timestamp
+
+			break
+		}
+	}
+
+	missing := maps.Clone(checks.names)
+	for _, check := range got.Checks {
+		if (checks.exact && !missing[check.Name]) ||
+			(checks.startedAt > 0 && (check.UpdatedAt == nil || check.UpdatedAt.UnixMilli() < checks.startedAt)) {
+			return pending, false
+		}
+		delete(missing, check.Name)
+	}
+	if len(missing) != 0 {
+		return pending, false
+	}
+
+	// Legacy or ambiguous results can only satisfy the regular poll.
+	verified := checks.exact && version != "" && got.ID != "" && start != nil && start == got.Events[0]
+
+	return status, verified
 }
