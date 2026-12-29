@@ -5,8 +5,11 @@ package launch
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,6 +120,121 @@ func TestLaunchWithoutBlockedManagedPostgres(t *testing.T) {
 				require.ErrorIs(t, err, terminal.InterruptErr)
 				assert.Empty(t, env.created)
 			}
+		})
+	}
+}
+
+func TestLaunchDirectoryNameConflict(t *testing.T) {
+	const taken = `{"error":"Validation failed: Name has already been taken"}`
+	conflict := flapsError(422, taken)
+	unavailable := flapsError(503, "unavailable")
+	for _, tc := range []struct {
+		name, answer string
+		ci, noPrompt bool
+		yes          bool
+		failCreate   int
+		wantErr      error
+	}{
+		{name: "accept", answer: "y\r"},
+		{name: "decline", answer: "n\r", wantErr: conflict},
+		{name: "default", answer: "\r", wantErr: conflict},
+		{name: "interrupt", answer: "\x03", wantErr: terminal.InterruptErr},
+		{name: "input closed", wantErr: io.EOF},
+		{name: "prompts disabled", noPrompt: true, wantErr: conflict},
+		{name: "CI with a terminal", answer: "y\r", ci: true, wantErr: conflict},
+		{name: "ambiguous first create", failCreate: 1, wantErr: unavailable},
+		{name: "ambiguous second create", answer: "y\r", failCreate: 2, wantErr: unavailable},
+		{name: "--yes with a name conflict", yes: true},
+		{name: "--yes ambiguous first create", yes: true, failCreate: 1, wantErr: unavailable},
+		{name: "--yes ambiguous second create", yes: true, failCreate: 2, wantErr: unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "my-app")
+			writeFiles(t, dir, dockerfileApp)
+			t.Chdir(dir)
+			args := []string{"--no-deploy"}
+			if tc.yes {
+				args = append(args, "--yes")
+			}
+			ctx, _, _ := newManifestEnv().launchContext(t, dir, args...)
+			if tc.ci {
+				t.Setenv("CI", "1")
+			}
+			t.Setenv("FLY_TRACE_COLLECTOR_URL", "127.0.0.1")
+			ios, out, stderr := mock.PromptIO("n\r", tc.answer) // Keep the proposed settings.
+			ios.SetNeverPrompt(tc.noPrompt)
+			ctx = iostreams.NewContext(ctx, ios)
+			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+			ctx = logger.NewContext(ctx, logger.New(stderr, logger.Info, false))
+
+			// Use the real client to catch a skipped replication wait or a replayed POST.
+			var calls []string
+			var creates []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					calls = append(calls, r.Method+" "+r.RequestURI)
+					if r.URL.Path == "/v1/apps/my-app" || r.URL.Query().Get("wait") == "false" {
+						http.Error(w, "app not found", http.StatusNotFound)
+					} else {
+						_, _ = io.WriteString(w, "{}")
+					}
+
+					return
+				}
+				var req flaps.CreateAppRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				calls = append(calls, r.Method+" "+r.RequestURI+" "+req.Name)
+				creates = append(creates, req.Name)
+				switch {
+				case len(creates) == tc.failCreate:
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				case req.Name == "my-app":
+					http.Error(w, taken, http.StatusUnprocessableEntity)
+				default:
+					_ = json.NewEncoder(w).Encode(flaps.App{Name: req.Name})
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Tokens: config.Tokens(ctx)})
+			require.NoError(t, err)
+			api := flapsutil.ClientFromContext(ctx).(*mock.FlapsClient)
+			api.GetAppFunc = client.GetApp
+			api.AppNameAvailableFunc = client.AppNameAvailable
+			api.CreateAppFunc = client.CreateApp
+			api.WaitForAppFunc = client.WaitForApp
+
+			err = run(ctx)
+			server.Close()
+			require.ErrorIs(t, err, tc.wantErr)
+			wantPrompt := !tc.yes && !tc.ci && !tc.noPrompt && tc.failCreate != 1
+			assert.Equal(t, wantPrompt, strings.Contains(out.String(), "Create a new app with a generated name?"))
+			want := []string{"GET /v1/apps/my-app?wait=false", "POST /v1/apps?wait=true my-app"}
+			if !tc.yes && tc.failCreate != 1 {
+				want = append(want, "GET /v1/apps/my-app")
+			}
+			if tc.wantErr == nil || tc.failCreate == 2 {
+				require.Len(t, creates, 2)
+				name := creates[1]
+				assert.True(t, strings.HasPrefix(name, "my-app-"), name)
+				want = append(want, "GET /v1/apps/"+name+"?wait=false", "POST /v1/apps?wait=true "+name)
+				if err == nil {
+					want = append(want, "GET /v1/apps/"+name)
+					assert.Equal(t, name, loadFlyToml(t, dir).AppName)
+				}
+			}
+			if err != nil {
+				assert.NoFileExists(t, filepath.Join(dir, "fly.toml"))
+			}
+			if tc.wantErr == conflict {
+				assert.Contains(t, flyerr.GetErrorSuggestion(err), "--generate-name")
+				assert.Contains(t, flyerr.GetErrorSuggestion(err), "--name")
+			}
+			assert.Equal(t, want, calls)
 		})
 	}
 }
