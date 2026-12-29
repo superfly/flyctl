@@ -75,6 +75,20 @@ func tableCells(out string) [][]string {
 
 func TestRunUsersList(t *testing.T) {
 	const rolesNote = "This cluster doesn't report group roles yet."
+	appRead := []flaps.ManagedPostgresAccess{{Database: "app", Level: flaps.ManagedPostgresAccessLevelRead}}
+	writerAndAnalyst := []flaps.ManagedPostgresUser{
+		{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter, Roles: []string{}},
+		{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
+	}
+	twoCustom := []flaps.ManagedPostgresUser{
+		{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
+		{Username: "builder", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
+	}
+	twoCustomUnknown := [][]string{
+		{"NAME", "ROLE", "ROLES", "DATABASES", "ACCESS"},
+		{"analyst", "custom", "-", "all", "-"},
+		{"builder", "custom", "-", "all", "-"},
+	}
 	tests := []struct {
 		name         string
 		jsonOutput   bool
@@ -88,6 +102,11 @@ func TestRunUsersList(t *testing.T) {
 		wantRows     [][]string
 		wantJSON     string
 		wantStderr   string
+		// access is what each grantee was given; accessErr answers every
+		// access call instead. wantAccess is who was asked about, in order.
+		access     map[string][]flaps.ManagedPostgresAccess
+		accessErr  error
+		wantAccess []string
 	}{
 		{name: "public table", publicUsers: []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter}}, wantContains: []string{"NAME", "ROLE", "app_user", "writer"}, wantStderr: rolesNote},
 		{
@@ -99,21 +118,23 @@ func TestRunUsersList(t *testing.T) {
 				{Username: "open_custom", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
 				{Username: "sql_login", Roles: []string{"analytics"}},
 			},
+			access:     map[string][]flaps.ManagedPostgresAccess{"analyst": appRead},
+			wantAccess: []string{"analyst", "dropped", "open_custom"},
 			wantRows: [][]string{
-				{"NAME", "ROLE", "ROLES", "DATABASES"},
-				{"analyst", "custom", "Team B, analytics", "app1, app2"},
-				{"app_user", "writer", "-", "all"},
-				{"dropped", "custom", "-", "none"},
-				{"open_custom", "custom", "-", "all"},
-				{"sql_login", "-", "analytics", "unknown"},
+				{"NAME", "ROLE", "ROLES", "DATABASES", "ACCESS"},
+				{"analyst", "custom", "Team B, analytics", "app1, app2", "app (read)"},
+				{"app_user", "writer", "-", "all", "-"},
+				{"dropped", "custom", "-", "none", "none"},
+				{"open_custom", "custom", "-", "all", "none"},
+				{"sql_login", "-", "analytics", "unknown", "-"},
 			},
 		},
 		{
 			name:        "roles not reported are blank",
 			publicUsers: []flaps.ManagedPostgresUser{{Username: "fly-user", Role: flaps.ManagedPostgresUserRoleSchemaAdmin}},
 			wantRows: [][]string{
-				{"NAME", "ROLE", "ROLES", "DATABASES"},
-				{"fly-user", "schema_admin", "", "all"},
+				{"NAME", "ROLE", "ROLES", "DATABASES", "ACCESS"},
+				{"fly-user", "schema_admin", "", "all", "-"},
 			},
 			wantStderr: rolesNote,
 		},
@@ -127,25 +148,77 @@ func TestRunUsersList(t *testing.T) {
 				{Username: "locked_out", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}, DatabasesLimited: true},
 				{Username: "sql_login", Roles: []string{"analytics"}},
 			},
+			access:     map[string][]flaps.ManagedPostgresAccess{"analyst": appRead},
+			wantAccess: []string{"analyst", "locked_out"},
 			wantJSON: `[
-				{"name":"analyst","role":"custom","roles":["analytics"],"databases_limited":true,"databases":["app1"]},
-				{"name":"app_user","role":"reader","roles":[],"databases_limited":false,"databases":[]},
-				{"name":"old","role":"writer","roles":null,"databases_limited":false,"databases":[]},
-				{"name":"locked_out","role":"custom","roles":[],"databases_limited":true,"databases":[]},
-				{"name":"sql_login","role":"","roles":["analytics"],"databases_limited":false,"databases":[]}
+				{"name":"analyst","role":"custom","roles":["analytics"],"databases_limited":true,"databases":["app1"],"access":[{"database":"app","schema":null,"level":"read"}]},
+				{"name":"app_user","role":"reader","roles":[],"databases_limited":false,"databases":[],"access":null},
+				{"name":"old","role":"writer","roles":null,"databases_limited":false,"databases":[],"access":null},
+				{"name":"locked_out","role":"custom","roles":[],"databases_limited":true,"databases":[],"access":[]},
+				{"name":"sql_login","role":"","roles":["analytics"],"databases_limited":false,"databases":[],"access":null}
 			]`,
 		},
 		{name: "public empty", wantContains: []string{"No users found for cluster mpg-123"}},
 		{name: "public empty JSON", jsonOutput: true, wantJSON: `[]`},
 		{name: "wrapped 404 fallback", publicErr: wrappedNotFound(), legacyUsers: []mpgv2.User{{Name: "legacy_user", Role: "schema_admin"}}, wantLegacy: true, wantContains: []string{"legacy_user", "schema_admin"}, wantStderr: rolesNote},
 		{
-			name:        "fallback shows the same columns",
+			name:        "access for custom users only",
+			publicUsers: writerAndAnalyst,
+			access:      map[string][]flaps.ManagedPostgresAccess{"analyst": appRead},
+			wantAccess:  []string{"analyst"},
+			wantRows: [][]string{
+				{"NAME", "ROLE", "ROLES", "DATABASES", "ACCESS"},
+				{"app_user", "writer", "-", "all", "-"},
+				{"analyst", "custom", "-", "all", "app (read)"},
+			},
+		},
+		{
+			name:        "access in json",
+			jsonOutput:  true,
+			publicUsers: writerAndAnalyst,
+			access:      map[string][]flaps.ManagedPostgresAccess{"analyst": appRead},
+			wantAccess:  []string{"analyst"},
+			wantJSON: `[
+				{"name":"app_user","role":"writer","roles":[],"databases_limited":false,"databases":[],"access":null},
+				{"name":"analyst","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":[{"database":"app","schema":null,"level":"read"}]}
+			]`,
+		},
+		{
+			name:        "cluster without access yet",
+			publicUsers: twoCustom,
+			accessErr:   notUpdatedYetError(accessNotAvailable),
+			wantAccess:  []string{"analyst"},
+			wantRows:    twoCustomUnknown,
+			wantStderr:  "This cluster doesn't report access yet.",
+		},
+		{
+			name:        "access call fails",
+			publicUsers: twoCustom,
+			accessErr:   apiAnswer(404, `{"error":"\"analyst\" does not exist"}`),
+			wantAccess:  []string{"analyst"},
+			wantRows:    twoCustomUnknown,
+			wantStderr:  `Warning: failed to list access for analyst in cluster mpg-123: "analyst" does not exist`,
+		},
+		{
+			name:        "access call fails, json",
+			jsonOutput:  true,
+			publicUsers: twoCustom,
+			accessErr:   apiAnswer(404, `{"error":"\"analyst\" does not exist"}`),
+			wantAccess:  []string{"analyst"},
+			wantJSON: `[
+				{"name":"analyst","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":null},
+				{"name":"builder","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":null}
+			]`,
+			wantStderr: `Warning: failed to list access for analyst in cluster mpg-123: "analyst" does not exist`,
+		},
+		{
+			name:        "list from the older API",
 			publicErr:   wrappedNotFound(),
 			legacyUsers: []mpgv2.User{{Name: "analyst", Role: "custom", Roles: []string{}, DatabasesLimited: true, Databases: []string{"app1"}}},
 			wantLegacy:  true,
 			wantRows: [][]string{
-				{"NAME", "ROLE", "ROLES", "DATABASES"},
-				{"analyst", "custom", "-", "app1"},
+				{"NAME", "ROLE", "ROLES", "DATABASES", "ACCESS"},
+				{"analyst", "custom", "-", "app1", "-"},
 			},
 		},
 		{name: "non-404 authoritative", publicErr: &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New("invalid")}, wantErr: "failed to list users for cluster mpg-123", wantLegacy: false},
@@ -156,12 +229,21 @@ func TestRunUsersList(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, tt.jsonOutput)
 			publicCalls, legacyCalls := 0, 0
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: func(_ context.Context, id string) (flaps.ManagedPostgresUserList, error) {
-				publicCalls++
-				require.Equal(t, "mpg-123", id)
+			var accessCalls []string
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresUsersWithSupportFunc: func(_ context.Context, id string) (flaps.ManagedPostgresUserList, error) {
+					publicCalls++
+					require.Equal(t, "mpg-123", id)
 
-				return flaps.ManagedPostgresUserList{Users: tt.publicUsers}, tt.publicErr
-			}})
+					return flaps.ManagedPostgresUserList{Users: tt.publicUsers}, tt.publicErr
+				},
+				ListManagedPostgresAccessFunc: func(_ context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+					require.Equal(t, "mpg-123", id)
+					accessCalls = append(accessCalls, grantee)
+
+					return tt.access[grantee], tt.accessErr
+				},
+			})
 			ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{ListUsersFunc: func(_ context.Context, id string) (mpgv2.ListUsersResponse, error) {
 				legacyCalls++
 				require.Equal(t, "mpg-123", id)
@@ -177,6 +259,7 @@ func TestRunUsersList(t *testing.T) {
 			}
 			require.Equal(t, 1, publicCalls)
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
+			require.Equal(t, tt.wantAccess, accessCalls)
 			for _, want := range tt.wantContains {
 				require.Contains(t, stdout.String(), want)
 			}
@@ -471,16 +554,23 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 	}
 }
 
-// The API's refusal of a limited user doesn't name the command to run first,
-// so set-role looks the user up and adds it.
+// The API's refusal of a limited user, or of one with access, doesn't name
+// the command to run first, so set-role looks the user up and adds it.
 func TestRunUsersSetRoleLimitedUser(t *testing.T) {
 	const limited = `{"error":"user \"analyst\" is limited to databases; give it every database before changing its role"}`
+	const hasAccess = `{"error":"user \"analyst\" has access to data; remove its access before changing its role"}`
+	const hasAccessErr = `failed to update user role: user "analyst" has access to data; remove its access before changing its role`
+	custom := flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom}
 	for _, tt := range []struct {
 		name           string
 		body           string
 		user           flaps.ManagedPostgresUser
+		access         []flaps.ManagedPostgresAccess
+		accessErr      error
+		olderAPI       bool // the users list comes from the older API
 		wantErr        string
 		wantSuggestion string
+		wantAccess     int
 	}{
 		{
 			name:           "limited user from --username",
@@ -495,17 +585,38 @@ func TestRunUsersSetRoleLimitedUser(t *testing.T) {
 			user:    flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleWriter},
 			wantErr: "failed to update user role: another refusal",
 		},
+		{
+			name:           "custom user with access",
+			body:           hasAccess,
+			user:           custom,
+			access:         []flaps.ManagedPostgresAccess{{Database: "app", Level: flaps.ManagedPostgresAccessLevelRead}},
+			wantErr:        hasAccessErr,
+			wantSuggestion: "Remove its access first with fly mpg users revoke. It has: app (read)",
+			wantAccess:     1,
+		},
+		{name: "custom user without access", body: hasAccess, user: custom, wantErr: hasAccessErr, wantAccess: 1},
+		{name: "custom user whose access can't be listed", body: hasAccess, user: custom, accessErr: apiAnswer(500, `{"error":"boom"}`), wantErr: hasAccessErr, wantAccess: 1},
+		{name: "custom user listed by the older API", body: hasAccess, user: custom, olderAPI: true, wantErr: hasAccessErr},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, _, _ := usersTestContext(t, false)
 			require.NoError(t, flag.SetString(ctx, "username", "analyst"))
 			require.NoError(t, flag.SetString(ctx, "role", "reader"))
-			lists := 0
+			lists, accessCalls := 0, 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
 					lists++
+					if tt.olderAPI {
+						return flaps.ManagedPostgresUserList{}, wrappedNotFound()
+					}
 
 					return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{tt.user}}, nil
+				},
+				ListManagedPostgresAccessFunc: func(_ context.Context, _, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+					accessCalls++
+					require.Equal(t, "analyst", grantee)
+
+					return tt.access, tt.accessErr
 				},
 				UpdateManagedPostgresUserRoleFunc: func(context.Context, string, string, flaps.UpdateManagedPostgresUserRoleRequest) error {
 					require.Zero(t, lists, "no list before the update")
@@ -513,11 +624,15 @@ func TestRunUsersSetRoleLimitedUser(t *testing.T) {
 					return apiAnswer(400, tt.body)
 				},
 			})
+			ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{ListUsersFunc: func(context.Context, string) (mpgv2.ListUsersResponse, error) {
+				return mpgv2.ListUsersResponse{Data: []mpgv2.User{publicUserToLegacy(tt.user)}}, nil
+			}})
 
 			err := RunUsersSetRole(ctx, "mpg-123")
 			require.EqualError(t, err, tt.wantErr)
 			require.Equal(t, tt.wantSuggestion, flyerr.GetErrorSuggestion(err))
 			require.Equal(t, 1, lists)
+			require.Equal(t, tt.wantAccess, accessCalls)
 		})
 	}
 }
@@ -792,6 +907,9 @@ func TestRunUsersSetDatabasesJSON(t *testing.T) {
 			listCtx = flapsutil.NewContextWithClient(listCtx, &mock.FlapsClient{
 				ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
 					return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: !tt.all, Databases: tt.databases}}}, nil
+				},
+				ListManagedPostgresAccessFunc: func(context.Context, string, string) ([]flaps.ManagedPostgresAccess, error) {
+					return nil, nil
 				},
 			})
 			require.NoError(t, RunUsersList(listCtx, "mpg-123"))

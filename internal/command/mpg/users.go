@@ -45,9 +45,12 @@ role: schema_admin, writer, reader or custom.`
 func newUsersList() *cobra.Command {
 	const (
 		long = `List the database users in a Managed Postgres cluster with each user's
-role. ROLE is - for users without a built-in role. Their access comes from
-SQL grants, so DATABASES shows unknown, and in --json output
-databases_limited means nothing when role is empty.
+role, group roles, databases and access. ROLE is - for users without a
+built-in role. Their access comes from SQL grants, so DATABASES shows
+unknown, and in --json output databases_limited means nothing when role is
+empty. ACCESS shows what a custom user was given with fly mpg users grant.
+What it gets from its group roles is under fly mpg roles list. Grants made
+with SQL on single tables aren't shown.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, or with --json, the

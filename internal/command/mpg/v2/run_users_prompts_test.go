@@ -41,6 +41,34 @@ func TestSetRoleRefusesPickedLimitedUser(t *testing.T) {
 	require.Empty(t, input.keys)
 }
 
+// A custom user picked from the list is not listed again to name the access
+// that holds it back.
+func TestSetRoleNamesPickedUsersAccess(t *testing.T) {
+	ctx, _, _ := usersTestContext(t, false)
+	require.NoError(t, flag.SetString(ctx, "role", "reader"))
+	ctx, input, _ := withKeys(ctx, keyEnter)
+	lists := 0
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+			lists++
+
+			return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}}}}, nil
+		},
+		ListManagedPostgresAccessFunc: func(context.Context, string, string) ([]flaps.ManagedPostgresAccess, error) {
+			return []flaps.ManagedPostgresAccess{{Database: "app", Level: flaps.ManagedPostgresAccessLevelRead}}, nil
+		},
+		UpdateManagedPostgresUserRoleFunc: func(context.Context, string, string, flaps.UpdateManagedPostgresUserRoleRequest) error {
+			return apiAnswer(400, `{"error":"a refusal"}`)
+		},
+	})
+
+	err := RunUsersSetRole(ctx, "mpg-123")
+	require.EqualError(t, err, "failed to update user role: a refusal")
+	require.Equal(t, "Remove its access first with fly mpg users revoke. It has: app (read)", flyerr.GetErrorSuggestion(err))
+	require.Equal(t, 1, lists)
+	require.Empty(t, input.keys)
+}
+
 // The role question offers custom only when the cluster supports it, and
 // still offers it when the users can't be listed.
 func TestCreateRoleQuestion(t *testing.T) {

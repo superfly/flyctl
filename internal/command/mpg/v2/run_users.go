@@ -274,20 +274,38 @@ func listUsers(ctx context.Context, clusterID string) ([]mpgv2.User, error) {
 	return list.Users, err
 }
 
+// userJSON is a user as users list --json prints it. access is null unless
+// the user is a custom one and its access is known.
+type userJSON struct {
+	mpgv2.User
+	Access []accessJSON `json:"access"`
+}
+
 func RunUsersList(ctx context.Context, clusterID string) error {
 	cfg := config.FromContext(ctx)
 	io := iostreams.FromContext(ctx)
 	out := io.Out
-	users, err := listUsers(ctx, clusterID)
+	list, err := listUsersWithSupport(ctx, clusterID)
 	if err != nil {
 		return fmt.Errorf("failed to list users for cluster %s: %w", clusterID, err)
 	}
 
+	// Only custom users are given access of their own, and the older API has
+	// no routes for it.
+	column := accessColumn{clusterID: clusterID, stopped: list.Legacy}
+	users := make([]userJSON, 0, len(list.Users))
+	for _, user := range list.Users {
+		row := userJSON{User: user}
+		if user.Role == string(flaps.ManagedPostgresUserRoleCustom) {
+			if row.Access, err = column.of(ctx, user.Name); err != nil {
+				return err
+			}
+		}
+		users = append(users, row)
+	}
+
 	if cfg.JSONOutput {
 		// roles stays null when not reported; databases is always a list.
-		if users == nil {
-			users = []mpgv2.User{}
-		}
 		for i := range users {
 			if users[i].Databases == nil {
 				users[i].Databases = []string{}
@@ -309,15 +327,20 @@ func RunUsersList(ctx context.Context, clusterID string) error {
 		if user.Roles == nil {
 			rolesReported = false
 		}
+		access := "-"
+		if user.Access != nil {
+			access = accessCell(user.Access)
+		}
 		rows = append(rows, []string{
 			user.Name,
 			userRoleLabel(user.Role),
 			userRolesCell(user.Roles),
 			userDatabasesCell(user.DatabasesLimited, user.Databases, user.Role),
+			access,
 		})
 	}
 
-	if err := render.Table(out, "", rows, "Name", "Role", "Roles", "Databases"); err != nil {
+	if err := render.Table(out, "", rows, "Name", "Role", "Roles", "Databases", "Access"); err != nil {
 		return err
 	}
 	if !rolesReported {
@@ -391,9 +414,10 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	username := flag.GetString(ctx, "username")
-	// user is the picked user, so its current role is known without
-	// another list.
+	// user is the picked user and picked the list it came from, so what the
+	// list says about it is known without another one.
 	var user *mpgv2.User
+	var picked *usersList
 	customSupported := func() bool { return customUsersSupported(ctx, clusterID) }
 	if username == "" {
 		io := iostreams.FromContext(ctx)
@@ -407,6 +431,7 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 			return fmt.Errorf("failed to list users: %w", err)
 		}
 		users := list.Users
+		picked = &list
 		customSupported = func() bool { return list.CustomUsersSupported }
 
 		if len(users) == 0 {
@@ -465,12 +490,9 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		},
 	)
 	if err != nil {
-		// A user named with --username wasn't listed, so look at it now.
 		var flapsErr *flaps.FlapsError
-		if toBuiltIn && user == nil && errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusBadRequest {
-			if limited, listErr := findLimitedUser(ctx, clusterID, username); listErr == nil && limited != nil {
-				return flyerr.WithSuggestion(err, limitedUserHint(clusterID, username))
-			}
+		if toBuiltIn && errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusBadRequest {
+			return withRoleChangeHint(ctx, clusterID, username, picked, err)
 		}
 
 		return err
@@ -511,6 +533,37 @@ func writeUser(ctx context.Context, what, clusterID string, public, legacy func(
 // limitedUserHint names the command that lifts a user's database limit.
 func limitedUserHint(clusterID, username string) string {
 	return fmt.Sprintf("Give it every database first: fly mpg users set-databases %s --username %s --all-databases", clusterID, username)
+}
+
+// withRoleChangeHint adds, to a refused move to a built-in role, the command
+// that removes what holds the user back. The API's text doesn't name it, so
+// look at the user. picked is the list the user was picked from, or nil when
+// it was named with --username and so wasn't listed yet. When the user can't
+// be looked at, err stays as it is.
+func withRoleChangeHint(ctx context.Context, clusterID, username string, picked *usersList, err error) error {
+	if picked == nil {
+		list, listErr := listUsersWithSupport(ctx, clusterID)
+		if listErr != nil {
+			return err
+		}
+		picked = &list
+	}
+	i := slices.IndexFunc(picked.Users, func(user mpgv2.User) bool { return user.Name == username })
+	if i < 0 {
+		return err
+	}
+
+	switch user := picked.Users[i]; {
+	case user.DatabasesLimited:
+		return flyerr.WithSuggestion(err, limitedUserHint(clusterID, username))
+	case user.Role == string(flaps.ManagedPostgresUserRoleCustom) && !picked.Legacy:
+		access, accessErr := listAccess(ctx, clusterID, username)
+		if accessErr == nil && len(access) > 0 {
+			return flyerr.WithSuggestion(err, "Remove its access first with fly mpg users revoke. It has: "+accessCell(access))
+		}
+	}
+
+	return err
 }
 
 // builtInUserRoles are the roles that give access to every database on their
