@@ -208,7 +208,8 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			fmt.Fprintf(md.io.ErrOut, "Error release_command failed running on machine %s with exit code %s.\n",
 				md.colorize.Bold(id), md.colorize.Red(strconv.Itoa(exitCode)))
 			err = fmt.Errorf("machine %s exited with non-zero status of %d", id, exitCode)
-			if exitCode > 0 && reason == "" {
+			// A signal can arrive as 128 + signal with no separate signal field.
+			if exitCode > 0 && exitCode <= 128 && reason == "" {
 				err = flyerr.Expected(err)
 			}
 		}

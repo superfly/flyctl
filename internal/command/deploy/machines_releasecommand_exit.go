@@ -162,7 +162,7 @@ func releaseExitFromRequest(req *fly.MachineRequest) (*releaseExitReceipt, error
 func (x *releaseExitReceipt) abnormalReason() string {
 	switch {
 	case x.OOMKilled:
-		return "out of memory"
+		return "Machine reported an out of memory event"
 	case x.RequestedStop:
 		return "a stop was requested"
 	case x.Restarting:
