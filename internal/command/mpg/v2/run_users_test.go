@@ -156,11 +156,11 @@ func TestRunUsersList(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, tt.jsonOutput)
 			publicCalls, legacyCalls := 0, 0
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersFunc: func(_ context.Context, id string) ([]flaps.ManagedPostgresUser, error) {
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: func(_ context.Context, id string) (flaps.ManagedPostgresUserList, error) {
 				publicCalls++
 				require.Equal(t, "mpg-123", id)
 
-				return tt.publicUsers, tt.publicErr
+				return flaps.ManagedPostgresUserList{Users: tt.publicUsers}, tt.publicErr
 			}})
 			ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{ListUsersFunc: func(_ context.Context, id string) (mpgv2.ListUsersResponse, error) {
 				legacyCalls++
@@ -201,17 +201,62 @@ func TestRunUsersList(t *testing.T) {
 	}
 }
 
+func TestListUsersWithSupport(t *testing.T) {
+	publicUser := flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}}
+	public := []mpgv2.User{{Name: "analyst", Role: "custom", Roles: []string{}}}
+	legacy := []mpgv2.User{{Name: "legacy_user", Role: "writer"}}
+
+	for _, tt := range []struct {
+		name       string
+		answers    []error // one per public call; the calls after them succeed
+		want       usersList
+		wantErr    string
+		wantPublic int
+		wantLegacy int
+	}{
+		{name: "public list", want: usersList{Users: public, CustomUsersSupported: true}, wantPublic: 1},
+		{name: "waking cluster", answers: []error{apiAnswer(409, wakingBody)}, want: usersList{Users: public, CustomUsersSupported: true}, wantPublic: 2},
+		{name: "no route", answers: []error{apiAnswer(404, "")}, want: usersList{Users: legacy, Legacy: true}, wantPublic: 1, wantLegacy: 1},
+		{name: "the API's own 404", answers: []error{apiAnswer(404, `{"error":"User not found"}`)}, wantErr: "User not found", wantPublic: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _, _ := usersTestContext(t, false)
+			ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
+			publicCalls, legacyCalls := 0, 0
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+				publicCalls++
+				if publicCalls <= len(tt.answers) {
+					return flaps.ManagedPostgresUserList{}, tt.answers[publicCalls-1]
+				}
+
+				return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{publicUser}, CustomUsersSupported: true}, nil
+			}})
+			ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{ListUsersFunc: func(context.Context, string) (mpgv2.ListUsersResponse, error) {
+				legacyCalls++
+
+				return mpgv2.ListUsersResponse{Data: legacy}, nil
+			}})
+
+			got, err := listUsersWithSupport(ctx, "mpg-123")
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.want, got)
+			require.Equal(t, tt.wantPublic, publicCalls)
+			require.Equal(t, tt.wantLegacy, legacyCalls)
+		})
+	}
+}
+
 // customNotAvailable is the API's text for a cluster that can't have custom
 // users or database limits yet.
 const customNotAvailable = "Custom users and database limits are not available on this cluster yet"
 
 // notUpdatedYetError is the API's answer for a cluster that can't do this yet.
 func notUpdatedYetError(text string) error {
-	return &flaps.FlapsError{
-		ResponseStatusCode: 422,
-		ResponseBody:       []byte(fmt.Sprintf(`{"error":%q,"status":"maintenance_required"}`, text)),
-		OriginalError:      errors.New(text),
-	}
+	return apiAnswer(422, fmt.Sprintf(`{"error":%q,"status":"maintenance_required"}`, text))
 }
 
 // requireNotChanged checks that err carries the API's text for a cluster that
@@ -413,13 +458,13 @@ func TestRunUsersSetRoleCustomConfirmation(t *testing.T) {
 			require.NoError(t, flag.FromContext(ctx).Set("yes", fmt.Sprint(tt.yes)))
 			listed, updates := false, 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
-				ListManagedPostgresUsersFunc: func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+				ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
 					listed = true
 					if tt.currentRole == "-" {
-						return []flaps.ManagedPostgresUser{{Username: "someone_else", Role: flaps.ManagedPostgresUserRoleWriter}}, tt.listErr
+						return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "someone_else", Role: flaps.ManagedPostgresUserRoleWriter}}}, tt.listErr
 					}
 
-					return []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRole(tt.currentRole), Roles: []string{}}}, tt.listErr
+					return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRole(tt.currentRole), Roles: []string{}}}}, tt.listErr
 				},
 				UpdateManagedPostgresUserRoleFunc: func(context.Context, string, string, flaps.UpdateManagedPostgresUserRoleRequest) error {
 					updates++
@@ -499,7 +544,7 @@ func TestRunUsersSetDatabases(t *testing.T) {
 			username:  "app_user",
 			databases: []string{"app1"},
 			yes:       true,
-			publicErr: &flaps.FlapsError{ResponseStatusCode: 400, OriginalError: errors.New(`user "app_user" isn't a custom user`)},
+			publicErr: apiAnswer(400, `{"error":"user \"app_user\" isn't a custom user"}`),
 			wantReq:   &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1"}},
 			wantErr:   `isn't a custom user`,
 		},
@@ -508,7 +553,7 @@ func TestRunUsersSetDatabases(t *testing.T) {
 			username:   "analyst",
 			databases:  []string{"app1"},
 			yes:        true,
-			publicErr:  &flaps.FlapsError{ResponseStatusCode: 500, OriginalError: errors.New("failed to end sessions")},
+			publicErr:  apiAnswer(500, `{"error":"failed to end sessions"}`),
 			wantReq:    &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1"}},
 			wantErr:    "failed to update databases for user analyst",
 			wantStderr: []string{appliedNote, "running the command again ends them"},
@@ -610,8 +655,8 @@ func TestRunUsersSetDatabasesJSON(t *testing.T) {
 			require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
 			listCtx, listOut, _ := usersTestContext(t, true)
 			listCtx = flapsutil.NewContextWithClient(listCtx, &mock.FlapsClient{
-				ListManagedPostgresUsersFunc: func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
-					return []flaps.ManagedPostgresUser{{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: !tt.all, Databases: tt.databases}}, nil
+				ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+					return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: !tt.all, Databases: tt.databases}}}, nil
 				},
 			})
 			require.NoError(t, RunUsersList(listCtx, "mpg-123"))
@@ -637,7 +682,7 @@ func TestRunUsersDeleteRoutingAndYes(t *testing.T) {
 		{name: "public success"},
 		{name: "classified 404 fallback", publicErr: flaps.ErrFlapsNotFound, wantLegacy: true},
 		{name: "wrapped 404 legacy failure", publicErr: wrappedNotFound(), legacyErr: errors.New("legacy delete boom"), wantLegacy: true, wantExactErr: "failed to delete user: legacy delete boom"},
-		{name: "gone authoritative", publicErr: &flaps.FlapsError{ResponseStatusCode: 410, OriginalError: errors.New("gone")}, wantErr: "failed to delete user"},
+		{name: "gone authoritative", publicErr: apiAnswer(410, `{"error":"This cluster has been deleted"}`), wantErr: "failed to delete user"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, false)
@@ -676,10 +721,10 @@ func TestRunUsersDeleteRoutingAndYes(t *testing.T) {
 func TestUsersInteractiveListUsesSameFallbackPolicy(t *testing.T) {
 	ctx, _, _ := usersTestContext(t, false)
 	publicCalls, legacyCalls := 0, 0
-	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersFunc: func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
 		publicCalls++
 
-		return nil, wrappedNotFound()
+		return flaps.ManagedPostgresUserList{}, wrappedNotFound()
 	}})
 	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{ListUsersFunc: func(context.Context, string) (mpgv2.ListUsersResponse, error) {
 		legacyCalls++
@@ -1109,8 +1154,8 @@ func TestRunUsersSetDatabasesRefusesUsersBeforePrompting(t *testing.T) {
 			io.SetStdoutTTY(true)
 			require.NoError(t, flag.SetString(ctx, "username", "analyst"))
 			// Only the users list is served: a prompt or a write would fail.
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersFunc: func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
-				return tt.users, nil
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+				return flaps.ManagedPostgresUserList{Users: tt.users}, nil
 			}})
 
 			require.EqualError(t, RunUsersSetDatabases(ctx, "mpg-123"), tt.wantErr)

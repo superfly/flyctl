@@ -2,7 +2,9 @@ package cmdv2
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/superfly/fly-go/flaps"
@@ -69,4 +71,51 @@ func writeWhileWaking(ctx context.Context, clusterID string, call func(context.C
 	})
 
 	return err
+}
+
+// apiCallError describes a failed Machines API call about a cluster that was
+// found a moment ago. what is "failed to <do something>". write is whether
+// the call changes anything.
+func apiCallError(what, clusterID string, write bool, err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var flapsErr *flaps.FlapsError
+	if !errors.As(err, &flapsErr) {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	if flapsutil.IsMissingRoute(err) {
+		return &apiRefusalError{msg: what + ": the Machines API doesn't offer this yet", err: err}
+	}
+
+	// The API's own text, without the "failed to ..." fly-go puts in front.
+	message := apiErrorMessage(flapsErr)
+	refusal := &apiRefusalError{msg: what + ": " + message, err: err}
+	switch {
+	case notUpdatedYet(err):
+		if write {
+			return withNotChangedHint(refusal)
+		}
+
+		return refusal
+	case flapsErr.ResponseStatusCode == http.StatusNotFound && message == "Cluster not found",
+		flapsErr.ResponseStatusCode == http.StatusGone:
+		return clusterRequestError(what, clusterID, err)
+	default:
+		return refusal
+	}
+}
+
+// useLegacyAPI reports whether a public API error means the call should go to
+// the older API: the Machines API has no such route, or doesn't know the
+// cluster. A 404 that names something else, such as "User not found", is the
+// API's own answer.
+func useLegacyAPI(err error) bool {
+	var flapsErr *flaps.FlapsError
+	if !errors.As(err, &flapsErr) || flapsErr.ResponseStatusCode != http.StatusNotFound {
+		return false
+	}
+
+	return flapsutil.IsMissingRoute(err) || apiErrorMessage(flapsErr) == "Cluster not found"
 }

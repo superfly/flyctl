@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flyerr"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 )
 
@@ -109,4 +111,67 @@ func TestWhileWakingGivesUp(t *testing.T) {
 		require.Equal(t, 10, calls)
 		require.Equal(t, wakingNotice, stderr.String())
 	})
+}
+
+func TestAPICallError(t *testing.T) {
+	const what = "failed to create role analytics in cluster mpg-123"
+	const unavailable = `{"error":"Customer roles are not available on this cluster yet","status":"maintenance_required"}`
+
+	for _, tt := range []struct {
+		name     string
+		err      error
+		write    bool
+		want     string
+		wantHint string
+	}{
+		{name: "nil"},
+		{name: "not an API answer", err: errors.New("connection reset"), write: true, want: what + ": connection reset"},
+		{name: "no route", err: apiAnswer(404, "404 page not found"), write: true, want: what + ": the Machines API doesn't offer this yet"},
+		{name: "not updated yet, write", err: apiAnswer(422, unavailable), write: true, want: what + ": Customer roles are not available on this cluster yet", wantHint: "Nothing was changed."},
+		{name: "not updated yet, read", err: apiAnswer(422, unavailable), want: what + ": Customer roles are not available on this cluster yet"},
+		{name: "cluster not found", err: apiAnswer(404, `{"error":"Cluster not found"}`), write: true, want: what + ": the cluster was not found, or your token doesn't have access to do this"},
+		{name: "cluster deleted", err: apiAnswer(410, `{"error":"This cluster has been deleted"}`), write: true, want: "cluster mpg-123 has been deleted"},
+		{name: "another 404", err: apiAnswer(404, `{"error":"role \"x\" does not exist"}`), write: true, want: what + `: role "x" does not exist`},
+		{name: "another refusal", err: apiAnswer(400, `{"error":"a role can't be a member of itself"}`), write: true, want: what + ": a role can't be a member of itself"},
+		// fly-go puts its own words around the API's error.
+		{name: "wrapped answer", err: fmt.Errorf("failed to create Managed Postgres role: %w", apiAnswer(409, `{"error":"Role already exists"}`)), write: true, want: what + ": Role already exists"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := apiCallError(what, "mpg-123", tt.write, tt.err)
+			if tt.want == "" {
+				require.NoError(t, err)
+
+				return
+			}
+			require.EqualError(t, err, tt.want)
+			require.Equal(t, tt.wantHint, flyerr.GetErrorSuggestion(err))
+
+			var answer *flaps.FlapsError
+			if errors.As(tt.err, &answer) {
+				var got *flaps.FlapsError
+				require.ErrorAs(t, err, &got)
+				require.Same(t, answer, got)
+			} else {
+				require.ErrorIs(t, err, tt.err)
+			}
+		})
+	}
+}
+
+func TestUseLegacyAPI(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "no route", err: apiAnswer(404, ""), want: true},
+		{name: "unknown cluster", err: apiAnswer(404, `{"error":"Cluster not found"}`), want: true},
+		{name: "unknown user", err: apiAnswer(404, `{"error":"User not found"}`)},
+		{name: "server error", err: apiAnswer(500, "")},
+		{name: "not an API answer", err: errors.New("connection reset")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, useLegacyAPI(tt.err))
+		})
+	}
 }

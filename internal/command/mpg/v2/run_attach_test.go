@@ -72,8 +72,8 @@ func minimalAttachFlapsClient(t *testing.T) *mock.FlapsClient {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{"name":"DATABASE_URL","version":7}`)
 		}),
-		ListManagedPostgresUsersFunc: func(_ context.Context, id string) ([]flaps.ManagedPostgresUser, error) {
-			return []flaps.ManagedPostgresUser{{Username: "alice", Role: flaps.ManagedPostgresUserRoleWriter}}, nil
+		ListManagedPostgresUsersWithSupportFunc: func(_ context.Context, id string) (flaps.ManagedPostgresUserList, error) {
+			return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "alice", Role: flaps.ManagedPostgresUserRoleWriter}}}, nil
 		},
 		ListManagedPostgresDatabasesFunc: func(_ context.Context, id string) ([]flaps.ManagedPostgresDatabase, error) {
 			return []flaps.ManagedPostgresDatabase{{Name: "appdb"}}, nil
@@ -451,10 +451,10 @@ func TestRunAttach_interactiveWaitsBeforeListingUsers(t *testing.T) {
 	}
 	stop := errors.New("users listed")
 	flapsClient := minimalAttachFlapsClient(t)
-	flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+	flapsClient.ListManagedPostgresUsersWithSupportFunc = func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
 		require.Equal(t, 2, calls, "users were listed before the cluster was awake")
 
-		return nil, stop
+		return flaps.ManagedPostgresUserList{}, stop
 	}
 	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
@@ -1037,8 +1037,8 @@ func TestRunAttach_limitedUser(t *testing.T) {
 
 			attached := false
 			flapsClient := minimalAttachFlapsClient(t)
-			flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
-				return []flaps.ManagedPostgresUser{{Username: "alice", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}, DatabasesLimited: true, Databases: tt.databases}}, nil
+			flapsClient.ListManagedPostgresUsersWithSupportFunc = func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+				return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "alice", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}, DatabasesLimited: true, Databases: tt.databases}}}, nil
 			}
 			flapsClient.CreateManagedPostgresAttachmentFunc = func(context.Context, string, flaps.CreateManagedPostgresAttachmentRequest) (flaps.ManagedPostgresAttachment, error) {
 				attached = true
@@ -1071,8 +1071,8 @@ func TestRunAttach_userLimitsCheck(t *testing.T) {
 		addAttachFlags(flags)
 		require.NoError(t, flags.Set("username", "alice"))
 		flapsClient := minimalAttachFlapsClient(t)
-		flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
-			return nil, &flaps.FlapsError{ResponseStatusCode: 503, OriginalError: errors.New("service unavailable")}
+		flapsClient.ListManagedPostgresUsersWithSupportFunc = func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+			return flaps.ManagedPostgresUserList{}, &flaps.FlapsError{ResponseStatusCode: 503, OriginalError: errors.New("service unavailable")}
 		}
 		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 		ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
@@ -1086,8 +1086,8 @@ func TestRunAttach_userLimitsCheck(t *testing.T) {
 		addAttachFlags(flags)
 		require.NoError(t, flags.Set("username", "alice"))
 		flapsClient := minimalAttachFlapsClient(t)
-		flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
-			return nil, flaps.ErrFlapsNotFound
+		flapsClient.ListManagedPostgresUsersWithSupportFunc = func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+			return flaps.ManagedPostgresUserList{}, flaps.ErrFlapsNotFound
 		}
 		legacyClient := minimalAttachLegacyClient()
 		// The body an older postgresv2 sends: no roles or database fields.
@@ -1116,8 +1116,8 @@ func TestRunAttach_userLimitsCheck(t *testing.T) {
 			require.NoError(t, flags.Set("username", "alice"))
 			require.NoError(t, flags.Set("database", "appdb"))
 			flapsClient := minimalAttachFlapsClient(t)
-			flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
-				return []flaps.ManagedPostgresUser{user}, nil
+			flapsClient.ListManagedPostgresUsersWithSupportFunc = func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+				return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{user}}, nil
 			}
 			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 			ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
@@ -1216,16 +1216,16 @@ func TestRunAttach_limitedDefaultUser(t *testing.T) {
 			var created []createdSecret
 			flapsClient := minimalAttachFlapsClient(t)
 			flapsClient.NewRequestFunc = recordingCreateSecretAPI(t, &created)
-			flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+			flapsClient.ListManagedPostgresUsersWithSupportFunc = func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
 				if tt.listErr != nil {
-					return nil, tt.listErr
+					return flaps.ManagedPostgresUserList{}, tt.listErr
 				}
 
 				// alice has no databases; only the default user's limits count.
-				return []flaps.ManagedPostgresUser{
+				return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{
 					{Username: "alice", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}, DatabasesLimited: true},
 					{Username: "default_user", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}, DatabasesLimited: true, Databases: tt.databases},
-				}, nil
+				}}, nil
 			}
 			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 			ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())

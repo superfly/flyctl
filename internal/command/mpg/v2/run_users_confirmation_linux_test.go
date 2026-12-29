@@ -118,8 +118,8 @@ func TestRunUsersSetRoleCustomInteractiveConfirmation(t *testing.T) {
 			require.NoError(t, flag.SetString(ctx, "role", "custom"))
 			calls := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
-				ListManagedPostgresUsersFunc: func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
-					return []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter, Roles: []string{}}}, nil
+				ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+					return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter, Roles: []string{}}}}, nil
 				},
 				UpdateManagedPostgresUserRoleFunc: func(context.Context, string, string, flaps.UpdateManagedPostgresUserRoleRequest) error {
 					calls++

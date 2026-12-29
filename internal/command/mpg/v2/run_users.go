@@ -187,26 +187,47 @@ func userDatabasesCell(limited bool, databases []string, role string) string {
 	}
 }
 
-func listUsers(ctx context.Context, clusterID string) ([]mpgv2.User, error) {
-	publicUsers, err := flapsutil.ClientFromContext(ctx).ListManagedPostgresUsers(ctx, clusterID)
-	if errors.Is(err, flaps.ErrFlapsNotFound) {
+// usersList is a cluster's users and what the list said about the cluster.
+type usersList struct {
+	Users []mpgv2.User
+	// CustomUsersSupported is false when the older API answered: it doesn't say.
+	CustomUsersSupported bool
+	// Legacy is true when the older API answered. It has no access routes.
+	Legacy bool
+}
+
+// listUsersWithSupport lists a cluster's users through the Machines API,
+// waiting for a waking cluster, or through the older API.
+func listUsersWithSupport(ctx context.Context, clusterID string) (usersList, error) {
+	flapsClient := flapsutil.ClientFromContext(ctx)
+
+	list, err := whileWaking(ctx, clusterID, func(ctx context.Context) (flaps.ManagedPostgresUserList, error) {
+		return flapsClient.ListManagedPostgresUsersWithSupport(ctx, clusterID)
+	})
+	if useLegacyAPI(err) {
 		response, legacyErr := mpgv2.ClientFromContext(ctx).ListUsers(ctx, clusterID)
 		if legacyErr != nil {
-			return nil, legacyErr
+			return usersList{}, legacyErr
 		}
 
-		return response.Data, nil
+		return usersList{Users: response.Data, Legacy: true}, nil
 	}
 	if err != nil {
-		return nil, err
+		return usersList{}, err
 	}
 
-	users := make([]mpgv2.User, 0, len(publicUsers))
-	for _, user := range publicUsers {
+	users := make([]mpgv2.User, 0, len(list.Users))
+	for _, user := range list.Users {
 		users = append(users, publicUserToLegacy(user))
 	}
 
-	return users, nil
+	return usersList{Users: users, CustomUsersSupported: list.CustomUsersSupported}, nil
+}
+
+func listUsers(ctx context.Context, clusterID string) ([]mpgv2.User, error) {
+	list, err := listUsersWithSupport(ctx, clusterID)
+
+	return list.Users, err
 }
 
 func RunUsersList(ctx context.Context, clusterID string) error {
