@@ -56,6 +56,22 @@ func (md *machineDeployment) runReleaseCommands(ctx context.Context) error {
 	return err
 }
 
+// Only classify an ordinary command exit. Start recovery can return a status
+// without the accompanying Machine exit details, so keep reporting those errors.
+func releaseCommandFailedNormally(req *fly.MachineRequest) bool {
+	exit := req.ExitEvent
+	if req.MonitorEvent != nil {
+		if exit != nil {
+			return false
+		}
+		exit = req.MonitorEvent.ExitEvent
+	}
+
+	return exit != nil && exit.ExitCode > 0 && exit.GuestExitCode == 0 &&
+		exit.Signal <= 0 && exit.GuestSignal <= 0 &&
+		!exit.OOMKilled && !exit.RequestedStop && !exit.Restarting
+}
+
 func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType string) (err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "run_"+commandType+"_cmd")
 	defer func() {
@@ -151,6 +167,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		releaseCmdMachine = md.releaseCommandMachine.GetMachines()[0]
 	}
 	exitCode := 0
+	var commandFailed bool
 	var verifiedExit *verifiedReleaseExitError
 	if errors.As(err, &verifiedExit) {
 		exitCode = verifiedExit.exitCode
@@ -183,6 +200,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			exitCode, err = md.explicitReleaseExitCode(ctx, releaseCmdMachine.Machine(), lastExitEvent.ID)
 		} else {
 			exitCode, err = lastExitEvent.Request.GetExitCode()
+			commandFailed = releaseCommandFailedNormally(lastExitEvent.Request)
 		}
 		if err != nil {
 			return fmt.Errorf("error get %s_command machine %s exit code: %w", commandType, releaseCmdMachine.Machine().ID, err)
@@ -208,9 +226,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		}
 
 		err = fmt.Errorf("machine %s exited with non-zero status of %d", releaseCmdMachine.Machine().ID, exitCode)
-		// The user's own command failed. A negative status isn't a real exit
-		// code, so that is still reported.
-		if exitCode > 0 {
+		if commandFailed {
 			err = flyerr.Expected(err)
 		}
 
