@@ -13,6 +13,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/internal/cmdfmt"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
@@ -163,7 +164,12 @@ func (b *buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClient
 		tracing.RecordError(buildCtx, buildSpan, err, "failed to build image")
 		buildSpan.End()
 
-		return nil, "", explainBuildpackError(err)
+		var trialBuilder string
+		if dockerFactory.trialBuilder && dockerFactory.usesRecreatableBuilder() && ctx.Err() == nil {
+			trialBuilder = build.BuilderMeta.RemoteAppName
+		}
+
+		return nil, "", explainBuildpackError(err, trialBuilder, dockerFactory.mode)
 	}
 
 	buildSpan.End()
@@ -212,17 +218,33 @@ func (b *buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClient
 	return di, "", nil
 }
 
-// Pack returns lifecycle exit codes as text. Match its complete error so that
-// an unrelated Docker or registry error with the same number passes through.
-func explainBuildpackError(err error) error {
+// Match Pack's complete lifecycle error so unrelated Docker and registry
+// errors pass through.
+func explainBuildpackError(err error, trialBuilder string, mode DockerDaemonType) error {
 	switch err.Error() {
+	case "executing lifecycle: unexpected EOF":
+		if trialBuilder != "" && errors.Is(err, io.ErrUnexpectedEOF) && flyerr.GetErrorSuggestion(err) == "" {
+			local := "--local-only"
+			if mode.UseManagedBuilder() {
+				// A pool request enables remote builds even when the user's
+				// config routes them to the org's own builder.
+				local += " --builder-pool=false"
+			}
+			hint := fmt.Sprintf("Trial Machines stop 5 minutes after they start. This may have interrupted your build. "+
+				"Check `fly logs -a %s --no-tail` for \"Trial machine stopping\".\n"+
+				"For longer builds, start Docker locally with Linux containers and retry with %s. Remove --remote-only if set.", trialBuilder, local)
+
+			// Deploy traces link the returned error to the failed attempt by
+			// pointer identity. WithSuggestion returns a value.
+			return fmt.Errorf("%w", flyerr.WithSuggestion(err, hint))
+		}
 	case "executing lifecycle: failed with status code: 20":
 		return fmt.Errorf("buildpack detection failed: no buildpack group matched the app. Check the build context and selected builder and buildpacks, or use a Dockerfile: %w", err)
 	case "executing lifecycle: failed with status code: 51":
 		return fmt.Errorf("a buildpack failed during the build phase. Check the preceding buildpack output: %w", err)
-	default:
-		return err
 	}
+
+	return err
 }
 
 func normalizeBuildArgs(buildArgs map[string]string) map[string]string {
