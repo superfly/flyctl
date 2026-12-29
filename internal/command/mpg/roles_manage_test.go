@@ -35,6 +35,16 @@ func TestRolesMembersJSONNeedsRoleBeforeLookup(t *testing.T) {
 	require.EqualError(t, runRolesMembers(ctx), "role must be specified with --role flag when using --json")
 }
 
+// usersSubcommand is the command as fly mpg users offers it.
+func usersSubcommand(t *testing.T, name string) *cobra.Command {
+	t.Helper()
+	cmd, _, err := newUsers().Find([]string{name})
+	require.NoError(t, err)
+	require.Equal(t, name, cmd.Name())
+
+	return cmd
+}
+
 func TestNewCommandsRefusedOnV1(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -48,8 +58,8 @@ func TestNewCommandsRefusedOnV1(t *testing.T) {
 		{name: "roles remove-member", cmd: newRolesRemoveMember(), run: runRolesRemoveMember, args: []string{"--role", "analytics", "--member", "alice", "--yes"}},
 		{name: "roles grant", cmd: newRolesGrant(), run: runRolesGrant, args: []string{"--role", "analytics", "--database", "app", "--level", "read"}},
 		{name: "roles revoke", cmd: newRolesRevoke(), run: runRolesRevoke, args: []string{"--role", "analytics", "--database", "app", "--yes"}},
-		{name: "users grant", cmd: newUsersGrant(), run: runUsersGrant, args: []string{"--username", "analyst", "--database", "app", "--level", "read"}},
-		{name: "users revoke", cmd: newUsersRevoke(), run: runUsersRevoke, args: []string{"-u", "analyst", "-d", "app", "--yes"}},
+		{name: "users grant", cmd: usersSubcommand(t, "grant"), run: runUsersGrant, args: []string{"--username", "analyst", "--database", "app", "--level", "read"}},
+		{name: "users revoke", cmd: usersSubcommand(t, "revoke"), run: runUsersRevoke, args: []string{"-u", "analyst", "-d", "app", "--yes"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := v1ClusterContext(t, tt.cmd, append([]string{"mpg-v1"}, tt.args...)...)

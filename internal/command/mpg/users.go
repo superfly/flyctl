@@ -33,6 +33,8 @@ role: schema_admin, writer, reader or custom.`
 		newUsersCreate(),
 		newUsersSetRole(),
 		newUsersSetDatabases(),
+		newUsersGrant(),
+		newUsersRevoke(),
 		newUsersDelete(),
 		newUsersRotatePassword(),
 	)
