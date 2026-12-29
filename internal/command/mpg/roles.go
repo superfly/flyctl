@@ -15,10 +15,10 @@ import (
 
 func newRoles() *cobra.Command {
 	const (
-		short = "Show roles made with SQL in a Managed Postgres cluster"
-		long  = `List the roles made with SQL in a Managed Postgres cluster, and the
-users and roles that are members of each. Built-in and system roles aren't
-listed.`
+		short = "Manage group roles in a Managed Postgres cluster"
+		long  = `Create and delete group roles in a Managed Postgres cluster, add and remove
+their members, and give them access to databases. A group role holds access
+that all its members share. Built-in and system roles aren't listed.`
 	)
 
 	cmd := command.New("roles", short, long, nil)
@@ -34,13 +34,15 @@ listed.`
 
 func newRolesList() *cobra.Command {
 	const (
-		long = `List the roles made with SQL in a Managed Postgres cluster and how many
-members each has. Built-in and system roles aren't listed.
+		long = `List the group roles in a Managed Postgres cluster, how many members each
+has, and the access each was given. ACCESS shows a database, or
+database.schema for one schema, with read or read_write. Grants made with SQL
+on single tables aren't shown. Built-in and system roles aren't listed.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, or with --json, the
 cluster ID is required. Not available for v1 clusters.`
-		short   = "List roles made with SQL in a Managed Postgres cluster"
+		short   = "List group roles in a Managed Postgres cluster"
 		usage   = "list <CLUSTER_ID>"
 		example = `  fly mpg roles list <CLUSTER_ID>
   fly mpg roles list <CLUSTER_ID> --json`
@@ -79,10 +81,10 @@ func runRolesList(ctx context.Context) error {
 
 func newRolesMembers() *cobra.Command {
 	const (
-		long = `List the direct members of a role made with SQL in a Managed Postgres
-cluster: users, other roles, and built-in roles such as writer. Pass
---role, named exactly as in Postgres, or pick the role from a list in a
-terminal; without a terminal, or with --json, --role is required.
+		long = `List the direct members of a group role in a Managed Postgres cluster:
+users, other group roles, and built-in roles such as writer. Pass --role,
+named exactly as in Postgres, or pick the role from a list in a terminal;
+without a terminal, or with --json, --role is required.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, or with --json, the
@@ -104,7 +106,7 @@ cluster ID is required. Not available for v1 clusters.`
 	flag.Add(cmd,
 		flag.String{
 			Name:        "role",
-			Description: "The role made with SQL, named exactly as in Postgres",
+			Description: "The group role, named exactly as in Postgres",
 		},
 		flag.JSONOutput(),
 	)
@@ -116,6 +118,9 @@ func runRolesMembers(ctx context.Context) error {
 	clusterID := flag.FirstArg(ctx)
 	if config.FromContext(ctx).JSONOutput && clusterID == "" {
 		return prompt.NonInteractiveError("CLUSTER_ID must be specified when using --json")
+	}
+	if err := cmdv2.CheckRequiredFlags(ctx, "role"); err != nil {
+		return err
 	}
 	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, "")
 	if err != nil {
