@@ -709,8 +709,8 @@ github.com/subosito/gotenv v1.6.0 h1:9NlTDc1FTs4qu0DDq7AEtTPNw6SVm7uBMsUCUjABIf8
 github.com/subosito/gotenv v1.6.0/go.mod h1:Dk4QP5c2W3ibzajGcXpNraDfq2IrhjMIvMSWPKKo0FU=
 github.com/superfly/client-signals/go v0.5.0 h1:BHsCmQomDIliEehaWPqtJ9QHY41BO+yAMPs5g+ydqkY=
 github.com/superfly/client-signals/go v0.5.0/go.mod h1:FTpkC1/boj2Lez8w98k9Zs9ihtvz8a1VeGXDtaq7asY=
-github.com/superfly/fly-go v0.12.26-0.20261229224008-def5437ca68c h1:gqPMlPZDtYDe/xp9e58RxT9QbZ2c4O8jg3bsAwg8AcU=
-github.com/superfly/fly-go v0.12.26-0.20261229224008-def5437ca68c/go.mod h1:BEyfAaNXzAGSvBR0w8z4FW3X/wXCQDHLw9tFlYYTCWg=
+github.com/superfly/fly-go v0.12.26-0.20261229233109-e1128e4b04c6 h1:rBgWWU8AqOnf9/jccWbrkAjt6y8EGXqHi5ZC2jUd58w=
+github.com/superfly/fly-go v0.12.26-0.20261229233109-e1128e4b04c6/go.mod h1:BEyfAaNXzAGSvBR0w8z4FW3X/wXCQDHLw9tFlYYTCWg=
 github.com/superfly/graphql v0.2.6 h1:zppbodNerWecoXEdjkhrqaNaSjGqobhXNlViHFuZzb4=
 github.com/superfly/graphql v0.2.6/go.mod h1:CVfDl31srm8HnJ9udwLu6hFNUW/P6GUM2dKcG1YQ8jc=
 github.com/superfly/macaroon v0.3.7 h1:Rz09yr7q/VD47uBKvRj4LloV05SRVRZopTiWCXbtmik=
