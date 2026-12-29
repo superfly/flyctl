@@ -95,7 +95,7 @@ without a terminal, or with --json, --role is required.
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, or with --json, the
 cluster ID is required. Not available for v1 clusters.`
-		short   = "List the members of a role in a Managed Postgres cluster"
+		short   = "List the members of a group role in a Managed Postgres cluster"
 		usage   = "members <CLUSTER_ID>"
 		example = `  fly mpg roles members <CLUSTER_ID> --role analytics
   fly mpg roles members <CLUSTER_ID> --role analytics --json`
