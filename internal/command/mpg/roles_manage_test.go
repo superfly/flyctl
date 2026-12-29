@@ -44,6 +44,8 @@ func TestNewCommandsRefusedOnV1(t *testing.T) {
 	}{
 		{name: "roles create", cmd: newRolesCreate(), run: runRolesCreate, args: []string{"--role", "analytics"}},
 		{name: "roles delete", cmd: newRolesDelete(), run: runRolesDelete, args: []string{"--role", "analytics", "--yes"}},
+		{name: "roles add-member", cmd: newRolesAddMember(), run: runRolesAddMember, args: []string{"--role", "analytics", "--member", "alice"}},
+		{name: "roles remove-member", cmd: newRolesRemoveMember(), run: runRolesRemoveMember, args: []string{"--role", "analytics", "--member", "alice", "--yes"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := v1ClusterContext(t, tt.cmd, append([]string{"mpg-v1"}, tt.args...)...)

@@ -29,6 +29,8 @@ that all its members share. Built-in and system roles aren't listed.`
 		newRolesMembers(),
 		newRolesCreate(),
 		newRolesDelete(),
+		newRolesAddMember(),
+		newRolesRemoveMember(),
 	)
 
 	return cmd

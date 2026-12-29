@@ -223,3 +223,134 @@ func TestRunRolesDelete(t *testing.T) {
 		})
 	}
 }
+
+// memberMock answers both member writes, and records the pairs it got.
+func memberMock(t *testing.T, answers []error, calls *[]string) *mock.FlapsClient {
+	t.Helper()
+	write := func(_ context.Context, id, role, member string) error {
+		require.Equal(t, "mpg-123", id)
+		*calls = append(*calls, role+"/"+member)
+
+		return answerNo(answers, len(*calls))
+	}
+
+	return &mock.FlapsClient{AddManagedPostgresRoleMemberFunc: write, RemoveManagedPostgresRoleMemberFunc: write}
+}
+
+func TestRunRolesAddMember(t *testing.T) {
+	const what = "failed to add alice to role analytics in cluster mpg-123: "
+	const added = "alice added to group role analytics in cluster mpg-123\n"
+
+	for _, tt := range []struct {
+		name       string
+		jsonOutput bool
+		answers    []error
+		wantCalls  int // 1 when left out
+		wantOut    string
+		wantJSON   string
+		wantErr    string
+		wantHint   string
+	}{
+		{name: "adds", wantOut: added},
+		{name: "json", jsonOutput: true, wantJSON: `{"role":"analytics","member":"alice"}`},
+		{name: "no such member", answers: []error{apiAnswer(404, `{"error":"member \"alice\" does not exist"}`)}, wantErr: what + `member "alice" does not exist`},
+		{name: "loop", answers: []error{apiAnswer(400, `{"error":"adding \"a\" to \"b\" would make a loop of roles"}`)}, wantErr: what + `adding "a" to "b" would make a loop of roles`},
+		{name: "not managed by the admins", answers: []error{apiAnswer(400, `{"error":"role \"analytics\" is not managed by this cluster's admins"}`)}, wantErr: what + `role "analytics" is not managed by this cluster's admins`},
+		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: what + "Customer roles are not available on this cluster yet", wantHint: "Nothing was changed."},
+		{name: "waking cluster", answers: []error{apiAnswer(409, wakingBody)}, wantCalls: 2, wantOut: added},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, _ := manageTestContext(t, tt.jsonOutput)
+			ctx = quickWake(ctx)
+			setFlags(t, ctx, map[string]string{"role": "analytics", "member": "alice"})
+			var calls []string
+			ctx = flapsutil.NewContextWithClient(ctx, memberMock(t, tt.answers, &calls))
+
+			err := RunRolesAddMember(ctx, "mpg-123")
+			require.Len(t, calls, max(tt.wantCalls, 1))
+			require.Equal(t, "analytics/alice", calls[0])
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				require.Equal(t, tt.wantHint, flyerr.GetErrorSuggestion(err))
+				require.Empty(t, stdout.String())
+
+				return
+			}
+			require.NoError(t, err)
+			if tt.wantJSON != "" {
+				require.JSONEq(t, tt.wantJSON, stdout.String())
+			} else {
+				require.Equal(t, tt.wantOut, stdout.String())
+			}
+		})
+	}
+}
+
+// Without a terminal, or with --json, the command stops before any call: its
+// check refuses.
+func TestRunRolesAddMemberNeedsMember(t *testing.T) {
+	for jsonOutput, want := range map[bool]string{
+		false: "member must be specified with --member flag when not running interactively",
+		true:  "member must be specified with --member flag when using --json",
+	} {
+		ctx, _, _ := manageTestContext(t, jsonOutput)
+		setFlags(t, ctx, map[string]string{"role": "analytics"})
+
+		requireTypedError(t, CheckRequiredFlags(ctx, "role", "member"), want)
+	}
+}
+
+func TestRunRolesRemoveMember(t *testing.T) {
+	const what = "failed to remove alice from role analytics in cluster mpg-123: "
+	const removed = "alice removed from group role analytics in cluster mpg-123\n"
+
+	for _, tt := range []struct {
+		name       string
+		jsonOutput bool
+		noYes      bool
+		answers    []error
+		wantCalls  int
+		wantOut    string
+		wantJSON   string
+		wantErr    string
+		wantTyped  string
+	}{
+		{name: "removes with --yes", wantCalls: 1, wantOut: removed},
+		{name: "json", jsonOutput: true, wantCalls: 1, wantJSON: `{"role":"analytics","member":"alice"}`},
+		{name: "refuses without --yes", noYes: true, wantTyped: "--yes flag must be specified when not running interactively"},
+		{name: "json refuses without --yes", jsonOutput: true, noYes: true, wantTyped: "--yes flag must be specified when using --json"},
+		{name: "member granted the role to others", answers: []error{apiAnswer(400, `{"error":"member \"a\" granted role \"b\" to others; remove those members first"}`)}, wantCalls: 1, wantErr: what + `member "a" granted role "b" to others; remove those members first`},
+		{name: "waking cluster", answers: []error{apiAnswer(409, wakingBody)}, wantCalls: 2, wantOut: removed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, _ := manageTestContext(t, tt.jsonOutput)
+			ctx = quickWake(ctx)
+			setFlags(t, ctx, map[string]string{"role": "analytics", "member": "alice"})
+			if !tt.noYes {
+				setFlags(t, ctx, map[string]string{"yes": "true"})
+			}
+			var calls []string
+			ctx = flapsutil.NewContextWithClient(ctx, memberMock(t, tt.answers, &calls))
+
+			err := RunRolesRemoveMember(ctx, "mpg-123")
+			require.Len(t, calls, tt.wantCalls)
+			if tt.wantCalls > 0 {
+				require.Equal(t, "analytics/alice", calls[0])
+			}
+			switch {
+			case tt.wantTyped != "":
+				requireTypedError(t, err, tt.wantTyped)
+				require.Empty(t, stdout.String())
+			case tt.wantErr != "":
+				require.EqualError(t, err, tt.wantErr)
+				require.Empty(t, stdout.String())
+			case tt.wantJSON != "":
+				require.NoError(t, err)
+				require.JSONEq(t, tt.wantJSON, stdout.String())
+			default:
+				require.NoError(t, err)
+				require.Equal(t, tt.wantOut, stdout.String())
+			}
+		})
+	}
+}

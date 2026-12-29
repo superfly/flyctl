@@ -52,8 +52,10 @@ func requireFlags(names ...string) func(context.Context) error {
 }
 
 var (
-	runRolesCreate = v2Runner("roles create", requireFlags("role"), cmdv2.RunRolesCreate)
-	runRolesDelete = v2Runner("roles delete", requireFlags("role"), cmdv2.RunRolesDelete)
+	runRolesCreate       = v2Runner("roles create", requireFlags("role"), cmdv2.RunRolesCreate)
+	runRolesDelete       = v2Runner("roles delete", requireFlags("role"), cmdv2.RunRolesDelete)
+	runRolesAddMember    = v2Runner("roles add-member", requireFlags("role", "member"), cmdv2.RunRolesAddMember)
+	runRolesRemoveMember = v2Runner("roles remove-member", requireFlags("role", "member"), cmdv2.RunRolesRemoveMember)
 )
 
 func newRolesCreate() *cobra.Command {
@@ -116,6 +118,78 @@ and --yes are required.` + clusterArgHelp
 		flag.String{
 			Name:        "role",
 			Description: "The group role to delete, named exactly as in Postgres",
+		},
+		flag.Yes(),
+		flag.JSONOutput(),
+	)
+
+	return cmd
+}
+
+func newRolesAddMember() *cobra.Command {
+	const (
+		long = `Add a user or another group role to a group role in a Managed Postgres
+cluster. The member gets the access the role has, now and later. Adding a
+member that is already in the role changes nothing. Pass --role and --member,
+named exactly as in Postgres, or pick them from lists in a terminal. Without
+a terminal, or with --json, both are required.` + clusterArgHelp
+		short   = "Add a member to a group role in a Managed Postgres cluster"
+		usage   = "add-member <CLUSTER_ID>"
+		example = `  fly mpg roles add-member <CLUSTER_ID> --role analytics --member alice`
+	)
+
+	cmd := command.New(usage, short, long, runRolesAddMember,
+		command.RequireSession,
+		requireMacaroonToken,
+	)
+
+	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Example = example
+
+	flag.Add(cmd,
+		flag.String{
+			Name:        "role",
+			Description: "The group role, named exactly as in Postgres",
+		},
+		flag.String{
+			Name:        "member",
+			Description: "The user or group role to add",
+		},
+		flag.YesNoop(),
+		flag.JSONOutput(),
+	)
+
+	return cmd
+}
+
+func newRolesRemoveMember() *cobra.Command {
+	const (
+		long = `Remove a user or a group role from a group role in a Managed Postgres
+cluster. The member loses the access the role gave it. You're asked to
+confirm unless you pass --yes. Pass --role and --member, named exactly as in
+Postgres, or pick them from lists in a terminal. Without a terminal, or with
+--json, --role, --member and --yes are required.` + clusterArgHelp
+		short   = "Remove a member from a group role in a Managed Postgres cluster"
+		usage   = "remove-member <CLUSTER_ID>"
+		example = `  fly mpg roles remove-member <CLUSTER_ID> --role analytics --member alice --yes`
+	)
+
+	cmd := command.New(usage, short, long, runRolesRemoveMember,
+		command.RequireSession,
+		requireMacaroonToken,
+	)
+
+	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Example = example
+
+	flag.Add(cmd,
+		flag.String{
+			Name:        "role",
+			Description: "The group role, named exactly as in Postgres",
+		},
+		flag.String{
+			Name:        "member",
+			Description: "The user or group role to remove",
 		},
 		flag.Yes(),
 		flag.JSONOutput(),

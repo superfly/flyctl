@@ -118,3 +118,146 @@ func RunRolesDelete(ctx context.Context, clusterID string) error {
 
 	return nil
 }
+
+// selectNewMember asks for a user or another group role to add to role. It
+// doesn't leave out the current members: adding one again changes nothing.
+func selectNewMember(ctx context.Context, clusterID, role string) (string, error) {
+	users, err := listUsers(ctx, clusterID)
+	if err != nil {
+		return "", apiCallError("failed to list users", clusterID, false, err)
+	}
+	roles, err := listRoles(ctx, clusterID)
+	if err != nil {
+		return "", err
+	}
+
+	var names, options []string
+	for _, user := range users {
+		names = append(names, user.Name)
+		options = append(options, fmt.Sprintf("%s [%s]", user.Name, userRoleLabel(user.Role)))
+	}
+	for _, other := range roles.Roles {
+		if other.Name == role {
+			continue
+		}
+		names = append(names, other.Name)
+		options = append(options, other.Name+" [group role]")
+	}
+	if len(names) == 0 {
+		return "", fmt.Errorf("no users to add in cluster %s; create one with fly mpg users create", clusterID)
+	}
+
+	var index int
+	if err := prompt.Select(ctx, &index, "Select the member to add:", "", options...); err != nil {
+		return "", err
+	}
+
+	return names[index], nil
+}
+
+// selectCurrentMember asks for one of role's members.
+func selectCurrentMember(ctx context.Context, clusterID, role string) (string, error) {
+	members, err := listRoleMembers(ctx, clusterID, role)
+	if err != nil {
+		return "", err
+	}
+	if len(members) == 0 {
+		return "", fmt.Errorf("group role %s has no members in cluster %s", role, clusterID)
+	}
+
+	options := make([]string, 0, len(members))
+	for _, member := range members {
+		options = append(options, member.Name)
+	}
+
+	var index int
+	if err := prompt.Select(ctx, &index, "Select the member to remove:", "", options...); err != nil {
+		return "", err
+	}
+
+	return options[index], nil
+}
+
+// roleMemberJSON is a membership that was added or removed, printed with
+// --json.
+type roleMemberJSON struct {
+	Role   string `json:"role"`
+	Member string `json:"member"`
+}
+
+// roleAndMember returns --role and --member, asking for what is missing.
+func roleAndMember(ctx context.Context, clusterID string, selectMember func(ctx context.Context, clusterID, role string) (string, error)) (string, string, error) {
+	role := flag.GetString(ctx, "role")
+	if role == "" {
+		var err error
+		if role, err = selectRole(ctx, clusterID); err != nil {
+			return "", "", err
+		}
+	}
+
+	member := flag.GetString(ctx, "member")
+	if member == "" {
+		var err error
+		if member, err = selectMember(ctx, clusterID, role); err != nil {
+			return "", "", err
+		}
+	}
+
+	return role, member, nil
+}
+
+// RunRolesAddMember adds a user or a group role to a group role.
+func RunRolesAddMember(ctx context.Context, clusterID string) error {
+	out := iostreams.FromContext(ctx).Out
+	flapsClient := flapsutil.ClientFromContext(ctx)
+
+	role, member, err := roleAndMember(ctx, clusterID, selectNewMember)
+	if err != nil {
+		return err
+	}
+
+	err = writeWhileWaking(ctx, clusterID, func(ctx context.Context) error {
+		return flapsClient.AddManagedPostgresRoleMember(ctx, clusterID, role, member)
+	})
+	if err != nil {
+		return apiCallError(fmt.Sprintf("failed to add %s to role %s in cluster %s", member, role, clusterID), clusterID, true, err)
+	}
+
+	if config.FromContext(ctx).JSONOutput {
+		return render.JSON(out, roleMemberJSON{Role: role, Member: member})
+	}
+
+	fmt.Fprintf(out, "%s added to group role %s in cluster %s\n", member, role, clusterID)
+
+	return nil
+}
+
+// RunRolesRemoveMember removes a member from a group role.
+func RunRolesRemoveMember(ctx context.Context, clusterID string) error {
+	out := iostreams.FromContext(ctx).Out
+	flapsClient := flapsutil.ClientFromContext(ctx)
+
+	role, member, err := roleAndMember(ctx, clusterID, selectCurrentMember)
+	if err != nil {
+		return err
+	}
+
+	if ok, err := confirmed(ctx, "Remove %s from group role %s in cluster %s? It loses the access the role gives it.", member, role, clusterID); !ok || err != nil {
+		return err
+	}
+
+	err = writeWhileWaking(ctx, clusterID, func(ctx context.Context) error {
+		return flapsClient.RemoveManagedPostgresRoleMember(ctx, clusterID, role, member)
+	})
+	if err != nil {
+		return apiCallError(fmt.Sprintf("failed to remove %s from role %s in cluster %s", member, role, clusterID), clusterID, true, err)
+	}
+
+	if config.FromContext(ctx).JSONOutput {
+		return render.JSON(out, roleMemberJSON{Role: role, Member: member})
+	}
+
+	fmt.Fprintf(out, "%s removed from group role %s in cluster %s\n", member, role, clusterID)
+
+	return nil
+}
