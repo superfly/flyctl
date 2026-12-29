@@ -84,9 +84,10 @@ func TestSelectContainer(t *testing.T) {
 		expectOut string
 	}{
 		{
-			name:    "defaults to the first container",
-			machine: withContainers,
-			expect:  "app",
+			name:      "defaults to the first container",
+			machine:   withContainers,
+			expect:    "app",
+			expectOut: "No container specified, using app\n",
 		},
 		{
 			name:    "named container",
@@ -120,9 +121,10 @@ func TestSelectContainer(t *testing.T) {
 			expectErr: "container named nope is not present in machine 3d8d9d16f14683, try running with --select to see a list",
 		},
 		{
-			name:    "incomplete configuration defaults to the first container",
-			machine: withIncompleteConfig,
-			expect:  "app",
+			name:      "incomplete configuration defaults to the first container",
+			machine:   withIncompleteConfig,
+			expect:    "app",
+			expectOut: "No container specified, using app\n",
 		},
 		{
 			name:    "named container from incomplete configuration",
@@ -190,6 +192,45 @@ func TestSelectContainer(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.expect, container)
 			assert.Equal(t, tc.expectOut, errOut.String())
+		})
+	}
+}
+
+// The remote command writes to stdout, so notes about the selected Machine must
+// not end up there.
+func TestSelectListedMachineNotesGoToStderr(t *testing.T) {
+	iad := &fly.Machine{ID: "3d8d9d16f14683", Region: "iad", State: fly.MachineStateStarted}
+	ord := &fly.Machine{ID: "9080e6e2f24d83", Region: "ord", State: fly.MachineStateStarted}
+
+	for _, tc := range []struct {
+		name         string
+		machines     []*fly.Machine
+		args         []string
+		expectErrOut string
+	}{
+		{
+			name:         "no machine specified",
+			machines:     []*fly.Machine{iad, ord},
+			expectErrOut: "No machine specified, using 3d8d9d16f14683 in region iad\n",
+		},
+		{
+			name:         "select with one machine",
+			machines:     []*fly.Machine{iad},
+			args:         []string{"--select"},
+			expectErrOut: "Only one machine available, selecting 3d8d9d16f14683 in region iad\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newConsole()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			io, _, out, errOut := iostreams.Test()
+			ctx := flag.NewContext(iostreams.NewContext(t.Context(), io), cmd.Flags())
+
+			machine, err := selectListedMachine(ctx, &flaps.App{Name: "demo"}, tc.machines, nil)
+			require.NoError(t, err)
+			assert.Equal(t, iad.ID, machine.ID)
+			assert.Empty(t, out.String())
+			assert.Equal(t, tc.expectErrOut, errOut.String())
 		})
 	}
 }

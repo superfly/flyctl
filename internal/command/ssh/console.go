@@ -497,7 +497,7 @@ func recordSelectionRefusal(span trace.Span, machines []*fly.Machine) {
 
 // Only pass a live span for ListActive. A cached summary cannot confirm a refusal.
 func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Machine, liveSpan trace.Span) (*fly.Machine, error) {
-	out := iostreams.FromContext(ctx).Out
+	out := iostreams.FromContext(ctx).ErrOut
 	var err error
 	machineID := flag.GetString(ctx, "machine")
 	var selectedMachine *fly.Machine
@@ -698,7 +698,7 @@ func selectContainer(ctx context.Context, machine *fly.Machine) (container strin
 						return "", fmt.Errorf("selecting container: %w", workflowPromptError(err, tracing.WorkflowErrorSSHContainerPrompt))
 					}
 				} else {
-					fmt.Printf("No container specified, using %s\n", availableContainers[0])
+					fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "No container specified, using %s\n", availableContainers[0])
 				}
 			}
 
