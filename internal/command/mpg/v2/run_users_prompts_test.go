@@ -7,9 +7,11 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
@@ -75,4 +77,25 @@ func TestCreateRoleQuestion(t *testing.T) {
 			require.Empty(t, input.keys)
 		})
 	}
+}
+
+// A picked user that is limited to no database stops connect before the
+// database question: nothing it could answer would work.
+func TestRunConnectLimitedUserWithoutDatabases(t *testing.T) {
+	flags := pflag.NewFlagSet("connect", pflag.ContinueOnError)
+	flags.String("username", "", "")
+	flags.String("database", "", "")
+	flags.StringArray("command", nil, "")
+	flags.StringArray("file", nil, "")
+	ctx := flagctx.NewContext(context.Background(), flags)
+	ctx, input, _ := withKeys(ctx, keyEnter)
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+		return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: true}}}, nil
+	}})
+	// The older API has nothing to list with: a call to it would panic.
+	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{})
+
+	err := RunConnect(ctx, "mpg-123", "org", "16380", "psql")
+	require.EqualError(t, err, "user analyst can't connect to any database; give it some with fly mpg users set-databases")
+	require.Empty(t, input.keys)
 }
