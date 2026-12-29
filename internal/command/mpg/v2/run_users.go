@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -94,7 +95,9 @@ func promptUserDatabases(ctx context.Context, clusterID string, limited bool, cu
 		return nil, nil
 	}
 
-	databases, err := listDatabasesPublicFirst(ctx, flapsutil.ClientFromContext(ctx), mpgv2.ClientFromContext(ctx), clusterID)
+	databases, err := whileWaking(ctx, clusterID, func(ctx context.Context) ([]mpgv2.Database, error) {
+		return listDatabasesPublicFirst(ctx, flapsutil.ClientFromContext(ctx), mpgv2.ClientFromContext(ctx), clusterID)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list databases: %w", err)
 	}
@@ -418,12 +421,16 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		Role: role,
 	}
 
-	err = flapsClient.UpdateManagedPostgresUserRole(ctx, clusterID, username, input)
-	if errors.Is(err, flaps.ErrFlapsNotFound) {
-		err = mpgv2.ClientFromContext(ctx).UpdateUserRole(ctx, clusterID, username, mpgv2.UpdateUserRoleInput(input))
-	}
+	err = writeUser(ctx, "failed to update user role", clusterID,
+		func(ctx context.Context) error {
+			return flapsClient.UpdateManagedPostgresUserRole(ctx, clusterID, username, input)
+		},
+		func(ctx context.Context) error {
+			return mpgv2.ClientFromContext(ctx).UpdateUserRole(ctx, clusterID, username, mpgv2.UpdateUserRoleInput(input))
+		},
+	)
 	if err != nil {
-		return fmt.Errorf("failed to update user role: %w", withNotChangedHint(err))
+		return err
 	}
 
 	fmt.Fprintf(out, "User role updated successfully!\n")
@@ -431,6 +438,31 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 	fmt.Fprintf(out, "  Role: %s\n", role)
 
 	return nil
+}
+
+// writeAccessHint goes with a user change that neither API would make for a
+// cluster that was found a moment ago.
+const writeAccessHint = "Your token may not have write access to this cluster."
+
+// writeUser changes a user through the Machines API, waiting for a waking
+// cluster, or through the older API. what is "failed to <do something>".
+func writeUser(ctx context.Context, what, clusterID string, public, legacy func(context.Context) error) error {
+	publicErr := writeWhileWaking(ctx, clusterID, public)
+	if !useLegacyAPI(publicErr) {
+		return apiCallError(what, clusterID, true, publicErr)
+	}
+
+	err := legacy(ctx)
+	if err == nil {
+		return nil
+	}
+	err = fmt.Errorf("%s: %w", what, err)
+	// Without the route, the token isn't the reason.
+	if flapsutil.IsMissingRoute(publicErr) {
+		return err
+	}
+
+	return flyerr.WithSuggestion(err, writeAccessHint)
 }
 
 // builtInUserRoles are the roles that give access to every database on their
@@ -616,7 +648,10 @@ func RunUsersSetDatabases(ctx context.Context, clusterID string) error {
 		fmt.Fprintf(out, "Updating databases for user %s in cluster %s...\n", username, clusterID)
 	}
 
-	if err := flapsClient.SetManagedPostgresUserDatabases(ctx, clusterID, username, req); err != nil {
+	err := writeWhileWaking(ctx, clusterID, func(ctx context.Context) error {
+		return flapsClient.SetManagedPostgresUserDatabases(ctx, clusterID, username, req)
+	})
+	if err != nil {
 		if setDatabasesMayHaveApplied(err) {
 			fmt.Fprintln(io.ErrOut, "Note: the change may already be in place. It is safe to run the same command again.")
 			if req.DatabasesLimited {
@@ -624,7 +659,7 @@ func RunUsersSetDatabases(ctx context.Context, clusterID string) error {
 			}
 		}
 
-		return fmt.Errorf("failed to update databases for user %s: %w", username, withNotChangedHint(err))
+		return apiCallError(fmt.Sprintf("failed to update databases for user %s", username), clusterID, true, err)
 	}
 
 	if jsonOutput {
@@ -704,12 +739,16 @@ func RunUsersDelete(ctx context.Context, clusterID string) error {
 
 	fmt.Fprintf(out, "Deleting user %s from cluster %s...\n", username, clusterID)
 
-	err := flapsClient.DeleteManagedPostgresUser(ctx, clusterID, username)
-	if errors.Is(err, flaps.ErrFlapsNotFound) {
-		err = mpgv2.ClientFromContext(ctx).DeleteUser(ctx, clusterID, username)
-	}
+	err := writeUser(ctx, "failed to delete user", clusterID,
+		func(ctx context.Context) error {
+			return flapsClient.DeleteManagedPostgresUser(ctx, clusterID, username)
+		},
+		func(ctx context.Context) error {
+			return mpgv2.ClientFromContext(ctx).DeleteUser(ctx, clusterID, username)
+		},
+	)
 	if err != nil {
-		return fmt.Errorf("failed to delete user: %w", err)
+		return err
 	}
 
 	fmt.Fprintf(out, "User %s deleted successfully from cluster %s\n", username, clusterID)

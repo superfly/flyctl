@@ -250,6 +250,10 @@ func TestListUsersWithSupport(t *testing.T) {
 	}
 }
 
+// clusterNotFoundBody is the API's answer for an unknown cluster and for a
+// token without write access.
+const clusterNotFoundBody = `{"error":"Cluster not found"}`
+
 // customNotAvailable is the API's text for a cluster that can't have custom
 // users or database limits yet.
 const customNotAvailable = "Custom users and database limits are not available on this cluster yet"
@@ -289,6 +293,7 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		wantErr        string
 		wantNotChanged string
 		wantSuggestion string
+		wantErrMissing string
 		wantContains   []string
 		wantMissing    []string
 	}{
@@ -298,6 +303,8 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		{name: "databases sorted and sent once", username: "analyst", role: "custom", databases: []string{"b", "a", "b"}, wantDatabases: []string{"a", "b"}, wantPublic: true, wantContains: []string{"Databases: a, b"}},
 		{name: "database without role means custom", username: "analyst", databases: []string{"app1"}, wantPublic: true, wantContains: []string{"Using role custom", "Role: custom", "Databases: app1"}},
 		{name: "404 with databases does not fall back", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: wrappedNotFound(), wantPublic: true, wantErr: "failed to create user: limiting a user to databases isn't available yet", wantSuggestion: "Leave out --database to give the user every database, or try again later."},
+		{name: "token without write access, with databases", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: apiAnswer(404, clusterNotFoundBody), wantPublic: true, wantErr: "failed to create user: the cluster was not found, or your token doesn't have access to do this", wantErrMissing: "isn't available yet"},
+		{name: "token without write access", username: "new_user", role: "writer", publicErr: apiAnswer(404, clusterNotFoundBody), legacyErr: errors.New("legacy boom"), wantPublic: true, wantLegacy: true, wantErr: "legacy boom", wantSuggestion: "Your token may not have write access to this cluster."},
 		{name: "wrapped 404 fallback", username: "new_user", role: "reader", publicErr: wrappedNotFound(), wantPublic: true, wantLegacy: true},
 		{name: "custom 404 without databases falls back", username: "analyst", role: "custom", publicErr: wrappedNotFound(), wantPublic: true, wantLegacy: true},
 		{name: "cluster not updated yet", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: notUpdatedYetError(customNotAvailable), wantPublic: true, wantErr: "failed to create user", wantNotChanged: customNotAvailable},
@@ -361,6 +368,9 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 			default:
 				require.Empty(t, flyerr.GetErrorSuggestion(err))
 			}
+			if tt.wantErrMissing != "" {
+				require.NotContains(t, err.Error(), tt.wantErrMissing)
+			}
 			for _, want := range tt.wantContains {
 				require.Contains(t, stdout.String(), want)
 			}
@@ -377,12 +387,14 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 	for _, tt := range []struct {
 		name           string
 		role           string
+		wakingFirst    bool // the cluster is waking on the first call
 		publicErr      error
 		legacyErr      error
 		wantLegacy     bool
 		wantErr        string
 		wantExactErr   string
 		wantNotChanged string
+		wantSuggestion string
 	}{
 		{name: "public success"},
 		{name: "custom reaches the public API", role: "custom"},
@@ -391,6 +403,10 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 		{name: "wrapped 404 legacy failure", publicErr: wrappedNotFound(), legacyErr: errors.New("legacy update boom"), wantLegacy: true, wantExactErr: "failed to update user role: legacy update boom"},
 		{name: "server error authoritative", publicErr: &flaps.FlapsError{ResponseStatusCode: 500, OriginalError: errors.New("boom")}, wantErr: "failed to update user role"},
 		{name: "cluster not updated yet", role: "custom", publicErr: notUpdatedYetError(customNotAvailable), wantErr: "failed to update user role", wantNotChanged: customNotAvailable},
+		{name: "missing user is the API's answer", publicErr: apiAnswer(404, `{"error":"User not found"}`), wantErr: "User not found"},
+		{name: "token without write access", publicErr: apiAnswer(404, clusterNotFoundBody), legacyErr: errors.New("legacy boom"), wantLegacy: true, wantExactErr: "failed to update user role: legacy boom", wantSuggestion: "Your token may not have write access to this cluster."},
+		{name: "one prefix only", role: "custom", publicErr: fmt.Errorf("failed to update Managed Postgres user role: %w", apiAnswer(400, `{"error":"another refusal"}`)), wantExactErr: "failed to update user role: another refusal"},
+		{name: "waking cluster", wakingFirst: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			role := tt.role
@@ -402,12 +418,16 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 			require.NoError(t, flag.SetString(ctx, "role", role))
 			// Only routing here; the custom confirmation has its own test.
 			require.NoError(t, flag.FromContext(ctx).Set("yes", "true"))
+			ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
 			publicCalls, legacyCalls := 0, 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{UpdateManagedPostgresUserRoleFunc: func(_ context.Context, id, username string, req flaps.UpdateManagedPostgresUserRoleRequest) error {
 				publicCalls++
 				require.Equal(t, "mpg-123", id)
 				require.Equal(t, "app_user", username)
 				require.Equal(t, role, req.Role)
+				if tt.wakingFirst && publicCalls == 1 {
+					return apiAnswer(409, wakingBody)
+				}
 
 				return tt.publicErr
 			}})
@@ -429,8 +449,14 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 			}
 			if tt.wantNotChanged != "" {
 				requireNotChanged(t, err, tt.wantNotChanged)
+			} else {
+				require.Equal(t, tt.wantSuggestion, flyerr.GetErrorSuggestion(err))
 			}
-			require.Equal(t, 1, publicCalls)
+			if tt.wakingFirst {
+				require.Equal(t, 2, publicCalls)
+			} else {
+				require.Equal(t, 1, publicCalls)
+			}
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
 		})
 	}
@@ -501,6 +527,7 @@ func TestRunUsersSetDatabases(t *testing.T) {
 		databases      []string
 		all            bool
 		yes            bool
+		wakingFirst    bool // the cluster is waking on the first call
 		publicErr      error
 		wantReq        *flaps.SetManagedPostgresUserDatabasesRequest
 		wantErr        string
@@ -554,6 +581,21 @@ func TestRunUsersSetDatabases(t *testing.T) {
 			wantErr:   "failed to update databases for user analyst",
 		},
 		{
+			name:      "token without write access",
+			username:  "analyst",
+			all:       true,
+			publicErr: apiAnswer(404, clusterNotFoundBody),
+			wantReq:   &flaps.SetManagedPostgresUserDatabasesRequest{},
+			wantErr:   "your token doesn't have access to do this",
+		},
+		{
+			name:        "waking cluster",
+			username:    "analyst",
+			all:         true,
+			wakingFirst: true,
+			wantReq:     &flaps.SetManagedPostgresUserDatabasesRequest{},
+		},
+		{
 			name:      "refusal is not ambiguous",
 			username:  "app_user",
 			databases: []string{"app1"},
@@ -594,12 +636,17 @@ func TestRunUsersSetDatabases(t *testing.T) {
 			if tt.yes {
 				require.NoError(t, flag.FromContext(ctx).Set("yes", "true"))
 			}
+			ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
 			var gotReq *flaps.SetManagedPostgresUserDatabasesRequest
+			calls := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{SetManagedPostgresUserDatabasesFunc: func(_ context.Context, id, username string, req flaps.SetManagedPostgresUserDatabasesRequest) error {
-				require.Nil(t, gotReq, "called twice")
+				calls++
 				require.Equal(t, "mpg-123", id)
 				require.Equal(t, tt.username, username)
 				gotReq = &req
+				if tt.wakingFirst && calls == 1 {
+					return apiAnswer(409, wakingBody)
+				}
 
 				return tt.publicErr
 			}})
@@ -615,13 +662,24 @@ func TestRunUsersSetDatabases(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, tt.wantReq, gotReq)
+			switch {
+			case tt.wantReq == nil:
+				require.Zero(t, calls)
+			case tt.wakingFirst:
+				require.Equal(t, 2, calls)
+			default:
+				require.Equal(t, 1, calls)
+			}
 			if tt.wantNotChanged != "" {
 				requireNotChanged(t, err, tt.wantNotChanged)
 			}
 			for _, want := range tt.wantStdout {
 				require.Contains(t, stdout.String(), want)
 			}
-			if tt.wantStderr == nil {
+			switch {
+			case tt.wakingFirst:
+				require.Equal(t, wakingNotice, stderr.String())
+			case tt.wantStderr == nil:
 				require.Empty(t, stderr.String())
 			}
 			for _, want := range tt.wantStderr {
@@ -686,27 +744,36 @@ func TestRunUsersSetDatabasesJSON(t *testing.T) {
 
 func TestRunUsersDeleteRoutingAndYes(t *testing.T) {
 	for _, tt := range []struct {
-		name         string
-		publicErr    error
-		legacyErr    error
-		wantLegacy   bool
-		wantErr      string
-		wantExactErr string
+		name           string
+		wakingFirst    bool // the cluster is waking on the first call
+		publicErr      error
+		legacyErr      error
+		wantLegacy     bool
+		wantErr        string
+		wantExactErr   string
+		wantSuggestion string
 	}{
 		{name: "public success"},
 		{name: "classified 404 fallback", publicErr: flaps.ErrFlapsNotFound, wantLegacy: true},
 		{name: "wrapped 404 legacy failure", publicErr: wrappedNotFound(), legacyErr: errors.New("legacy delete boom"), wantLegacy: true, wantExactErr: "failed to delete user: legacy delete boom"},
-		{name: "gone authoritative", publicErr: apiAnswer(410, `{"error":"This cluster has been deleted"}`), wantErr: "failed to delete user"},
+		{name: "gone authoritative", publicErr: apiAnswer(410, `{"error":"This cluster has been deleted"}`), wantExactErr: "cluster mpg-123 has been deleted"},
+		{name: "missing user is the API's answer", publicErr: apiAnswer(404, `{"error":"User not found"}`), wantExactErr: "failed to delete user: User not found"},
+		{name: "token without write access", publicErr: apiAnswer(404, clusterNotFoundBody), legacyErr: errors.New("legacy boom"), wantLegacy: true, wantExactErr: "failed to delete user: legacy boom", wantSuggestion: "Your token may not have write access to this cluster."},
+		{name: "waking cluster", wakingFirst: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, false)
 			require.NoError(t, flag.SetString(ctx, "username", "old_user"))
 			require.NoError(t, flag.FromContext(ctx).Set("yes", "true"))
+			ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
 			publicCalls, legacyCalls := 0, 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{DeleteManagedPostgresUserFunc: func(_ context.Context, id, username string) error {
 				publicCalls++
 				require.Equal(t, "mpg-123", id)
 				require.Equal(t, "old_user", username)
+				if tt.wakingFirst && publicCalls == 1 {
+					return apiAnswer(409, wakingBody)
+				}
 
 				return tt.publicErr
 			}})
@@ -725,8 +792,14 @@ func TestRunUsersDeleteRoutingAndYes(t *testing.T) {
 				require.NoError(t, err)
 				require.Contains(t, stdout.String(), "User old_user deleted successfully from cluster mpg-123")
 			}
-			require.Empty(t, stderr.String())
-			require.Equal(t, 1, publicCalls)
+			require.Equal(t, tt.wantSuggestion, flyerr.GetErrorSuggestion(err))
+			if tt.wakingFirst {
+				require.Equal(t, wakingNotice, stderr.String())
+				require.Equal(t, 2, publicCalls)
+			} else {
+				require.Empty(t, stderr.String())
+				require.Equal(t, 1, publicCalls)
+			}
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
 		})
 	}

@@ -308,7 +308,7 @@ func noDatabasesError(user *mpgv2.User) error {
 }
 
 // createUserPublicFirst tries the public Machines API for user creation and
-// falls back to the legacy MPGv2 client on a classified 404.
+// falls back to the legacy MPGv2 client when useLegacyAPI says so.
 func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClient, legacyClient mpgv2.ClientV2, clusterID, username, role string, databases []string) (mpgv2.User, error) {
 	req := flaps.CreateManagedPostgresUserRequest{
 		Username:  username,
@@ -324,15 +324,24 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 	// postgresv2 is only a fallback for users with every database: a server
 	// that drops the list there would create an unlimited user.
 	if errors.Is(err, flaps.ErrFlapsNotFound) && databases != nil {
+		if !flapsutil.IsMissingRoute(err) {
+			return mpgv2.User{}, &apiRefusalError{msg: "the cluster was not found, or your token doesn't have access to do this", err: err}
+		}
+
 		return mpgv2.User{}, flyerr.WithSuggestion(
 			fmt.Errorf("limiting a user to databases isn't available yet: %w", err),
 			"Leave out --database to give the user every database, or try again later.",
 		)
 	}
-	if errors.Is(err, flaps.ErrFlapsNotFound) {
+	if useLegacyAPI(err) {
 		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput{Username: username, Role: role})
 		if legacyErr != nil {
-			return mpgv2.User{}, legacyErr
+			// Without the route, the token isn't the reason.
+			if flapsutil.IsMissingRoute(err) {
+				return mpgv2.User{}, legacyErr
+			}
+
+			return mpgv2.User{}, flyerr.WithSuggestion(legacyErr, writeAccessHint)
 		}
 
 		return response.Data, nil
