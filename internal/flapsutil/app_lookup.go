@@ -29,11 +29,12 @@ type appLookup struct {
 	eofs     int
 	excluded string
 	phase    string
-	recovery bool
-	conn     *http.ClientConn
+
+	recoveryAttempt int
+	conn            *http.ClientConn
 }
 
-const flapsAppAttempts = 3 // fly-go's initial GET and two retries
+const maxFlapsAppAttempts = 3 // fly-go's initial GET and up to two retries
 
 // GetInitialApp gives deploy and SSH console one fresh connection after
 // exhausting the normal GET budget entirely on pre-response EOFs.
@@ -52,10 +53,11 @@ func GetInitialApp(ctx context.Context, name string) (result *flaps.App, retErr 
 	switch {
 	case !errors.Is(err, io.EOF):
 		return app, err
-	case lookup.attempts != flapsAppAttempts:
+	// Slow requests can exhaust fly-go's elapsed budget before the third GET.
+	case lookup.attempts == 0 || lookup.attempts > maxFlapsAppAttempts:
 		decision = "attempt_count"
 		return app, err
-	case lookup.eofs != flapsAppAttempts:
+	case lookup.eofs != lookup.attempts:
 		decision = lookup.excluded
 		return app, err
 	}
@@ -65,7 +67,7 @@ func GetInitialApp(ctx context.Context, name string) (result *flaps.App, retErr 
 	}
 
 	decision = "attempted"
-	lookup.recovery = true
+	lookup.recoveryAttempt = lookup.attempts + 1
 	ctx, cancel := context.WithTimeout(fly.WithoutHTTPRetries(ctx), 5*time.Second)
 	defer cancel()
 	app, err = client.GetApp(ctx, name)
@@ -81,7 +83,7 @@ func GetInitialApp(ctx context.Context, name string) (result *flaps.App, retErr 
 			err = fmt.Errorf("reading app %q: %w", name, final.error)
 		}
 	}
-	if lookup.eofs == flapsAppAttempts+1 && errors.Is(err, io.EOF) {
+	if lookup.eofs == lookup.recoveryAttempt && errors.Is(err, io.EOF) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -119,9 +121,9 @@ func (t appLookupTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	l.phase = "request"
 	base := t.base
 	transport, standard := base.(*http.Transport)
-	if l.recovery {
-		// Do not follow redirects beyond the shared budget.
-		if l.attempts > flapsAppAttempts+1 {
+	if l.recoveryAttempt != 0 {
+		// Never follow a redirect on the single recovery GET.
+		if l.attempts > l.recoveryAttempt {
 			return nil, errors.New("app lookup retry limit reached")
 		}
 		if err := req.Context().Err(); err != nil {
@@ -176,7 +178,7 @@ func (t appLookupTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	default:
 		l.eofs++
 	}
-	if l.recovery {
+	if l.recoveryAttempt != 0 {
 		if err != nil {
 			return nil, finalLookupError{err}
 		}
