@@ -11,6 +11,9 @@ import (
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/moby/buildkit/client"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/uiex"
+	"go.opentelemetry.io/otel"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
@@ -106,4 +109,139 @@ func TestBuildkitWorkerDialTrace(t *testing.T) {
 	}
 	require.Equal(t, "dial", attrs["buildkit.rpc.transport_stage"])
 	require.Equal(t, "refused", attrs["buildkit.rpc.transport_reason"])
+}
+
+type probedDepotWorker struct {
+	namedDepotWorker
+	reply func() error
+}
+
+func (w *probedDepotWorker) ListWorkers(ctx context.Context, req *control.ListWorkersRequest) (*control.ListWorkersResponse, error) {
+	if err := w.reply(); err != nil {
+		return nil, err
+	}
+
+	return w.namedDepotWorker.ListWorkers(ctx, req)
+}
+
+// Ensure TLS EOFs from a worker that is still starting don't mark the retried
+// probes as failed, and that a worker that never starts still fails its connection span.
+func TestDepotReadinessProbeTrace(t *testing.T) {
+	const handshake = `connection error: desc = "transport: authentication handshake failed: %s"`
+	eof := status.Error(codes.Unavailable, fmt.Sprintf(handshake, "EOF"))
+	unexpectedEOF := status.Error(codes.Unavailable, fmt.Sprintf(handshake, "unexpected EOF"))
+	reset := status.Error(codes.Unavailable, fmt.Sprintf(handshake, "read tcp private:443: read: connection reset by peer"))
+
+	for _, tc := range []struct {
+		name       string
+		failure    error
+		failures   int
+		probes     int
+		probeCode  otelcodes.Code
+		reason     string
+		parentCode otelcodes.Code
+	}{
+		{"worker still starting", eof, 2, 3, otelcodes.Unset, "eof", otelcodes.Unset},
+		{"worker never starts", eof, depotTLSHandshakeEOFLimit, depotTLSHandshakeEOFLimit, otelcodes.Unset, "eof", otelcodes.Error},
+		{"interrupted handshake", unexpectedEOF, 1, 2, otelcodes.Error, "eof", otelcodes.Unset},
+		{"other handshake failure", reset, 1, 2, otelcodes.Error, "reset", otelcodes.Unset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			previous := otel.GetTracerProvider()
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() {
+				otel.SetTracerProvider(previous)
+				require.NoError(t, provider.Shutdown(context.Background()))
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			server := grpc.NewServer()
+			listener := bufconn.Listen(1024 * 1024)
+			calls := 0
+			control.RegisterControlServer(server, &probedDepotWorker{reply: func() error {
+				calls++
+				if calls <= tc.failures {
+					return tc.failure
+				}
+
+				return nil
+			}})
+			go func() { _ = server.Serve(listener) }()
+			defer server.Stop()
+
+			var c *client.Client
+			defer func() {
+				if c != nil {
+					_ = c.Close()
+				}
+			}()
+			_, _, err := connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
+				if c != nil {
+					return c, nil
+				}
+				var err error
+				c, err = client.New(buildkitTracingContext(ctx), "tcp://builder.test:1234", client.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+
+				return c, err
+			}, &uiex.BuilderMeta{}, time.Millisecond)
+			if tc.parentCode == otelcodes.Error {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			spans := recorder.Ended()
+			require.Len(t, spans, tc.probes+1)
+			parent := spans[tc.probes]
+			require.Equal(t, "depot.connect_worker", parent.Name())
+			require.Equal(t, tc.parentCode, parent.Status().Code)
+			for i, span := range spans[:tc.probes] {
+				require.Equal(t, "moby.buildkit.v1.Control/ListWorkers", span.Name())
+				attrs := map[string]string{}
+				for _, a := range span.Attributes() {
+					attrs[string(a.Key)] = a.Value.Emit()
+				}
+				if i >= tc.failures {
+					require.Equal(t, otelcodes.Unset, span.Status().Code)
+					require.NotContains(t, attrs, "buildkit.rpc.transport_stage")
+
+					continue
+				}
+				require.Equal(t, tc.probeCode, span.Status().Code)
+				require.Equal(t, "tls_handshake", attrs["buildkit.rpc.transport_stage"])
+				require.Equal(t, tc.reason, attrs["buildkit.rpc.transport_reason"])
+				require.Equal(t, "UNAVAILABLE", attrs["rpc.response.status_code"])
+			}
+		})
+	}
+}
+
+// Ensure the same TLS EOF still fails a ListWorkers call that isn't a readiness probe.
+func TestBuildkitTLSHandshakeEOFTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, parent := provider.Tracer("test").Start(ctx, "build")
+	defer parent.End()
+	server := grpc.NewServer()
+	listener := bufconn.Listen(1024 * 1024)
+	control.RegisterControlServer(server, &probedDepotWorker{reply: func() error {
+		return status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	}})
+	go func() { _ = server.Serve(listener) }()
+	defer server.Stop()
+	c, err := client.New(buildkitTracingContext(ctx), "tcp://builder.test:1234", client.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	require.NoError(t, err)
+	defer c.Close()
+	_, err = workerHostname(ctx, c)
+	require.Error(t, err)
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	require.Equal(t, "moby.buildkit.v1.Control/ListWorkers", spans[0].Name())
+	require.Equal(t, otelcodes.Error, spans[0].Status().Code)
 }
