@@ -115,6 +115,8 @@ func TestWaitForHealthchecksToPass_StoppedExit(t *testing.T) {
 		{"signal as exit code", `{"exit_event":{"exit_code":134,"signal":-1}}`, "exit code 134", 10, false},
 		{"requested with a code", `{"exit_event":{"requested_stop":true,"exit_code":1}}`, "a requested stop, exit code 1", 10, false},
 		{"OOM with a code", `{"exit_event":{"oom_killed":true,"exit_code":1}}`, "an OOM kill (out of memory), exit code 1", 10, false},
+		{"clean VM exit", `{"exit_event":{"exit_code":7,"guest_exit_code":0,"signal":-1,"guest_signal":-1}}`, "exit code 7", 10, true},
+		{"unknown VM exit", `{"exit_event":{"exit_code":7,"guest_exit_code":-1,"signal":-1,"guest_signal":-1}}`, "exit code 7", 10, false},
 		{"VM failure", `{"exit_event":{"exit_code":1,"guest_exit_code":1}}`, "exit code 1", 10, false},
 		{"VM signal", `{"exit_event":{"exit_code":1,"guest_signal":9}}`, "exit code 1", 10, false},
 	} {

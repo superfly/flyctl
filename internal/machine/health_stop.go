@@ -122,11 +122,11 @@ func (e stoppedHealthEvidence) confirmedExit(target, current *fly.Machine, obser
 
 // appFailed reports whether exit shows the app ending with an error of its own,
 // rather than a requested stop, an OOM kill, a signal or a VM failure. A signal
-// can arrive as 128 + signal with no separate signal field, and unavailable
-// values can be -1.
+// can arrive as 128 + signal with no separate signal field. A VM exit code
+// of -1 can mean the wait for the VM failed even if the app reported a code.
 func appFailed(exit *fly.MachineExitEvent) bool {
 	return exit != nil && !exit.RequestedStop && !exit.OOMKilled &&
-		exit.Signal <= 0 && exit.GuestSignal <= 0 && exit.GuestExitCode <= 0 &&
+		exit.Signal <= 0 && exit.GuestSignal <= 0 && exit.GuestExitCode == 0 &&
 		exit.ExitCode > 0 && exit.ExitCode <= 128
 }
 
