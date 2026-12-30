@@ -544,11 +544,11 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 		if err != nil {
 			streams.StopProgressIndicator()
 			err = fmt.Errorf("failed building options: %w", err)
-			// The agent reports startup and probe failures. Keep reporting
+			// The agent reports startup, dialer and probe failures. Keep reporting
 			// other setup failures here, such as looking up the app.
 			code := tracing.WorkflowErrorCodeFor(err)
 			reportedProbe := code == tracing.WorkflowErrorWireGuardTunnelProbe || code == tracing.WorkflowErrorWireGuardTunnelUnavailable
-			if !reportedProbe && !agent.IsReportedStartError(err) {
+			if !reportedProbe && !agent.IsReportedStartError(err) && !agent.IsReportedTunnelError(err) {
 				captureError(err)
 			}
 
