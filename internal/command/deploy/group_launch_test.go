@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
@@ -95,6 +96,209 @@ func TestGroupLaunchLeaseRefreshBeforeExpiry(t *testing.T) {
 	}
 }
 
+func TestLeaseAge(t *testing.T) {
+	// Five seconds of cutover plus a 26s clock correction looks like a
+	// 26s suspend to wall and monotonic clocks. Only uptime separates them.
+	for _, tc := range []struct {
+		name                   string
+		wall, start, end, want time.Duration
+	}{
+		{"clock corrected forward", 31, 100, 105, 5},
+		{"clock corrected backward", -21, 100, 105, 5},
+		{"slept", 31, 100, 131, 31},
+		{"slept with clock corrected backward", 5, 100, 131, 31},
+		{"coarse counter", 5, 100, 104, 5},
+		{"missing first reading", 31, 0, 105, 31},
+		{"missing last reading", 31, 100, 0, 31},
+		{"counter went backward", 31, 100, 90, 31},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := leaseAge(5*time.Second, tc.wall*time.Second, tc.start*time.Second, tc.end*time.Second)
+			require.Equal(t, tc.want*time.Second, got)
+		})
+	}
+}
+
+func TestLaunchRenewalCountsSleep(t *testing.T) {
+	// Sleep and a backward correction can cancel out on the wall clock.
+	// Only sleep during the renewal consumes the new grant's lifetime.
+	start := leaseInstant{local: time.Now(), uptime: time.Minute}
+	wake := leaseInstant{local: start.local, uptime: start.uptime + 26*time.Second}
+	clock := launchLeaseClock{sent: start, host: start.local.Truncate(time.Second), initial: true}
+
+	deadline, verify := clock.deadline(wake, wake, clock.host.Add(39*time.Second))
+	require.False(t, verify)
+	require.Equal(t, 12*time.Second, deadline.Sub(wake.local))
+
+	deadline, verify = clock.deadline(start, wake, clock.host.Add(13*time.Second))
+	require.False(t, verify)
+	require.True(t, deadline.Before(wake.local))
+}
+
+func TestRenewalClockDrift(t *testing.T) {
+	start := leaseInstant{local: time.Now(), uptime: time.Minute}
+	age := time.Minute - 4*time.Millisecond
+	received := leaseInstant{local: start.local.Add(age), uptime: start.uptime + age}
+	renewing := leaseInstant{local: received.local.Add(-18 * time.Millisecond), uptime: received.uptime - 18*time.Millisecond}
+	clock := launchLeaseClock{sent: start, host: time.Unix(100, 0)}
+	// Grants at 100.995s and 161.001s look 61s apart on the wire.
+	deadline, verify := clock.deadline(renewing, received, time.Unix(174, 0))
+	require.False(t, verify)
+	require.Equal(t, 12*time.Second-18*time.Millisecond, deadline.Sub(received.local))
+
+	// Another full second cannot be explained by rounding.
+	deadline, _ = clock.deadline(renewing, received, time.Unix(175, 0))
+	require.True(t, deadline.IsZero())
+}
+
+func TestCutoverAfterSleep(t *testing.T) {
+	start := leaseInstant{local: time.Now(), uptime: time.Minute}
+	// The client slept 9s before the host received the request. Only
+	// 2s passed on Go's monotonic clock, but the create took 11s.
+	wake := leaseInstant{local: start.local.Add(2 * time.Second), uptime: start.uptime + 11*time.Second}
+	require.Equal(t, 11*time.Second, wake.since(start))
+	host := time.Unix(100, 0)
+	clock := launchLeaseClock{sent: start, host: host.Add(10 * time.Second)}
+
+	// The renewal before DELETE reached the host promptly. Its timestamp
+	// gives a tighter bound than the request that spanned sleep.
+	clock.record(wake, host.Add(24*time.Second))
+	require.Equal(t, wake, clock.sent)
+	received := leaseInstant{local: wake.local.Add(2 * time.Second), uptime: wake.uptime + 2*time.Second}
+	deadline, verify := clock.deadline(wake, received, host.Add(24*time.Second))
+	require.False(t, verify)
+	require.Equal(t, 10*time.Second, deadline.Sub(received.local))
+
+	// A request delayed on its way to the host cannot improve that bound.
+	clock.record(received, host.Add(30*time.Second))
+	require.Equal(t, wake, clock.sent)
+}
+
+func TestSlowLaunchRenewal(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
+	for _, tc := range []struct {
+		name                   string
+		skew, placement, delay time.Duration
+		ttl                    int64
+		status                 int
+		wantErr                string
+	}{
+		{"fast client", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
+		{"retry", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
+		{"slow client, expired", -26 * time.Second, 0, 0, 0, 201, "lease expired"},
+		{"short grant", 26 * time.Second, 0, 0, 1, 201, "lease expired"},
+		{"late placement", 26 * time.Second, 14 * time.Second, time.Second, 13, 201, ""},
+		{"placement longer than skew", 26 * time.Second, 30 * time.Second, time.Second, 13, 201, ""},
+		{"stopped", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
+		{"one second left", 26 * time.Second, 0, 11 * time.Second, 13, 201, "lease expired"},
+		{"expired during placement check", 26 * time.Second, 14 * time.Second, time.Second, 13, 201, "verify renewed lease"},
+		{"shortened during placement check", 26 * time.Second, 14 * time.Second, time.Second, 13, 201, "lease or version changed"},
+		{"slow placement", -2 * time.Second, 14 * time.Second, 0, 13, 201, ""},
+		{"redirect", 26 * time.Second, 0, 0, 13, 302, "unexpected status 302"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				hostNow := func() time.Time { return time.Now().Add(-tc.skew) }
+				creates, renewals := 0, 0
+				var granted fly.MachineLease
+				var renewing time.Time
+				client, err := flapsutil.NewClientWithOptions(ctx, flaps.NewClientOpts{
+					Tokens: tokens.Parse("test-token"),
+					Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if req.Method == http.MethodGet {
+							require.True(t, strings.HasSuffix(req.URL.Path, "/machines/m/lease"))
+							require.GreaterOrEqual(t, tc.placement, 14*time.Second)
+							time.Sleep(time.Second)
+							if tc.name == "expired during placement check" {
+								r := machineResponse(req, `{"error":"lease not found"}`)
+								r.StatusCode = http.StatusNotFound
+								return r, nil
+							}
+							if tc.name == "shortened during placement check" {
+								granted.Data.ExpiresAt--
+							}
+							b, err := json.Marshal(granted)
+
+							return machineResponse(req, string(b)), err
+						}
+						require.Equal(t, http.MethodPost, req.Method)
+						if strings.HasSuffix(req.URL.Path, "/machines") {
+							creates++
+							time.Sleep(tc.placement)
+							m := fly.Machine{ID: "m", Version: "v", LeaseNonce: "owned", CreatedAt: hostNow().UTC().Format(time.RFC3339)}
+							time.Sleep(max(0, 5*time.Second-tc.placement))
+							b, err := json.Marshal(m)
+
+							return machineResponse(req, string(b)), err
+						}
+						renewals++
+						if renewals == 1 {
+							renewing = time.Now()
+							if tc.name == "retry" {
+								time.Sleep(4 * time.Second)
+
+								return nil, io.ErrUnexpectedEOF
+							}
+						}
+						require.Equal(t, "13", req.URL.Query().Get("ttl"))
+						require.Equal(t, []string{"owned"}, req.Header[flaps.NonceHeader])
+						granted = fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "owned", Version: "v", ExpiresAt: hostNow().Unix() + tc.ttl}}
+						b, err := json.Marshal(granted)
+						time.Sleep(tc.delay)
+						r := machineResponse(req, string(b))
+						r.StatusCode = tc.status
+						if tc.status == 302 {
+							r.Header.Set("Location", "/old-lease")
+						}
+
+						return r, err
+					}),
+				})
+				require.NoError(t, err)
+				md := &machineDeployment{app: &flaps.App{Name: "acme"}, flapsClient: client}
+				m, recovered, err := md.launchGroupMachine(ctx, fly.LaunchMachineInput{
+					Name: "new", SkipLaunch: tc.name == "stopped", LeaseTTL: 13, Config: &fly.MachineConfig{Metadata: map[string]string{}},
+				})
+				require.Equal(t, 1, creates)
+				if tc.name == "retry" {
+					require.Equal(t, 2, renewals)
+				} else {
+					require.Equal(t, 1, renewals)
+				}
+				require.False(t, recovered)
+				require.Equal(t, "owned", m.LeaseNonce)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				require.Greater(t, time.Until(m.expiresAt), time.Second)
+				require.LessOrEqual(t, time.Until(m.expiresAt), 12*time.Second-time.Since(renewing))
+			})
+		})
+	}
+}
+
+// A slow failed renewal and backoff precede the successful request.
+// The next delayed response still has 9.5s left on its own grant.
+func delayedLaunchRenewal(attempt int, nonce, version string, delayReply bool) (*fly.MachineLease, error) {
+	switch attempt {
+	case 1:
+		time.Sleep(4 * time.Second)
+
+		return nil, io.ErrUnexpectedEOF
+	case 2:
+		time.Sleep(3500 * time.Millisecond)
+	}
+	expiry := time.Now().Unix() + 13
+	if delayReply {
+		time.Sleep(3500 * time.Millisecond)
+	}
+
+	return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: version, ExpiresAt: expiry}}, nil
+}
+
 func TestGroupLaunchOutcome(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
 	for _, tc := range []string{
@@ -111,7 +315,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 		"canary removal changed", "canary removal other attempt", "canary removal unreachable", "canary removal hook", "canary removal stalled read",
 		"canary removal clone", "canary removal missing marker", "canary removal conflicting version", "canary removal stopped",
 		"canary removal legacy", "canary removal legacy changed", "canary removal missing instance",
-		"canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
+		"canary skew", "canary skew expired", "canary launch retry", "canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			run := func(t *testing.T) {
@@ -124,6 +328,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				canary := strings.HasPrefix(tc, "canary ")
 				slowRemoval := strings.HasPrefix(tc, "canary removal ")
 				var removing time.Time
+				var deleteBudget time.Duration
 				var confirmations int
 				var heldUntil, launchedAt time.Time
 				nonce := "owned"
@@ -151,13 +356,41 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					switch {
 					case strings.HasSuffix(req.URL.Path, "/machines/m/lease"):
 						switch req.Method {
+						case "GET":
+							require.True(t, strings.HasPrefix(tc, "canary skew"))
+							require.Equal(t, 1, renewals)
+							live := lease()
+							live.Data.ExpiresAt -= 26
+
+							return reply(live)
 						case "POST":
 							if values := req.Header[flaps.NonceHeader]; len(values) == 1 && values[0] == nonce {
+								if tc == "canary launch retry" && req.URL.Query().Get("ttl") == "60" {
+									// A background refresh can overlap cleanup.
+									background := lease()
+									background.Data.ExpiresAt = time.Now().Unix() + 60
+
+									return reply(background)
+								}
 								renewals++
+								if tc == "canary launch retry" {
+									grant, err := delayedLaunchRenewal(renewals, nonce, "v", renewals == 3)
+									if err != nil {
+										return nil, err
+									}
+
+									return reply(grant)
+								}
 								if tc == "canary renewal transient" && renewals == 2 {
 									return fail(503)
 								}
 								live := lease()
+								if strings.HasPrefix(tc, "canary skew") {
+									live.Data.ExpiresAt -= 26
+									if tc == "canary skew expired" && renewals == 2 {
+										live.Data.ExpiresAt -= 13
+									}
+								}
 								if tc == "canary lost lease" {
 									live.Data.Nonce = "someone-else"
 								}
@@ -249,6 +482,10 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						require.NoError(t, req.Context().Err())
 						require.Equal(t, []string{nonce}, req.Header[flaps.NonceHeader])
 						require.Equal(t, "true", req.URL.Query().Get("kill"))
+						if tc == "canary launch retry" {
+							deadline, _ := req.Context().Deadline()
+							deleteBudget = time.Until(deadline)
+						}
 						if tc == "canary cleanup error" {
 							return fail(403)
 						}
@@ -296,8 +533,20 @@ func TestGroupLaunchOutcome(t *testing.T) {
 							cancel(nil)
 							return nil, context.Canceled
 						}
+						if tc == "canary launch retry" {
+							time.Sleep(5 * time.Second)
+							m.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+							m.LeaseNonce = nonce
+							return reply(m)
+						}
 						if tc == "slow create" {
 							time.Sleep(3 * time.Second)
+							m.LeaseNonce = nonce
+							return reply(m)
+						}
+						if strings.HasPrefix(tc, "canary skew") {
+							time.Sleep(14 * time.Second)
+							m.CreatedAt = time.Now().Add(-26 * time.Second).UTC().Format(time.RFC3339)
 							m.LeaseNonce = nonce
 							return reply(m)
 						}
@@ -504,7 +753,10 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				})})
 				require.NoError(t, err)
 				md := &machineDeployment{app: &flaps.App{Name: "acme"}, appConfig: &appconfig.Config{AppName: "acme"}, img: "example.invalid/app:fixture", io: ios, colorize: ios.ColorScheme(), strategy: "immediate", releaseId: "release", flapsClient: client, waitTimeout: 5 * time.Second}
-				if slowRemoval || tc == "canary slow start" || tc == "slow start" || strings.HasSuffix(tc, " confirmation") {
+				if tc == "canary launch retry" {
+					md.leaseTimeout, md.waitTimeout = time.Minute, time.Minute
+				}
+				if slowRemoval || strings.HasPrefix(tc, "canary skew") || tc == "canary slow start" || tc == "slow start" || strings.HasSuffix(tc, " confirmation") {
 					md.waitTimeout = DefaultWaitTimeout
 				}
 				start := time.Now()
@@ -618,6 +870,23 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					} else {
 						require.Equal(t, 1, releases)
 					}
+				case "canary launch retry":
+					require.NoError(t, err)
+					// Allow for both 3.5s delays, rounding and the safety margin.
+					require.Equal(t, 4*time.Second, deleteBudget)
+					require.Equal(t, 3, renewals)
+					require.Equal(t, 1, destroys)
+					require.Zero(t, releases)
+				case "canary skew":
+					require.NoError(t, err)
+					require.Equal(t, 2, renewals)
+					require.Equal(t, 1, destroys)
+					require.Zero(t, releases)
+				case "canary skew expired":
+					require.ErrorContains(t, err, "could not verify lease before removing canary")
+					require.Equal(t, 2, renewals)
+					require.Zero(t, destroys)
+					require.Equal(t, 1, releases)
 				case "canary delayed", "canary gateway":
 					require.NoError(t, err)
 					require.Equal(t, 1, destroys)
