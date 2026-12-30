@@ -13,10 +13,9 @@ import (
 
 func newErrors() (cmd *cobra.Command) {
 	const (
-		long = `Open the Sentry dashboard for the app's Sentry project in your browser,
-using a single sign-on link from Fly.io. The app comes from --app, FLY_APP
-or fly.toml and must already have a Sentry project; create one with
-` + "`fly ext sentry create`" + `.`
+		long = `Open the Sentry dashboard in your browser using a single sign-on link
+from Fly.io. Choose the app with --app, FLY_APP or fly.toml. The app must
+already be linked to a Sentry project.`
 		short = `View application errors on Sentry.io`
 		usage = "errors"
 	)

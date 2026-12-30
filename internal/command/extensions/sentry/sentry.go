@@ -19,5 +19,9 @@ or removed with ` + "`fly ext sentry destroy`" + `.`
 	cmd = command.New("sentry", short, long, nil)
 	cmd.AddCommand(create(), Dashboard(), destroy(), list())
 
+	// Being retired. Hidden rather than removed so existing installs can still be
+	// managed and destroyed.
+	cmd.Hidden = true
+
 	return cmd
 }

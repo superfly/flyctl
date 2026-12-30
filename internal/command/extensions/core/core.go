@@ -479,6 +479,10 @@ func Discover(ctx context.Context, provider gql.AddOnType) (addOn *gql.AddOnData
 		}
 
 		if len(resp.App.AddOns.Nodes) == 0 {
+			if provider == gql.AddOnTypeSentry {
+				return nil, nil, errors.New("no Sentry project is linked to this app through Fly.io")
+			}
+
 			return nil, nil, fmt.Errorf("No project found. Provision one with 'flyctl ext %s create'.", provider)
 		}
 
