@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
@@ -90,6 +91,75 @@ func TestGroupLaunchLeaseRefreshBeforeExpiry(t *testing.T) {
 				require.Equal(t, "owned", released)
 				require.False(t, renewed.IsZero(), "missed the recovery before the launch lease expired")
 				require.True(t, renewed.Before(granted.Add(13*time.Second).Truncate(time.Second)))
+			})
+		})
+	}
+}
+
+func TestSlowLaunchRenewal(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
+	for _, tc := range []struct {
+		name                   string
+		skew, placement, delay time.Duration
+		ttl                    int64
+		status                 int
+		wantErr                string
+	}{
+		{"fast client", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
+		{"slow client, expired", -26 * time.Second, 0, 0, 0, 201, "lease expired"},
+		{"short grant", 26 * time.Second, 0, 0, 1, 201, "lease expired"},
+		{"one second guaranteed", 26 * time.Second, 8 * time.Second, 3 * time.Second, 13, 201, "lease expired"},
+		{"slow placement", -2 * time.Second, 14 * time.Second, 0, 13, 201, ""},
+		{"redirect", 26 * time.Second, 0, 0, 13, 302, "unexpected status 302"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				hostNow := func() time.Time { return time.Now().Add(-tc.skew) }
+				creates, renewals := 0, 0
+				client, err := flapsutil.NewClientWithOptions(ctx, flaps.NewClientOpts{
+					Tokens: tokens.Parse("test-token"),
+					Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						require.Equal(t, http.MethodPost, req.Method)
+						if strings.HasSuffix(req.URL.Path, "/machines") {
+							creates++
+							time.Sleep(tc.placement)
+							m := fly.Machine{ID: "m", Version: "v", LeaseNonce: "owned", CreatedAt: hostNow().UTC().Format(time.RFC3339)}
+							time.Sleep(max(0, 5*time.Second-tc.placement))
+							b, err := json.Marshal(m)
+
+							return machineResponse(req, string(b)), err
+						}
+						renewals++
+						require.Equal(t, "13", req.URL.Query().Get("ttl"))
+						require.Equal(t, []string{"owned"}, req.Header[flaps.NonceHeader])
+						b, err := json.Marshal(fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "owned", Version: "v", ExpiresAt: hostNow().Unix() + tc.ttl}})
+						time.Sleep(tc.delay)
+						r := machineResponse(req, string(b))
+						r.StatusCode = tc.status
+						if tc.status == 302 {
+							r.Header.Set("Location", "/old-lease")
+						}
+
+						return r, err
+					}),
+				})
+				require.NoError(t, err)
+				md := &machineDeployment{app: &flaps.App{Name: "acme"}, flapsClient: client}
+				m, recovered, err := md.launchGroupMachine(ctx, fly.LaunchMachineInput{
+					Name: "new", LeaseTTL: 13, Config: &fly.MachineConfig{Metadata: map[string]string{}},
+				})
+				require.Equal(t, 1, creates)
+				require.Equal(t, 1, renewals)
+				require.False(t, recovered)
+				require.Equal(t, "owned", m.LeaseNonce)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				require.Greater(t, time.Until(m.expiresAt), time.Second)
+				require.LessOrEqual(t, time.Until(m.expiresAt), 12*time.Second-tc.delay)
 			})
 		})
 	}
