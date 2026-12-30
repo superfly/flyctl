@@ -131,10 +131,18 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 			return canceled
 		}
 		if !finishRequest(err) {
-			// attachPipes treats a bare EOF as a normal disconnect.
-			if err == io.EOF {
+			// Only a shell can finish normally without a reply. An exec
+			// request may have run even if we never saw its acknowledgement.
+			if cmd == "" && err == io.EOF {
 				return err
 			}
+			// A server may reject the request and leave the channel open.
+			// Close it before attachPipes waits for the output readers.
+			_ = sess.Close()
+			if err == io.EOF {
+				err = fmt.Errorf("connection closed before the server confirmed the command, which may still have run: %w", err)
+			}
+
 			return tracing.WithWorkflowErrorFallback(err, startCode)
 		}
 		if s.OnStarted != nil {
