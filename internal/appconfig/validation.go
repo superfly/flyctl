@@ -326,8 +326,12 @@ func (c Config) PreviewMachineConfig(ctx context.Context, group string) (*fly.Ma
 
 func (c *Config) validateMachineConversion(ctx context.Context) (extraInfo string, err error) {
 	for _, name := range c.ProcessNames() {
-		if _, vErr := c.PreviewMachineConfig(ctx, name); vErr != nil {
+		machine, vErr := c.PreviewMachineConfig(ctx, name)
+		if vErr != nil {
 			extraInfo += fmt.Sprintf("Converting to machine in process group '%s' will fail because of: %s\n", name, vErr)
+			err = ErrInvalidApplicationConfig
+		} else if !c.flattened && !c.reuseMachineMounts && len(machine.Mounts) > 1 {
+			extraInfo += fmt.Sprintf("group '%s' has more than one [[mounts]] section defined\n", name)
 			err = ErrInvalidApplicationConfig
 		}
 	}
