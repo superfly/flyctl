@@ -284,6 +284,34 @@ func TestCreateRequireSprites2(t *testing.T) {
 	}
 }
 
+func TestCreateRequireSprites2StopsWhenItCantTell(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings map[string]any
+		status   int
+		want     string
+	}{
+		{"scoped token", nil, http.StatusForbidden, "couldn't read the Sprites settings of organization acme"},
+		{"unavailable", nil, http.StatusServiceUnavailable, "couldn't read the Sprites settings of organization acme"},
+		{"missing backend", map[string]any{"macaroon_tokens": false}, 0, "don't say it creates Sprites 2 sprites"},
+		{"unknown backend", map[string]any{"new_sprite_backend": "other"}, 0, "don't say it creates Sprites 2 sprites"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				writeJSONResponse(w, map[string]any{"name": "dev"})
+			})
+			api.orgSettings, api.settingsStatus = tc.settings, tc.status
+			e := newEnv(t, newCreate(), "dev", "--skip-console", "--require-sprites-2")
+			err := runCreate(e.ctx, testSession(api))
+			assert.Equal(t, 1, api.settingsReads)
+			assert.Empty(t, api.requests)
+			require.ErrorContains(t, err, tc.want)
+			assert.Equal(t, "Try again.", flyerr.GetErrorSuggestion(err))
+		})
+	}
+}
+
 func TestCreateBackend(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

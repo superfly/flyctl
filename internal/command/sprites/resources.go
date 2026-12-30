@@ -174,6 +174,14 @@ func createRequest(name string, labels []string, config map[string]any, secrets 
 // Only the extended create request needs Sprites 2. An organization can
 // keep macaroon tokens after switching new sprites back to Sprites 1.
 func (s *session) checkCreateBackend(ctx context.Context) error {
+	return s.createBackend(ctx, false)
+}
+
+func (s *session) requireCreateBackend(ctx context.Context) error {
+	return s.createBackend(ctx, true)
+}
+
+func (s *session) createBackend(ctx context.Context, required bool) error {
 	var reply struct {
 		Settings struct {
 			NewSpriteBackend string `json:"new_sprite_backend"`
@@ -185,11 +193,25 @@ func (s *session) checkCreateBackend(ctx context.Context) error {
 	lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := s.getJSON(lookup, "/v1/organization/settings", &reply); err != nil {
+		if required && ctx.Err() == nil {
+			return flyerr.WithSuggestion(
+				fmt.Errorf("--require-sprites-2: couldn't read the Sprites settings of organization %s, so nothing was created: %w", s.orgDisplay(), err),
+				"Try again.",
+			)
+		}
+
 		return ctx.Err()
 	}
 
 	if reply.Settings.NewSpriteBackend == "fly_machine" {
 		return fmt.Errorf("creating a sprite with these settings requires Sprites 2, but organization %s creates Sprites 1 sprites", s.orgDisplay())
+	}
+
+	if required && reply.Settings.NewSpriteBackend != "compute_provider" {
+		return flyerr.WithSuggestion(
+			fmt.Errorf("--require-sprites-2: the Sprites settings of organization %s don't say it creates Sprites 2 sprites, so nothing was created", s.orgDisplay()),
+			"Try again.",
+		)
 	}
 
 	return nil

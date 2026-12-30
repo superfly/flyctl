@@ -143,7 +143,12 @@ func runCreate(ctx context.Context, s *session) error {
 
 	labels := flag.GetStringArray(ctx, "label")
 	body := createRequest(name, labels, config, secrets, extra)
-	if body != nil || flag.GetBool(ctx, "require-sprites-2") {
+	switch {
+	case flag.GetBool(ctx, "require-sprites-2"):
+		if err := s.requireCreateBackend(ctx); err != nil {
+			return err
+		}
+	case body != nil:
 		if err := s.checkCreateBackend(ctx); err != nil {
 			return err
 		}
