@@ -100,10 +100,20 @@ func bindUnixSocket(socket string) (net.Listener, error) {
 
 	l, err := net.Listen("unix", socket)
 	if err != nil {
-		return nil, fmt.Errorf("failed binding: %w", err)
+		return nil, listenError(err)
 	}
 
 	return l, nil
+}
+
+// listenError marks a listen failure as expected when the system doesn't allow
+// unix sockets at all: that is for the user to change, not a flyctl bug.
+func listenError(err error) error {
+	if agent.UnixSocketsBlocked(err) {
+		return flyerr.Expected(fmt.Errorf("failed binding: %w: the flyctl agent needs unix sockets, which this environment (such as a sandbox) doesn't allow", err))
+	}
+
+	return fmt.Errorf("failed binding: %w", err)
 }
 
 func bind(socket string) (l net.Listener, err error) {
