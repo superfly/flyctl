@@ -128,6 +128,26 @@ func TestConfigValidateMountDestination(t *testing.T) {
 	require.Equal(t, cfg.Mounts, restart.Mounts)
 }
 
+func TestValidateMountSource(t *testing.T) {
+	cfg := NewConfig()
+	for _, source := range []string{"", "  "} {
+		cfg.Mounts = []Mount{{Source: source, Destination: "/data"}}
+		for _, groups := range [][]string{nil, {"app"}} {
+			err, info := cfg.ValidateGroups(t.Context(), groups)
+			require.Error(t, err)
+			require.Contains(t, info, "has no source")
+			require.Contains(t, info, "/data")
+
+			err, info = cfg.WithoutLocalSources().ValidateGroups(t.Context(), groups)
+			require.NoError(t, err, info)
+		}
+	}
+
+	cfg.Mounts[0].Source = "data"
+	err, info := cfg.Validate(t.Context())
+	require.NoError(t, err, info)
+}
+
 func TestStoredMountStillValidatesSizeAndRetention(t *testing.T) {
 	cfg := NewConfig()
 	cfg.Mounts = []Mount{{Source: "data", InitialSize: "bogus", SnapshotRetention: new(61)}}

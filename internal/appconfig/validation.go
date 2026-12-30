@@ -86,7 +86,7 @@ func (c Config) WithoutLocalSources() *Config {
 	}
 	// Machines keep their existing mount paths. Still validate the other
 	// settings even if a failed deploy stored a mount without a destination.
-	c.skipMountDestinationCheck = true
+	c.reuseMachineMounts = true
 
 	return &c
 }
@@ -355,9 +355,14 @@ func (c *Config) validateMounts() (extraInfo string, err error) {
 	}
 
 	for _, m := range c.Mounts {
+		if !c.reuseMachineMounts && strings.TrimSpace(m.Source) == "" {
+			extraInfo += fmt.Sprintf("mount at %q has no source. Set source to the volume name in fly.toml\n", m.Destination)
+			err = ErrInvalidApplicationConfig
+		}
+
 		// The Machines API rejects this too, but only once a deploy creates or
 		// updates a Machine, and it calls the field "path".
-		if m.Destination == "" && !c.skipMountDestinationCheck {
+		if m.Destination == "" && !c.reuseMachineMounts {
 			extraInfo += fmt.Sprintf("mount '%s' has no destination; set it to the path to mount the volume at, such as destination = \"/data\"\n", m.Source)
 			err = ErrInvalidApplicationConfig
 		}
