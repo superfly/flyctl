@@ -44,6 +44,7 @@ type Template struct {
 	Targets     Targets
 
 	MachineConfig string
+	Unpinned      []string
 }
 
 type Pair struct {
@@ -632,11 +633,10 @@ func (t *Template) checkConfig(c *checker) {
 
 	build, _ := cfg["build"].(map[string]any)
 	image, _ := build["image"].(string)
-	switch {
-	case image == "":
+	if image == "" {
 		fc.add("[build] image", "required: a public image, pinned by digest")
-	case !strings.Contains(image, "@sha256:"):
-		fc.add("[build] image", "%q must be pinned by digest (@sha256:…)", image)
+	} else if !strings.Contains(image, "@sha256:") {
+		t.Unpinned = append(t.Unpinned, image)
 	}
 
 	for _, name := range configLocalFiles(filepath.Join(t.Dir, ConfigFile)) {
@@ -672,7 +672,6 @@ func (t *Template) checkConfig(c *checker) {
 
 	var config struct {
 		Containers []struct {
-			Name  string `json:"name"`
 			Image string `json:"image"`
 		} `json:"containers"`
 	}
@@ -682,7 +681,7 @@ func (t *Template) checkConfig(c *checker) {
 	}
 	for _, ctr := range config.Containers {
 		if ctr.Image != "" && ctr.Image != "." && !strings.Contains(ctr.Image, "@sha256:") {
-			fc.add("machine_config", "%s: container %s: image %q must be pinned by digest (@sha256:…)", name, ctr.Name, ctr.Image)
+			t.Unpinned = append(t.Unpinned, ctr.Image)
 		}
 	}
 	t.MachineConfig = name

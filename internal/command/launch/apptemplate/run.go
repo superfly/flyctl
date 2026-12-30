@@ -155,6 +155,9 @@ func Launch(ctx context.Context, ref string, checkBilling func(context.Context, 
 	if err != nil {
 		return err
 	}
+	if err := checkPins(t, IsID(ref) && strings.HasPrefix(sourceName(), defaultRepo+"@"), out); err != nil {
+		return err
+	}
 	fmt.Fprintf(out, "%s: format 1, ready to launch\n", t.ID)
 
 	l := &launch{t: t}
@@ -269,6 +272,17 @@ func sourceName() string {
 	}
 
 	return repo + "@" + ref
+}
+
+func checkPins(t *Template, gallery bool, out io.Writer) error {
+	for _, image := range t.Unpinned {
+		if gallery {
+			return fmt.Errorf("image %s isn't pinned by digest (@sha256:…), and every image in a template from %s must be", image, defaultRepo)
+		}
+		fmt.Fprintf(out, "warning: image %s isn't pinned by digest, so a new push to its tag changes what runs\n", image)
+	}
+
+	return nil
 }
 
 func chooseTarget(t *Template, target string) (string, error) {

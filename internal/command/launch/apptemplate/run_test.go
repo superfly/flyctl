@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 func TestLaunchPutsLocalFilesInline(t *testing.T) {
@@ -271,4 +272,36 @@ func TestSpriteLaunchRefusesSecretSteps(t *testing.T) {
 	assert.EqualError(t, checkSpriteSteps(tmpl), "--target sprite: step 2 shows the secret TOKEN, and a Sprite gets no [secrets]")
 	tmpl.Steps = tmpl.Steps[:1]
 	assert.NoError(t, checkSpriteSteps(tmpl))
+}
+
+func launchToTarget(t *testing.T, ref string) (string, error) {
+	t.Helper()
+	flags := pflag.NewFlagSet("launch", pflag.ContinueOnError)
+	flags.String("target", "", "")
+	require.NoError(t, flags.Parse([]string{"--target", "nope"}))
+	ios, _, _, errOut := iostreams.Test()
+	ctx := flagctx.NewContext(iostreams.NewContext(context.Background(), ios), flags)
+	err := Launch(ctx, ref, noBillingCheck)
+
+	return errOut.String(), err
+}
+
+func TestLaunchPinsGalleryImagesOnly(t *testing.T) {
+	unpinned := "[build]\n  image = \"example/app:1.0\"\n"
+	warning := "warning: image example/app:1.0 isn't pinned by digest, so a new push to its tag changes what runs"
+	stopped := `--target "nope": use machine or sprite`
+
+	serveArchive(t, map[string]string{"example/" + TemplateFile: goodSpec, "example/" + ConfigFile: unpinned})
+	printed, err := launchToTarget(t, "example")
+	assert.EqualError(t, err, "image example/app:1.0 isn't pinned by digest (@sha256:…), and every image in a template from superfly/templates must be")
+	assert.NotContains(t, printed, "ready to launch")
+
+	t.Setenv("FLY_TEMPLATES_REPO", "someone/templates")
+	printed, err = launchToTarget(t, "example")
+	assert.EqualError(t, err, stopped)
+	assert.Contains(t, printed, warning)
+
+	printed, err = launchToTarget(t, writeTemplate(t, "example", map[string]string{ConfigFile: unpinned}))
+	assert.EqualError(t, err, stopped)
+	assert.Contains(t, printed, warning)
 }
