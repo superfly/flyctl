@@ -989,6 +989,12 @@ func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, u
 			return err
 		}
 
+		// Keep the cleanup error and its cause. A failed cleanup lookup
+		// isn't a timeout waiting for a Machine to change state.
+		if errors.Is(err, ErrResumeCleanup) {
+			return err
+		}
+
 		return suggestChangeWaitTimeout(err, "wait-timeout")
 	}
 

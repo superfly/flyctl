@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
@@ -877,6 +878,33 @@ func TestRefreshBlueHostStatusStopsOnAbort(t *testing.T) {
 	require.EqualValues(t, 1, gets.Load())
 }
 
+func TestBlueGreenCleanupLookupFailure(t *testing.T) {
+	for _, lookupErr := range []error{
+		context.DeadlineExceeded,
+		&flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("service unavailable")},
+	} {
+		t.Run(lookupErr.Error(), func(t *testing.T) {
+			client := &mockFlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+				return nil, lookupErr
+			}}
+			bg := newStrategyWithImages(client, fly.MachineImageRef{Tag: "old"}, fly.MachineImageRef{Tag: "new"})
+			t.Cleanup(bg.ctrlcHook.Done)
+			bg.blueMachines[0].leasableMachine.Machine().Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] = safeToDestroyValue
+			for _, entry := range bg.blueMachines {
+				require.NoError(t, entry.leasableMachine.AcquireLease(t.Context(), time.Minute))
+			}
+
+			md := &machineDeployment{app: bg.app, io: bg.io, flapsClient: client, colorize: bg.colorize}
+			err := md.updateUsingBlueGreenStrategy(t.Context(), bg.blueMachines)
+			require.ErrorIs(t, err, lookupErr)
+			require.ErrorIs(t, err, ErrResumeCleanup)
+			require.False(t, flyerr.IsExpected(err))
+			require.Empty(t, client.destroyCalls)
+			require.Empty(t, client.launchInputs)
+		})
+	}
+}
+
 func TestDeployResumesPreviousCleanup(t *testing.T) {
 	const tag = fly.MachineConfigMetadataKeyFlyctlBGTag
 	for _, tc := range []struct {
@@ -984,6 +1012,7 @@ func TestDeployDoesNotResumeCleanupFromStaleMetadata(t *testing.T) {
 	err := bg.Deploy(ctx)
 
 	require.ErrorIs(t, err, ErrMultipleImageVersions)
+	require.True(t, flyerr.IsExpected(err))
 	require.Empty(t, client.destroyCalls)
 	require.Empty(t, client.launchInputs)
 }
@@ -1475,6 +1504,7 @@ func TestDetectMultipleImageVersions_DifferentImages(t *testing.T) {
 
 	err := strategy.DetectMultipleImageVersions(ctx)
 	assert.ErrorIs(t, err, ErrMultipleImageVersions)
+	assert.True(t, flyerr.IsExpected(err))
 }
 
 // TestDetectMultipleImageVersions_EmptyImageRefRefreshSucceeds verifies that
