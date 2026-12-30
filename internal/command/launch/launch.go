@@ -167,6 +167,9 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	volumes := flag.GetStringSlice(ctx, "volume")
+	if len(volumes) == 0 && state.Dockerfile != nil && state.Dockerfile.Volume != "" {
+		volumes = []string{state.Dockerfile.Volume}
+	}
 	if len(volumes) > 0 {
 		v := volumes[0]
 		splittedIDDestOpts := strings.Split(v, ":")
