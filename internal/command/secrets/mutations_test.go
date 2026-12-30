@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
@@ -294,4 +296,54 @@ func TestRunUnsetYesDoesNotAnswerDeploymentPrompts(t *testing.T) {
 	require.ErrorIs(t, runUnset(ctx), stop)
 	require.NotNil(t, got, "runUnset must reach the deployment")
 	require.True(t, got.IgnoreYesFlag)
+}
+
+// Machines made with fly machine run aren't in the Fly Launch list, so an app
+// that only has those and no usable release leaves nothing to redeploy.
+func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
+	planErr := fmt.Errorf("could not find image to use for deployment; backend error was: %w", deploy.ErrNoCurrentRelease)
+	otherErr := errors.New("machine service unavailable")
+	for _, tc := range []struct {
+		name     string
+		machines []*fly.Machine
+		err      error
+		explain  bool
+	}{
+		{"no release and no Launch Machines", nil, planErr, true},
+		{"no release but a Launch Machine", []*fly.Machine{{ID: "one"}}, planErr, false},
+		{"another failure without Launch Machines", nil, otherErr, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _, _ := mutationContext(t, newSet())
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+				return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
+					return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"processes":{"app":"server"}}}}}`), resp.Data)
+				})
+			}})
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+					return &flaps.App{Name: name, Status: "deployed"}, nil
+				},
+				ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+					return tc.machines, nil, nil
+				},
+			})
+			previous := newMachineDeployment
+			t.Cleanup(func() { newMachineDeployment = previous })
+			newMachineDeployment = func(context.Context, deploy.MachineDeploymentArgs) (deploy.MachineDeployment, error) {
+				return nil, tc.err
+			}
+
+			err := DeploySecrets(ctx, "selected-app", DeploymentArgs{})
+			// Expected errors stay out of Sentry. The others must still be reported.
+			require.Equal(t, tc.explain, flyerr.IsExpected(err))
+			if !tc.explain {
+				require.ErrorIs(t, err, tc.err)
+
+				return
+			}
+			require.EqualError(t, err, "the app has no Machines managed by Fly Launch to update")
+			require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine update <machine-id> --app selected-app --yes")
+		})
+	}
 }

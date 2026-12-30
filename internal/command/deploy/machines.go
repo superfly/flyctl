@@ -538,7 +538,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 
 	if nMachines == 0 && len(activeMachines) > 0 {
 		if !md.updateOnly {
-			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+			outcome := "we'll create one now"
+			if md.restartOnly {
+				outcome = "there are none to update"
+			}
+			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so %s. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"), outcome)
 		}
 		md.isFirstDeploy = true
 	}
@@ -907,6 +911,9 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 	return nil
 }
 
+// ErrNoCurrentRelease means no release can supply the image to deploy.
+var ErrNoCurrentRelease = errors.New("app has no current release")
+
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
 		return md.setComposeImageRole(ctx)
@@ -923,7 +930,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if err == nil {
-		err = errors.New("app has no current release")
+		err = ErrNoCurrentRelease
 	}
 	var image string
 	var fallback []*fly.MachineConfig
