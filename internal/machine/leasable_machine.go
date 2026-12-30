@@ -590,6 +590,11 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			err := fmt.Errorf("cannot verify health of machine %s at version %q: got machine %s at version %q in state %q",
 				target.ID, version, updateMachine.ID, currentVersion, updateMachine.State)
 			tracing.RecordErrorEvent(waitCtx, span, err)
+			// The app exiting with an error is its own failure, as in smoke
+			// checks, not a flyctl bug.
+			if appFailed(stopped.confirmedExit(target, updateMachine, observedThrough)) {
+				err = flyerr.Expected(err)
+			}
 
 			return flyerr.WithSuggestion(err, stopped.suggestion(lm.appName, target, updateMachine, observedThrough))
 		}

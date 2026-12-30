@@ -83,26 +83,30 @@ func (e stoppedHealthEvidence) attributes() []attribute.KeyValue {
 	}
 }
 
-func (e stoppedHealthEvidence) suggestion(app string, target, current *fly.Machine, observedThrough int64) string {
+// hasOtherInstance reports whether either Machine names an instance other than
+// the target version.
+func hasOtherInstance(target, current *fly.Machine) bool {
 	version := updateVersion(target)
-	if e.kind == "" || app == "" || target.InstanceID != "" && target.InstanceID != version ||
-		current.InstanceID != "" && current.InstanceID != version {
-		return ""
-	}
-	logs := fmt.Sprintf("Check the logs with `fly logs -a %s --machine %s --no-tail`.", app, target.ID)
-	if e.kind != freshHealthExit {
-		return logs
-	}
 
-	// Traces compare the event to the target history. Before showing it
-	// to the user, also check earlier polls and the time of the exit itself.
+	return target.InstanceID != "" && target.InstanceID != version ||
+		current.InstanceID != "" && current.InstanceID != version
+}
+
+// confirmedExit returns the exit that stopped this version of the Machine, or
+// nil if it may be older than something already seen. Traces compare the event
+// to the target history. Before relying on it, also check earlier polls and the
+// time of the exit itself.
+func (e stoppedHealthEvidence) confirmedExit(target, current *fly.Machine, observedThrough int64) *fly.MachineExitEvent {
+	if e.kind != freshHealthExit || hasOtherInstance(target, current) {
+		return nil
+	}
 	latest := current.Events[0]
 	if latest.Status != "" && latest.Status != fly.MachineStateStopped {
-		return logs
+		return nil
 	}
 	for _, event := range current.Events[1:] {
 		if event.ID != "" && event.ID == latest.ID {
-			return logs
+			return nil
 		}
 		observedThrough = max(observedThrough, event.Timestamp)
 	}
@@ -110,23 +114,46 @@ func (e stoppedHealthEvidence) suggestion(app string, target, current *fly.Machi
 		observedThrough = max(observedThrough, event.Timestamp)
 	}
 	if at := e.exit.ExitedAt.UnixMilli(); latest.Timestamp <= observedThrough || at > 0 && at <= observedThrough {
+		return nil
+	}
+
+	return e.exit
+}
+
+// appFailed reports whether exit shows the app ending with an error of its own,
+// rather than a requested stop, an OOM kill, a signal or a VM failure. A signal
+// can arrive as 128 + signal with no separate signal field, and unavailable
+// values can be -1.
+func appFailed(exit *fly.MachineExitEvent) bool {
+	return exit != nil && !exit.RequestedStop && !exit.OOMKilled &&
+		exit.Signal <= 0 && exit.GuestSignal <= 0 && exit.GuestExitCode <= 0 &&
+		exit.ExitCode > 0 && exit.ExitCode <= 128
+}
+
+func (e stoppedHealthEvidence) suggestion(app string, target, current *fly.Machine, observedThrough int64) string {
+	if e.kind == "" || app == "" || hasOtherInstance(target, current) {
+		return ""
+	}
+	logs := fmt.Sprintf("Check the logs with `fly logs -a %s --machine %s --no-tail`.", app, target.ID)
+	exit := e.confirmedExit(target, current, observedThrough)
+	if exit == nil {
 		return logs
 	}
 
 	var details []string
-	if e.exit.RequestedStop {
+	if exit.RequestedStop {
 		details = append(details, "a requested stop")
 	}
-	if e.exit.OOMKilled {
+	if exit.OOMKilled {
 		details = append(details, "an OOM kill (out of memory)")
 	}
 	// Omitted numbers decode as zero and unavailable values can be -1.
 	// GuestExitCode and GuestSignal describe the VM, not the app process.
-	if e.exit.ExitCode > 0 {
-		details = append(details, fmt.Sprintf("exit code %d", e.exit.ExitCode))
+	if exit.ExitCode > 0 {
+		details = append(details, fmt.Sprintf("exit code %d", exit.ExitCode))
 	}
-	if e.exit.Signal > 0 {
-		details = append(details, fmt.Sprintf("signal %d", e.exit.Signal))
+	if exit.Signal > 0 {
+		details = append(details, fmt.Sprintf("signal %d", exit.Signal))
 	}
 	if len(details) == 0 {
 		return logs
