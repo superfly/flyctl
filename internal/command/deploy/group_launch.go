@@ -27,10 +27,20 @@ type groupMachine struct {
 	stopRefresh context.CancelFunc
 }
 
+type leaseInstant struct {
+	local  time.Time
+	uptime time.Duration
+}
+
+func leaseNow() leaseInstant {
+	return leaseInstant{uptime: leaseUptime(), local: time.Now()}
+}
+
 // Pair a host timestamp with the local start of the request that produced it.
 type launchLeaseClock struct {
-	sent, host time.Time
-	initial    bool // No background refresh has started yet.
+	sent    leaseInstant
+	host    time.Time
+	initial bool // No background refresh has started yet.
 }
 
 type groupLaunch struct {
@@ -52,17 +62,17 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 	}
 	meta := input.Config.Metadata
 	meta[deployUpdateIDMetadataKey] = ulid.Make().String()
-	started := time.Now()
+	started := leaseNow()
 	created, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
 	canary := meta["fly_canary"] == "true"
 	if err == nil {
-		m = &groupLaunch{Machine: created, expiresAt: launchLeaseDeadline(started, input.LeaseTTL)}
+		m = &groupLaunch{Machine: created, expiresAt: launchLeaseDeadline(started.local, input.LeaseTTL)}
 		if created != nil && created.LeaseNonce != "" {
 			host, _ := time.Parse(time.RFC3339, created.CreatedAt)
 			m.clock = &launchLeaseClock{sent: started, host: host}
 			// The grant starts on the host before the launch response is sent.
 			// Renew a slow response before relying on its nonce for checks.
-			if time.Since(started) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
+			if time.Since(started.local) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
 				m.clock.initial = true
 				m.expiresAt, err = md.renewGroupLease(ctx, created, m.clock)
 				if err != nil {
@@ -283,7 +293,7 @@ func releaseGroupLease(ctx context.Context, lm machine.LeasableMachine) error {
 // A lost lease response can leave a live grant. An empty nonce can only
 // acquire a free lease, so wait out conflicts without adopting a read nonce.
 // Reserve time for a second acquisition and confirmation within the lookup.
-func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (*fly.MachineLease, time.Time, error) {
+func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (*fly.MachineLease, leaseInstant, error) {
 	if nonce != "" {
 		// Direct launches can renew outside the bounded recovery lookup.
 		var cancel context.CancelFunc
@@ -297,7 +307,7 @@ func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (
 			ttl = min(ttl, max(2, int(time.Until(deadline)/(3*time.Second))))
 		}
 		attempt, cancel := context.WithTimeout(ctx, time.Duration(min(5, ttl))*time.Second)
-		sent := time.Now()
+		sent := leaseNow()
 		grant, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(attempt), md.app.Name, id, &ttl, nonce)
 		cancel()
 		conflict := nonce == "" && isReleaseCommandLeaseConflict(err)
@@ -310,7 +320,7 @@ func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (
 		}
 	}
 
-	return nil, time.Time{}, ctx.Err()
+	return nil, leaseInstant{}, ctx.Err()
 }
 
 // Refresh only a grant obtained from a successful create or lease request.
@@ -371,19 +381,27 @@ func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine
 	return expiresAt, nil
 }
 
+// A wall-clock correction between renewals must not age a new grant.
+// Go's monotonic clock can pause during sleep. Use a counter that includes
+// sleep when available, falling back to the longer local interval.
+func leaseAge(monotonic, wall, startUptime, endUptime time.Duration) time.Duration {
+	if startUptime > 0 && endUptime >= startUptime {
+		return max(monotonic, endUptime-startUptime)
+	}
+
+	return max(monotonic, wall)
+}
+
 func (clock launchLeaseClock) deadline(renewing, expiry time.Time) (deadline time.Time, verify bool) {
 	now := time.Now()
-	// The monotonic clock can pause during sleep. Count the longer interval.
-	elapsed := func(start time.Time) time.Duration {
-		return max(now.Sub(start), now.Round(0).Sub(start))
-	}
 	// A 201 renews the nonce for the requested TTL. Include retries and
 	// rounding down to whole seconds, but placement predates this grant.
-	left := DefaultLeaseTtl - time.Second - elapsed(renewing)
+	left := DefaultLeaseTtl - time.Second - max(now.Sub(renewing), now.Round(0).Sub(renewing))
 	if clock.host.IsZero() {
 		return now.Add(min(left, expiry.Sub(now))), false
 	}
-	window, age := expiry.Sub(clock.host), elapsed(clock.sent)
+	window := expiry.Sub(clock.host)
+	age := leaseAge(now.Sub(clock.sent.local), now.Round(0).Sub(clock.sent.local), clock.sent.uptime, leaseUptime())
 	if window < DefaultLeaseTtl || window > DefaultLeaseTtl+age+time.Second {
 		return time.Time{}, false
 	}

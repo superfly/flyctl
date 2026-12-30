@@ -96,6 +96,29 @@ func TestGroupLaunchLeaseRefreshBeforeExpiry(t *testing.T) {
 	}
 }
 
+func TestLeaseAge(t *testing.T) {
+	// Five seconds of cutover plus a 26s clock correction looks like a
+	// 26s suspend to wall and monotonic clocks. Only uptime separates them.
+	for _, tc := range []struct {
+		name                   string
+		wall, start, end, want time.Duration
+	}{
+		{"clock corrected forward", 31, 100, 105, 5},
+		{"clock corrected backward", -21, 100, 105, 5},
+		{"slept", 31, 100, 131, 31},
+		{"slept with clock corrected backward", 5, 100, 131, 31},
+		{"coarse counter", 5, 100, 104, 5},
+		{"missing first reading", 31, 0, 105, 31},
+		{"missing last reading", 31, 100, 0, 31},
+		{"counter went backward", 31, 100, 90, 31},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := leaseAge(5*time.Second, tc.wall*time.Second, tc.start*time.Second, tc.end*time.Second)
+			require.Equal(t, tc.want*time.Second, got)
+		})
+	}
+}
+
 func TestSlowLaunchRenewal(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
 	for _, tc := range []struct {
