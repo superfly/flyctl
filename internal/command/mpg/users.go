@@ -190,6 +190,9 @@ func newUsersSetRole() *cobra.Command {
 schema_admin, writer, reader or custom. Pass --username and --role, or pick them
 from lists in a terminal; without a terminal, both are required.
 
+On a v2 cluster, changing the role ends the user's open connections, even
+when you give the role the user already has.
+
 A user with a built-in role that becomes custom loses all access until you
 give it some with fly mpg users grant. A user without one may lose access it
 has through schema public. You're asked to confirm unless the user is
