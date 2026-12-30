@@ -391,7 +391,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	// Compose image recovery can still find a Launch Machine.
 	err = md.setImg(ctx)
 	if md.restartOnly && md.isFirstDeploy && !md.updateOnly && md.noLaunchMachines {
-		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so there are none to update. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so there are none to update. Learn more at \nhttps://docs.fly.io/launch\n\n", md.colorize.Yellow("[WARNING]"))
 	}
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to set img")
