@@ -21,10 +21,9 @@ func (s buildkitTransportSpan) SetStatus(code codes.Code, description string) {
 	if code == codes.Error {
 		if stage, reason := buildkitTransportHint(description); stage != "" {
 			s.SetAttributes(attribute.String("buildkit.rpc.transport_stage", stage), attribute.String("buildkit.rpc.transport_reason", reason))
-			// While a worker is starting, the TLS handshake ends with EOF and
-			// the probe is retried. If the worker never gets ready,
-			// depot.connect_worker records the failure.
-			if s.readinessProbe && stage == "tls_handshake" && reason == "eof" {
+			// A starting worker can close before replying. The "eof" hint
+			// also covers unexpected EOF during a partial handshake.
+			if s.readinessProbe && description == `connection error: desc = "transport: authentication handshake failed: EOF"` {
 				return
 			}
 		}

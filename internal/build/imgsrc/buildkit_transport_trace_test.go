@@ -129,6 +129,7 @@ func (w *probedDepotWorker) ListWorkers(ctx context.Context, req *control.ListWo
 func TestDepotReadinessProbeTrace(t *testing.T) {
 	const handshake = `connection error: desc = "transport: authentication handshake failed: %s"`
 	eof := status.Error(codes.Unavailable, fmt.Sprintf(handshake, "EOF"))
+	unexpectedEOF := status.Error(codes.Unavailable, fmt.Sprintf(handshake, "unexpected EOF"))
 	reset := status.Error(codes.Unavailable, fmt.Sprintf(handshake, "read tcp private:443: read: connection reset by peer"))
 
 	for _, tc := range []struct {
@@ -142,6 +143,7 @@ func TestDepotReadinessProbeTrace(t *testing.T) {
 	}{
 		{"worker still starting", eof, 2, 3, otelcodes.Unset, "eof", otelcodes.Unset},
 		{"worker never starts", eof, depotTLSHandshakeEOFLimit, depotTLSHandshakeEOFLimit, otelcodes.Unset, "eof", otelcodes.Error},
+		{"interrupted handshake", unexpectedEOF, 1, 2, otelcodes.Error, "eof", otelcodes.Unset},
 		{"other handshake failure", reset, 1, 2, otelcodes.Error, "reset", otelcodes.Unset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
