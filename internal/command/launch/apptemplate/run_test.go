@@ -292,12 +292,15 @@ func TestLaunchPinsGalleryImagesOnly(t *testing.T) {
 	stopped := `--target "nope": use machine or sprite`
 
 	serveArchive(t, map[string]string{"example/" + TemplateFile: goodSpec, "example/" + ConfigFile: unpinned})
-	printed, err := launchToTarget(t, "example")
-	assert.EqualError(t, err, "image example/app:1.0 isn't pinned by digest (@sha256:…), and every image in a template from superfly/templates must be")
-	assert.NotContains(t, printed, "ready to launch")
+	for _, repo := range []string{"", "Superfly/Templates", "superfly/templates/"} {
+		t.Setenv("FLY_TEMPLATES_REPO", repo)
+		printed, err := launchToTarget(t, "example")
+		assert.EqualError(t, err, "image example/app:1.0 isn't pinned by digest (@sha256:…), and every image in a template from superfly/templates must be", repo)
+		assert.NotContains(t, printed, "ready to launch", repo)
+	}
 
 	t.Setenv("FLY_TEMPLATES_REPO", "someone/templates")
-	printed, err = launchToTarget(t, "example")
+	printed, err := launchToTarget(t, "example")
 	assert.EqualError(t, err, stopped)
 	assert.Contains(t, printed, warning)
 

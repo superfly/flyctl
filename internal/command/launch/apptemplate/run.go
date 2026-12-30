@@ -155,7 +155,8 @@ func Launch(ctx context.Context, ref string, checkBilling func(context.Context, 
 	if err != nil {
 		return err
 	}
-	if err := checkPins(t, IsID(ref) && strings.HasPrefix(sourceName(), defaultRepo+"@"), out); err != nil {
+	repo := strings.TrimSuffix(os.Getenv("FLY_TEMPLATES_REPO"), "/")
+	if err := checkPins(t, IsID(ref) && (repo == "" || strings.EqualFold(repo, defaultRepo)), out); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "%s: format 1, ready to launch\n", t.ID)
