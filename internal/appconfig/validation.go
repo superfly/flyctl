@@ -15,7 +15,6 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flag/validation"
-	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/state"
 )
 
@@ -119,10 +118,8 @@ func (c *Config) ValidateGroups(ctx context.Context, groups []string) (err error
 func (c *Config) validateBuildStrategies() (extraInfo string, err error) {
 	buildStrats := c.BuildStrategies()
 	if len(buildStrats) > 1 {
-		// TODO: validate that most users are not affected by this and/or fixing this, then make it fail validation
-		msg := fmt.Sprintf("%s more than one build configuration found: [%s]", aurora.Yellow("WARN"), strings.Join(buildStrats, ", "))
-		extraInfo += msg + "\n"
-		sentry.CaptureException(errors.New(msg))
+		// This is for the user to resolve in fly.toml, so it's not sent to Sentry.
+		extraInfo += fmt.Sprintf("%s more than one build configuration found: [%s]\n", aurora.Yellow("WARN"), strings.Join(buildStrats, ", "))
 	}
 
 	return

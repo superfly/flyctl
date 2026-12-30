@@ -39,16 +39,12 @@ func TestConfigValidateRedactsMalformedDockerfileURL(t *testing.T) {
 	err, output := cfg.Validate(context.Background())
 
 	require.NoError(t, err)
+	assert.Contains(t, output, "more than one build configuration found")
 	assert.Contains(t, output, `the "invalid URL" dockerfile`)
 	assert.NotContains(t, output, "user:pass@")
 	assert.NotContains(t, output, "token=secret")
 	assert.NotContains(t, output, "#fragment")
-	require.NotNil(t, captured)
-	require.NotEmpty(t, captured.Exception)
-	assert.Contains(t, captured.Exception[0].Value, "invalid URL")
-	assert.NotContains(t, captured.Exception[0].Value, "user:pass@")
-	assert.NotContains(t, captured.Exception[0].Value, "token=secret")
-	assert.NotContains(t, captured.Exception[0].Value, "#fragment")
+	assert.Nil(t, captured, "a warning the user resolves in fly.toml is not a Sentry event")
 }
 
 func _getValidationContext(t *testing.T) context.Context {
