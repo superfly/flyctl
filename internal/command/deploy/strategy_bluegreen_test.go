@@ -878,6 +878,33 @@ func TestRefreshBlueHostStatusStopsOnAbort(t *testing.T) {
 	require.EqualValues(t, 1, gets.Load())
 }
 
+func TestBlueGreenCleanupLookupFailure(t *testing.T) {
+	for _, lookupErr := range []error{
+		context.DeadlineExceeded,
+		&flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("service unavailable")},
+	} {
+		t.Run(lookupErr.Error(), func(t *testing.T) {
+			client := &mockFlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+				return nil, lookupErr
+			}}
+			bg := newStrategyWithImages(client, fly.MachineImageRef{Tag: "old"}, fly.MachineImageRef{Tag: "new"})
+			t.Cleanup(bg.ctrlcHook.Done)
+			bg.blueMachines[0].leasableMachine.Machine().Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] = safeToDestroyValue
+			for _, entry := range bg.blueMachines {
+				require.NoError(t, entry.leasableMachine.AcquireLease(t.Context(), time.Minute))
+			}
+
+			md := &machineDeployment{app: bg.app, io: bg.io, flapsClient: client, colorize: bg.colorize}
+			err := md.updateUsingBlueGreenStrategy(t.Context(), bg.blueMachines)
+			require.ErrorIs(t, err, lookupErr)
+			require.ErrorIs(t, err, ErrResumeCleanup)
+			require.False(t, flyerr.IsExpected(err))
+			require.Empty(t, client.destroyCalls)
+			require.Empty(t, client.launchInputs)
+		})
+	}
+}
+
 func TestDeployResumesPreviousCleanup(t *testing.T) {
 	const tag = fly.MachineConfigMetadataKeyFlyctlBGTag
 	for _, tc := range []struct {

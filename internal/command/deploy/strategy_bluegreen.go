@@ -1662,7 +1662,7 @@ func (bg *blueGreen) printBlueInspection(only map[string]error) {
 
 // Resume only a fully marked old image with a distinct surviving image. The
 // list response is only a hint; confirm current ownership while leases are held.
-// Missing or changed data leaves the normal preflight in charge.
+// Missing or changed metadata leaves the normal preflight in charge.
 func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 	var listedOldImage, listedSurvivingImage string
 	var listedOld, listedSurvivors int
@@ -1699,7 +1699,11 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 			return nil
 		}
 		m, err := bg.flaps.Get(ctx, bg.app.Name, entry.leasableMachine.Machine().ID)
-		if err != nil || m.ID != entry.leasableMachine.Machine().ID {
+		if err != nil {
+			// A failed lookup can't tell us which Machines are safe to remove.
+			return errors.Join(err, ErrResumeCleanup)
+		}
+		if m.ID != entry.leasableMachine.Machine().ID {
 			return nil
 		}
 		if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
