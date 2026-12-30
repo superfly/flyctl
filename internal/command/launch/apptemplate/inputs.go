@@ -73,6 +73,10 @@ func CollectInputs(ctx context.Context, t *Template, given map[string]string, as
 					fmt.Fprintf(out, "  %s: %v\n", in.Label, err)
 					continue
 				}
+				if !ok && value == "" {
+					return nil, prompt.NonInteractiveError(fmt.Sprintf("input %s (%s) is required: pass --input %s=value", in.Name, in.Label, in.Name))
+				}
+
 				return nil, fmt.Errorf("input %s (%s): %w", in.Name, in.Label, err)
 			}
 			if value != "" {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/prompt"
 )
 
 func TestFillApp(t *testing.T) {
@@ -141,7 +142,8 @@ func TestCollectInputsRefuses(t *testing.T) {
 		given map[string]string
 		want  string
 	}{
-		"required missing": {map[string]string{}, "ADMIN_EMAIL (Admin email): required"},
+		"required missing": {map[string]string{}, "input ADMIN_EMAIL (Admin email) is required: pass --input ADMIN_EMAIL=value"},
+		"required empty":   {map[string]string{"ADMIN_EMAIL": ""}, "ADMIN_EMAIL (Admin email): required"},
 		"not an email":     {map[string]string{"ADMIN_EMAIL": "me"}, "isn't an email address"},
 		"too long":         {map[string]string{"ADMIN_EMAIL": "me@example.com", "ADMIN_PASSWORD": string(make([]byte, 73))}, "73 bytes; use at most 72"},
 		"not an option":    {map[string]string{"ADMIN_EMAIL": "me@example.com", "PROVIDER": "https://x.example"}, "isn't one of"},
@@ -151,6 +153,7 @@ func TestCollectInputsRefuses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := CollectInputs(context.Background(), tmpl, tc.given, false, io.Discard)
 			assert.ErrorContains(t, err, tc.want)
+			assert.Equal(t, name == "required missing", prompt.IsNonInteractive(err))
 		})
 	}
 }
