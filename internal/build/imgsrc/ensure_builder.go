@@ -117,6 +117,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 				if waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 					err = flyerr.WithSuggestion(err, "Retry the deploy. If the builder is still incomplete and no other builds are running, use --recreate-builder to replace it and discard its cache.")
 				}
+				tracing.RecordError(ctx, span, err, "error waiting for shared builder")
 
 				return nil, nil, err
 			}
@@ -153,7 +154,10 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 
 		if validateBuilderErr != NoBuilderApp {
 			if p.preserveExisting {
-				return nil, nil, fmt.Errorf("Docker fallback would replace shared builder %s: %w", builderApp.Name, validateBuilderErr)
+				err := fmt.Errorf("Docker fallback would replace shared builder %s: %w", builderApp.Name, validateBuilderErr)
+				tracing.RecordError(ctx, span, err, "docker fallback can't replace shared builder")
+
+				return nil, nil, err
 			}
 			span.AddEvent(fmt.Sprintf("deleting existing invalid builder due to %s", validateBuilderErr))
 			flapsClient := flapsutil.ClientFromContext(ctx)
@@ -313,7 +317,8 @@ func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App
 	defer span.End()
 
 	if app == nil {
-		tracing.RecordError(ctx, span, NoBuilderApp, "no builder app")
+		// Not a failure: the org has no builder yet, and the caller creates one.
+		span.AddEvent("no builder app")
 
 		return nil, NoBuilderApp
 	}
@@ -334,9 +339,10 @@ func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App
 		return nil, err
 	}
 
+	span.SetAttributes(attribute.String("builder_machine_state", machine.State))
 	if machine.State != "started" {
-		tracing.RecordError(ctx, span, BuilderMachineNotStarted, "builder machine not started")
-
+		// Not a failure: builders stop when idle, and the caller decides what to
+		// do with this one. The state is recorded above.
 		return machine, BuilderMachineNotStarted
 	}
 

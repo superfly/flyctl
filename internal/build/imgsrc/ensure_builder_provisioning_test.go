@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
+	"go.opentelemetry.io/otel/codes"
 )
 
 func TestEnsureBuilderDuringProvisioning(t *testing.T) {
@@ -154,9 +155,11 @@ func TestEnsureBuilderStopsWaiting(t *testing.T) {
 				if scenario == "canceled" {
 					time.AfterFunc(time.Second, cancel)
 				}
+				recorder := recordBuilderSpans(t)
 				start := time.Now()
 				_, _, err := p.EnsureBuilder(ctx, "iad", false)
 				require.ErrorIs(t, err, ErrWaitingForBuilder)
+				require.Equal(t, codes.Error, builderSpan(t, recorder, "ensure_builder").Status().Code)
 				switch scenario {
 				case "canceled":
 					require.ErrorIs(t, err, context.Canceled)
