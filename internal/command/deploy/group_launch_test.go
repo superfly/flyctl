@@ -151,6 +151,29 @@ func TestRenewalClockDrift(t *testing.T) {
 	require.True(t, deadline.IsZero())
 }
 
+func TestCutoverAfterSleep(t *testing.T) {
+	start := leaseInstant{local: time.Now(), uptime: time.Minute}
+	// The client slept 9s before the host received the request. Only
+	// 2s passed on Go's monotonic clock, but the create took 11s.
+	wake := leaseInstant{local: start.local.Add(2 * time.Second), uptime: start.uptime + 11*time.Second}
+	require.Equal(t, 11*time.Second, wake.since(start))
+	host := time.Unix(100, 0)
+	clock := launchLeaseClock{sent: start, host: host.Add(10 * time.Second)}
+
+	// The renewal before DELETE reached the host promptly. Its timestamp
+	// gives a tighter bound than the request that spanned sleep.
+	clock.record(wake, host.Add(24*time.Second))
+	require.Equal(t, wake, clock.sent)
+	received := leaseInstant{local: wake.local.Add(2 * time.Second), uptime: wake.uptime + 2*time.Second}
+	deadline, verify := clock.deadline(wake, received, host.Add(24*time.Second))
+	require.False(t, verify)
+	require.Equal(t, 10*time.Second, deadline.Sub(received.local))
+
+	// A request delayed on its way to the host cannot improve that bound.
+	clock.record(received, host.Add(30*time.Second))
+	require.Equal(t, wake, clock.sent)
+}
+
 func TestSlowLaunchRenewal(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
 	for _, tc := range []struct {

@@ -41,6 +41,10 @@ func leaseReceived() leaseInstant {
 	return leaseInstant{local: time.Now(), uptime: leaseUptime()}
 }
 
+func (end leaseInstant) since(start leaseInstant) time.Duration {
+	return leaseAge(end.local.Sub(start.local), end.local.Round(0).Sub(start.local), start.uptime, end.uptime)
+}
+
 // Pair a host timestamp with the local start of the request that produced it.
 type launchLeaseClock struct {
 	sent    leaseInstant
@@ -77,7 +81,7 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 			m.clock = &launchLeaseClock{sent: started, host: host}
 			// The grant starts on the host before the launch response is sent.
 			// Renew a slow response before relying on its nonce for checks.
-			if time.Since(started.local) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
+			if leaseReceived().since(started) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
 				m.clock.initial = true
 				m.expiresAt, err = md.renewGroupLease(ctx, created, m.clock)
 				if err != nil {
@@ -376,14 +380,21 @@ func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine
 	if time.Until(expiresAt) <= time.Second {
 		return time.Time{}, fmt.Errorf("lease expired on Machine %s", m.ID)
 	}
-	if clock != nil && clock.initial && !clock.host.IsZero() {
-		// This deadline includes all retries. For cleanup and cutover, pair
-		// the host's grant time with the request that actually succeeded.
-		// A second read there could race our own background refresh.
-		*clock = launchLeaseClock{sent: sent, host: hostExpiry.Add(-DefaultLeaseTtl)}
+	if clock != nil && !clock.host.IsZero() {
+		clock.record(sent, hostExpiry)
 	}
 
 	return expiresAt, nil
+}
+
+// Pair the grant with the attempt that succeeded. A client can sleep
+// before the request reaches the host. Keep the tighter upper bound on
+// host time when another verified renewal is available before cutover.
+func (clock *launchLeaseClock) record(sent leaseInstant, expiry time.Time) {
+	granted := expiry.Add(-DefaultLeaseTtl)
+	if clock.initial || granted.Sub(clock.host) < sent.since(clock.sent) {
+		*clock = launchLeaseClock{sent: sent, host: granted}
+	}
 }
 
 // A wall-clock correction before or during renewal must not age a new grant.
@@ -399,17 +410,14 @@ func leaseAge(monotonic, wall, startUptime, endUptime time.Duration) time.Durati
 
 func (clock launchLeaseClock) deadline(renewing, received leaseInstant, expiry time.Time) (deadline time.Time, verify bool) {
 	now := received.local
-	elapsed := func(start leaseInstant) time.Duration {
-		return leaseAge(now.Sub(start.local), now.Round(0).Sub(start.local), start.uptime, received.uptime)
-	}
 	// A 201 renews the nonce for the requested TTL. Include retries and
 	// rounding down to whole seconds, but placement predates this grant.
-	left := DefaultLeaseTtl - time.Second - elapsed(renewing)
+	left := DefaultLeaseTtl - time.Second - received.since(renewing)
 	if clock.host.IsZero() {
 		return now.Add(min(left, expiry.Sub(now))), false
 	}
 	window := expiry.Sub(clock.host)
-	remaining := window - time.Second - elapsed(clock.sent)
+	remaining := window - time.Second - received.since(clock.sent)
 	// A small clock drift across a second boundary can make 59.996s
 	// look like 61s between host stamps. Compare whole seconds only
 	// when rejecting implausibly long grants, never for the deadline.
