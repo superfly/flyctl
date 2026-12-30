@@ -271,20 +271,27 @@ func waitForClient(ctx context.Context, dial func(context.Context) (*Client, err
 	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("waiting for agent client: %w", context.DeadlineExceeded))
 	defer cancel()
 
-	blocked := false
-	for ctx.Err() == nil {
+	var blocked, otherFailure bool
+	for {
 		pause.For(ctx, 50*time.Millisecond)
+		if ctx.Err() != nil {
+			break
+		}
 
 		c, err := dial(ctx)
 		if err == nil {
 			return c, nil
 		}
-		blocked = blocked || UnixSocketsBlocked(err)
+		if UnixSocketsBlocked(err) {
+			blocked = true
+		} else {
+			otherFailure = true
+		}
 	}
 
-	// This side can't dial whatever the agent does, and an agent started from
-	// here is under the same restriction.
-	if blocked {
+	// A sandbox explains the timeout only if every dial failed to create
+	// a socket. Keep mixed failures visible even if the last dial was blocked.
+	if blocked && !otherFailure {
 		return nil, flyerr.Expected(ctx.Err())
 	}
 

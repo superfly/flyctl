@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/superfly/flyctl/flyctl"
@@ -105,27 +106,51 @@ func TestStartFailureWithOverlongSocketPathIsExpected(t *testing.T) {
 // Where the system refuses to create unix sockets, the agent can't bind and
 // this side can't dial. Neither is a flyctl bug.
 func TestStartFailureWithUnixSocketsBlockedIsExpected(t *testing.T) {
+	blocked := dialError("socket", syscall.EPERM)
+	refused := dialError("connect", syscall.EPERM)
+	exhausted := dialError("socket", syscall.EMFILE)
 	for _, tc := range []struct {
-		name    string
-		dialErr error
-		want    bool
+		name         string
+		first, later error
+		want         bool
 	}{
-		{"socket creation refused", dialError("socket", syscall.EPERM), true},
-		{"connection to this path refused", dialError("connect", syscall.EPERM), false},
-		{"out of file descriptors", dialError("socket", syscall.EMFILE), false},
-		{"agent not running", ErrAgentNotRunning, false},
+		{"socket creation refused", blocked, blocked, true},
+		{"connection to this path refused", refused, refused, false},
+		{"out of file descriptors", exhausted, exhausted, false},
+		{"agent not running", ErrAgentNotRunning, ErrAgentNotRunning, false},
+		{"blocked then out of file descriptors", blocked, exhausted, false},
+		{"blocked then connection refused", blocked, dialError("connect", syscall.ECONNREFUSED), false},
+		{"path refused then blocked", refused, blocked, false},
+		{"recovers", blocked, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				next := tc.first
+				client, err := waitForClient(t.Context(), func(ctx context.Context) (*Client, error) {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					if next == nil {
+						return &Client{}, nil
+					}
+					err := next
+					next = tc.later
 
-			_, err := waitForClient(ctx, func(context.Context) (*Client, error) { return nil, tc.dialErr })
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("waitForClient() error = %v, want the deadline", err)
-			}
-			if got := flyerr.IsExpected(&startError{error: err}); got != tc.want {
-				t.Fatalf("expected = %v, want %v", got, tc.want)
-			}
+					return nil, err
+				})
+				if tc.later == nil {
+					if err != nil || client == nil {
+						t.Fatalf("expected a successful retry, got %v", err)
+					}
+					return
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("waitForClient() error = %v, want the deadline", err)
+				}
+				if got := flyerr.IsExpected(&startError{error: err}); got != tc.want {
+					t.Fatalf("expected = %v, want %v", got, tc.want)
+				}
+			})
 		})
 	}
 }
