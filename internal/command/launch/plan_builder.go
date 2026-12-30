@@ -330,8 +330,8 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		if port := flag.GetInt(ctx, "internal-port"); port > 0 {
 			lp.HttpServicePort = port
 			lp.HttpServicePortSetByScanner = false
-		} else if !copiedConfig {
-			m.Dockerfile.ScannedPort = srcInfo.Port
+		} else if lp.HttpServicePortSetByScanner {
+			m.Dockerfile.ScannedPort = lp.HttpServicePort
 		}
 		if volumes := flag.GetStringSlice(ctx, "volume"); len(volumes) > 0 {
 			m.Dockerfile.Volume = volumes[0]
@@ -557,7 +557,8 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 			changed := flag.GetString(ctx, "build-target") != d.Target
 			rescanPort = changed && d.ScannedPort != 0 && d.ScannedPort == m.Plan.HttpServicePort && !flag.IsSpecified(ctx, "internal-port")
 			if rescanPort {
-				existingPort = 0
+				// Use the same fallback as a direct launch of the new target.
+				existingPort = appConfig.InternalPort()
 			}
 		}
 		srcInfo, appConfig.Build, err = determineSourceInfoWithPort(ctx, appConfig, copiedConfig, workingDir, existingPort)

@@ -1001,6 +1001,7 @@ func TestLaunchDockerfileManifest(t *testing.T) {
 	const dockerfile = "FROM alpine AS web\nexpose 3000\nVOLUME /var/lib/my-data\n"
 	const worker = "FROM alpine AS worker\nEXPOSE 9000\nVOLUME /worker\n"
 	data := []appconfig.Mount{{Source: "my_data", Destination: "/var/lib/my-data"}}
+	custom := []appconfig.Mount{{Source: "custom", Destination: "/data", InitialSize: "10gb"}}
 	for _, tc := range []struct {
 		name, config, extra string
 		save, resume        []string
@@ -1012,7 +1013,10 @@ func TestLaunchDockerfileManifest(t *testing.T) {
 		{"saved target", "", worker, []string{"--dockerfile", "Dockerfile", "--build-target", "web"}, nil, "web", 3000, data},
 		{"new target", "", worker, nil, []string{"--build-target", "web"}, "web", 3000, data},
 		{"overrides", "", worker, []string{"--internal-port", "5555", "--volume", "custom:/data"}, nil, "", 5555, []appconfig.Mount{{Source: "custom", Destination: "/data"}}},
-		{"copied", copied, "", nil, nil, "", 4000, []appconfig.Mount{{Source: "custom", Destination: "/data", InitialSize: "10gb"}}},
+		{"copied", copied, "", nil, nil, "", 4000, custom},
+		{"copied to EXPOSE", copied, worker, []string{"--build-target", "web"}, []string{"--build-target", "worker"}, "worker", 9000, custom},
+		{"restore copied port", copied, worker, []string{"--build-target", "worker"}, []string{"--build-target", "web"}, "web", 4000, custom},
+		{"keep explicit port", copied, worker, []string{"--internal-port", "5555"}, []string{"--build-target", "web"}, "web", 5555, custom},
 		{"copied without mounts", service + "[deploy]\nstrategy='canary'\n", "", nil, nil, "", 4000, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
