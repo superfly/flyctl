@@ -817,6 +817,11 @@ func captureError(ctx context.Context, err error, feature, orgSlug, appName stri
 		return
 	}
 	terminal.Debugf("error: %v\n", err)
+	// A caller with a fallback marks its own time limit as expected. Failures
+	// the agent reports are plain text, so they never match DeadlineExceeded.
+	if errors.Is(err, context.DeadlineExceeded) && flyerr.IsExpected(context.Cause(ctx)) {
+		return
+	}
 	sentry.CaptureException(err,
 		sentry.WithTraceID(ctx),
 		sentry.WithTag("feature", feature),

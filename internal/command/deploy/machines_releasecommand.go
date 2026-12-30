@@ -109,7 +109,8 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		return nil
 	})
 	eg.Go(func() error {
-		ctx, cancel := context.WithTimeoutCause(ctx, natsConnectTimeout, fmt.Errorf("connecting release command log stream: %w", context.DeadlineExceeded))
+		// Running out of time is expected: polling takes over below.
+		ctx, cancel := context.WithTimeoutCause(ctx, natsConnectTimeout, flyerr.Expected(fmt.Errorf("connecting release command log stream: %w", context.DeadlineExceeded)))
 		defer cancel()
 
 		stream, err = logs.NewNatsStream(ctx, md.apiClient, md.flapsClient, logOpts)

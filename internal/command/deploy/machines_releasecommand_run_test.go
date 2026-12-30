@@ -44,6 +44,44 @@ func TestReleaseExitFromRequest(t *testing.T) {
 	require.Error(t, err)
 }
 
+// slowAppClient holds GetApp, the first step of connecting the log stream,
+// until the caller gives up.
+type slowAppClient struct {
+	*mockFlapsClient
+	cause error
+}
+
+func (c *slowAppClient) GetApp(ctx context.Context, _ string) (*flaps.App, error) {
+	<-ctx.Done()
+	c.cause = context.Cause(ctx)
+
+	return nil, ctx.Err()
+}
+
+func TestReleaseCommandLogStreamTimeoutIsExpected(t *testing.T) {
+	previous := natsConnectTimeout
+	natsConnectTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { natsConnectTimeout = previous })
+
+	// Stop at the launch: only the log stream's time limit matters here.
+	client := &slowAppClient{mockFlapsClient: &mockFlapsClient{breakLaunch: true}}
+	ios, _, _, _ := iostreams.Test()
+	ctx := config.NewContext(iostreams.NewContext(t.Context(), ios), &config.Config{})
+	ctx = appconfig.WithName(ctx, "test-app")
+	md := machineDeployment{
+		app:         &flaps.App{Name: "test-app"},
+		appConfig:   &appconfig.Config{AppName: "test-app", Deploy: &appconfig.Deploy{ReleaseCommand: "true"}},
+		apiClient:   &mock.Client{},
+		flapsClient: client, io: ios, colorize: ios.ColorScheme(), img: "registry.example.invalid/test-app:fixture",
+		machineSet:            machine.NewMachineSet(client, ios, "test-app", nil, false),
+		releaseCommandMachine: machine.NewMachineSet(client, ios, "test-app", nil, false),
+	}
+
+	require.Error(t, md.runReleaseCommand(ctx, "release"))
+	require.ErrorIs(t, client.cause, context.DeadlineExceeded)
+	require.True(t, flyerr.IsExpected(client.cause))
+}
+
 func TestRunReleaseCommandStartTimeout(t *testing.T) {
 	const (
 		machineID = "release-fixture"
