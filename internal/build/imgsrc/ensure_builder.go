@@ -117,7 +117,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 				if waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 					err = flyerr.WithSuggestion(err, "Retry the deploy. If the builder is still incomplete and no other builds are running, use --recreate-builder to replace it and discard its cache.")
 				}
-				tracing.RecordError(ctx, span, err, "error waiting for shared builder")
+				tracing.RecordError(waitCtx, span, err, "error waiting for shared builder")
 
 				return nil, nil, err
 			}
