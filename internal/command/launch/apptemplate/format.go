@@ -113,9 +113,10 @@ type MachineTarget struct {
 }
 
 type SpriteTarget struct {
-	Why      string
-	Setup    string
-	AutoIdle bool
+	Why             string
+	Setup           string
+	AutoIdle        bool
+	RequireSprites2 bool
 }
 
 // Problems lists every way a folder breaks the format, each as "file: where: reason".
@@ -151,9 +152,10 @@ type spec struct {
 		Recommended string         `toml:"recommended"`
 		Machine     *MachineTarget `toml:"machine"`
 		Sprite      *struct {
-			Why      string `toml:"why"`
-			Setup    string `toml:"setup"`
-			AutoIdle *bool  `toml:"auto_idle"`
+			Why             string `toml:"why"`
+			Setup           string `toml:"setup"`
+			AutoIdle        *bool  `toml:"auto_idle"`
+			RequireSprites2 bool   `toml:"require_sprites_2"`
 		} `toml:"sprite"`
 	} `toml:"targets"`
 }
@@ -417,7 +419,7 @@ func (t *Template) parseTargets(c *checker, s *spec) {
 	}
 
 	if raw := s.Targets.Sprite; raw != nil {
-		sprite := &SpriteTarget{Why: raw.Why, Setup: raw.Setup, AutoIdle: raw.AutoIdle == nil || *raw.AutoIdle}
+		sprite := &SpriteTarget{Why: raw.Why, Setup: raw.Setup, AutoIdle: raw.AutoIdle == nil || *raw.AutoIdle, RequireSprites2: raw.RequireSprites2}
 		if sprite.Why == "" {
 			c.add("targets.sprite", "why is required")
 		}

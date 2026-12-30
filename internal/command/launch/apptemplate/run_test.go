@@ -227,6 +227,23 @@ func TestSpriteLaunchRefusesAnExistingSprite(t *testing.T) {
 	assert.NoFileExists(t, recordFile(root))
 }
 
+func TestSpriteLaunchRequiresSprites2WhenTheTemplateSaysSo(t *testing.T) {
+	root := t.TempDir()
+	_, _, err := fakeLaunch(t, root, "sprite", "")
+	require.NoError(t, err)
+	args, err := os.ReadFile(filepath.Join(root, "args"))
+	require.NoError(t, err)
+	assert.Contains(t, string(args), "sprites create example-abcd -o acme --skip-console\n")
+
+	root = t.TempDir()
+	spec := spriteSpec(keySpec()) + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\nrequire_sprites_2 = true\n"
+	_, _, err = fakeLaunchSpec(t, root, "sprite", "", spec, noBillingCheck)
+	require.NoError(t, err)
+	args, err = os.ReadFile(filepath.Join(root, "args"))
+	require.NoError(t, err)
+	assert.Contains(t, string(args), "sprites create example-abcd -o acme --skip-console --require-sprites-2\n")
+}
+
 func TestFailedSpriteCreateLeavesNoRecord(t *testing.T) {
 	root := t.TempDir()
 	printed, _, err := fakeLaunch(t, root, "sprite", "sprites create")

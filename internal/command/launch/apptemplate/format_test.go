@@ -335,10 +335,21 @@ func TestLoadSpriteOnlyNeedsNoConfig(t *testing.T) {
 	assert.Nil(t, tmpl.Targets.Machine)
 	assert.True(t, tmpl.Targets.Sprite.AutoIdle)
 
+	assert.False(t, tmpl.Targets.Sprite.RequireSprites2)
+
 	files[TemplateFile] = spec + "auto_idle = false\n"
 	tmpl, err = Load(writeTemplate(t, "example", files))
 	require.NoError(t, err)
 	assert.False(t, tmpl.Targets.Sprite.AutoIdle)
+
+	files[TemplateFile] = spec + "require_sprites_2 = true\n"
+	tmpl, err = Load(writeTemplate(t, "example", files))
+	require.NoError(t, err)
+	assert.True(t, tmpl.Targets.Sprite.RequireSprites2)
+
+	files[TemplateFile] = spec + "require_sprites_2 = \"yes\"\n"
+	_, err = Load(writeTemplate(t, "example", files))
+	assert.ErrorContains(t, err, "require_sprites_2: cannot decode TOML string into bool")
 
 	files[TemplateFile] = strings.Replace(spec, `recommended = "sprite"`, "recommended = \"sprite\"\n\n[targets.machine]\nwhy = \"It stays on.\"", 1)
 	_, err = Load(writeTemplate(t, "example", files))

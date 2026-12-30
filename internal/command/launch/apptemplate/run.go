@@ -590,6 +590,9 @@ func (l *launch) sprite(ctx context.Context) error {
 	if !t.Targets.Sprite.AutoIdle {
 		args = append(args, "--no-auto-idle")
 	}
+	if t.Targets.Sprite.RequireSprites2 {
+		args = append(args, "--require-sprites-2")
+	}
 	if err := r.run(ctx, args...); err != nil {
 		return err
 	}

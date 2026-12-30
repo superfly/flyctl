@@ -214,10 +214,14 @@ func fakeLaunch(t *testing.T, root, target, failOn string) (printed, input strin
 	t.Helper()
 	spec := keySpec()
 	if target == "sprite" {
-		spec = strings.Replace(spec, "[[steps]]\ntitle = \"Copy your token\"\ncopy = \"${secrets.TOKEN}\"\n\n[[steps]]\ntitle = \"Read your signing key\"\ncopy = \"${secrets.PEM}\"\n\n", "", 1)
+		spec = spriteSpec(spec)
 	}
 
 	return fakeLaunchSpec(t, root, target, failOn, spec, noBillingCheck)
+}
+
+func spriteSpec(spec string) string {
+	return strings.Replace(spec, "[[steps]]\ntitle = \"Copy your token\"\ncopy = \"${secrets.TOKEN}\"\n\n[[steps]]\ntitle = \"Read your signing key\"\ncopy = \"${secrets.PEM}\"\n\n", "", 1)
 }
 
 func fakeLaunchSpec(t *testing.T, root, target, failOn, spec string, checkBilling func(context.Context, *uiex.Organization, bool) error) (printed, input string, err error) {
@@ -263,8 +267,12 @@ exit 0
 	t.Setenv("TMPDIR", filepath.Join(root, "tmp"))
 	t.Setenv("LOG_LEVEL", "debug")
 
+	sprite := "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n"
+	if strings.Contains(spec, "[targets.sprite]") {
+		sprite = ""
+	}
 	dir := writeTemplate(t, "example", map[string]string{
-		TemplateFile:      spec + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n",
+		TemplateFile:      spec + sprite,
 		"sprite/setup.sh": "#!/bin/sh\necho ready\n",
 	})
 	flags := pflag.NewFlagSet("launch", pflag.ContinueOnError)
