@@ -276,6 +276,36 @@ func TestLoadRefuses(t *testing.T) {
 	}
 }
 
+func TestLoadErrorText(t *testing.T) {
+	noSteps := goodSpec[:strings.Index(goodSpec, "[[steps]]")] + goodSpec[strings.Index(goodSpec, "[targets]"):]
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"syntax error", map[string]string{TemplateFile: strings.Replace(goodSpec, `name = "Example"`, "name = Example", 1)}, "fly-template.toml: row 3 column 8: unexpected character"},
+		{"steps not tables", map[string]string{TemplateFile: strings.Replace(noSteps, `postgres = "dev-256"`, "postgres = \"dev-256\"\nsteps = \"x\"", 1)}, "fly-template.toml: row 11 column 9: steps: wrong type: string"},
+		{"app in fly.toml as a number", map[string]string{ConfigFile: "app = 5\n" + goodConfig}, "fly.toml: row 1 column 7: app: cannot decode TOML integer into string"},
+		{"fly.toml that doesn't parse", map[string]string{ConfigFile: "[build\n"}, "fly.toml: row 1 column"},
+		{"newer format with a changed field", map[string]string{TemplateFile: strings.Replace(strings.Replace(goodSpec, "format = 1", "format = 2", 1), `postgres = "dev-256"`, "postgres = \"dev-256\"\nha = \"yes\"", 1)}, "fly-template.toml: format = 2 is newer than this flyctl knows (1)"},
+		{"key in capitals", map[string]string{TemplateFile: strings.Replace(goodSpec, `name = "Example"`, `Name = "Example"`, 1)}, "unknown key Name: keys are lowercase"},
+		{"second spelling of a key", map[string]string{TemplateFile: strings.Replace(goodSpec, `name = "Example"`, "name = \"Example\"\nName = \"Other\"", 1)}, "unknown key Name: keys are lowercase"},
+		{"second spelling of a table", map[string]string{TemplateFile: strings.Replace(goodSpec, "[env]", "[Secrets]\nOTHER = \"x\"\n\n[env]", 1)}, "unknown key Secrets: keys are lowercase"},
+		{"input name not an env name", map[string]string{TemplateFile: strings.Replace(goodSpec, "[inputs.ADMIN_EMAIL]", "[inputs.1ABC]", 1)}, "[inputs.1ABC]: the name must be letters, digits and underscores"},
+		{"input link without link_text", map[string]string{TemplateFile: strings.Replace(goodSpec, `label = "Admin email"`, "label = \"Admin email\"\nlink = \"https://example.com\"", 1)}, "[inputs.ADMIN_EMAIL]: link and link_text go together"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeTemplate(t, "example", tc.files))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			for _, leak := range []string{"apptemplate", "struct", ": :"} {
+				assert.NotContains(t, err.Error(), leak)
+			}
+		})
+	}
+}
+
 func TestLoadAllowsFilesItNeeds(t *testing.T) {
 	spec := goodSpec + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n"
 	config := "machine_config = \"containers.json\"\n" + goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"app.conf\"\n"

@@ -129,7 +129,6 @@ var (
 	idPattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	inputHeader = regexp.MustCompile(`(?m)^[ \t]*\[[ \t]*inputs\.([A-Za-z0-9_]+)[ \t]*\]`)
-	goField     = regexp.MustCompile(`struct field \S+ of type `)
 
 	inputTypes = []string{"text", "email", "password", "select"}
 )
@@ -199,21 +198,26 @@ func Load(dir string) (*Template, error) {
 		c.add("", "the folder's name %q isn't a template ID: lowercase letters, digits and hyphens", t.ID)
 	}
 
+	var raw map[string]any
+	if err := toml.Unmarshal(text, &raw); err != nil {
+		return nil, fmt.Errorf("%s: %s", TemplateFile, decodeReason(err))
+	}
+	if n, _ := raw["format"].(int64); n > 1 {
+		return nil, fmt.Errorf("%s: format = %d is newer than this flyctl knows (1)", TemplateFile, n)
+	}
+	checkCase(c, "", raw)
+
 	var s spec
 	err = toml.NewDecoder(bytes.NewReader(text)).DisallowUnknownFields().Decode(&s)
 	var strict *toml.StrictMissingError
-	var derr *toml.DecodeError
 	switch {
 	case errors.As(err, &strict):
 		for _, e := range strict.Errors {
 			row, col := e.Position()
 			c.add("", "row %d column %d: unknown key %s", row, col, strings.Join(e.Key(), "."))
 		}
-	case errors.As(err, &derr):
-		row, col := derr.Position()
-		return nil, fmt.Errorf("%s: row %d column %d: %s: %s", TemplateFile, row, col, strings.Join(derr.Key(), "."), goField.ReplaceAllString(strings.TrimPrefix(derr.Error(), "toml: "), ""))
 	case err != nil:
-		return nil, fmt.Errorf("%s: %w", TemplateFile, err)
+		return nil, fmt.Errorf("%s: %s", TemplateFile, decodeReason(err))
 	}
 
 	t.parseSpec(c, &s, string(text))
@@ -227,11 +231,47 @@ func Load(dir string) (*Template, error) {
 	return t, nil
 }
 
+func decodeReason(err error) string {
+	var derr *toml.DecodeError
+	if !errors.As(err, &derr) {
+		return err.Error()
+	}
+	row, col := derr.Position()
+	where := fmt.Sprintf("row %d column %d: ", row, col)
+	if key := derr.Key(); len(key) > 0 {
+		where += strings.Join(key, ".") + ": "
+	}
+	reason := strings.TrimPrefix(derr.Error(), "toml: ")
+	if got, want, ok := strings.Cut(reason, " into "); ok {
+		want = want[strings.LastIndex(want, " ")+1:]
+		reason = got + " into " + want
+		if strings.ContainsAny(want, ".[}") {
+			reason = "wrong type:" + strings.TrimPrefix(got, "cannot decode TOML")
+		}
+	}
+
+	return where + reason
+}
+
+func checkCase(c *checker, path string, v any) {
+	switch v := v.(type) {
+	case []any:
+		for _, e := range v {
+			checkCase(c, path, e)
+		}
+	case map[string]any:
+		named := slices.Contains([]string{"secrets.", "secret_files.", "env.", "inputs."}, path)
+		for _, key := range sortedKeys(v) {
+			if !named && key != strings.ToLower(key) {
+				c.add("", "unknown key %s%s: keys are lowercase", path, key)
+			}
+			checkCase(c, path+key+".", v[key])
+		}
+	}
+}
+
 func (t *Template) parseSpec(c *checker, s *spec, text string) {
-	switch {
-	case s.Format > 1:
-		c.add("format", "format = %d is newer than this flyctl knows (1)", s.Format)
-	case s.Format != 1:
+	if s.Format != 1 {
 		c.add("format", "required: format = 1")
 	}
 	if t.Name = s.Name; strings.TrimSpace(t.Name) == "" {
@@ -434,7 +474,7 @@ func (t *Template) checkConfig(c *checker) {
 		} `toml:"files"`
 	}
 	if err := toml.Unmarshal(text, &cfg); err != nil {
-		fc.add("", "%v", err)
+		fc.add("", "%s", decodeReason(err))
 		return
 	}
 
