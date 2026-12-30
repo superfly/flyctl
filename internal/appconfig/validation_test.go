@@ -76,6 +76,28 @@ func TestValidateMachineConversionReportsGuestError(t *testing.T) {
 	require.Contains(t, extra, "not-a-size")
 }
 
+func TestValidateMountProcesses(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Processes = map[string]string{"worker": "run", "web": "serve"}
+	cfg.Mounts = []Mount{{Source: "data", Destination: "/data", Processes: []string{"workre"}}}
+
+	for _, groups := range [][]string{nil, {"worker"}} {
+		err, info := cfg.ValidateGroups(t.Context(), groups)
+		require.Error(t, err)
+		require.Contains(t, info, "workre")
+		require.Contains(t, info, "data")
+
+		err, info = cfg.WithoutLocalSources().ValidateGroups(t.Context(), groups)
+		require.NoError(t, err, info)
+	}
+
+	for _, processes := range [][]string{nil, {""}, {"web", "worker"}} {
+		cfg.Mounts[0].Processes = processes
+		err, info := cfg.Validate(t.Context())
+		require.NoError(t, err, info)
+	}
+}
+
 func TestConfig_ValidateGroups(t *testing.T) {
 	cfg, err := LoadConfig("./testdata/validate-groups.toml")
 	require.NoError(t, err)

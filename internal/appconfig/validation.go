@@ -35,6 +35,7 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 		c.validateChecksSection,
 		c.validateServicesSection,
 		c.validateProcessesSection,
+		c.validateMountProcesses,
 		func() (string, error) { return c.validateMachineConversion(ctx) },
 		c.validateComputeMemory,
 		c.validateConsoleCommand,
@@ -86,7 +87,7 @@ func (c Config) WithoutLocalSources() *Config {
 	}
 	// Machines keep their existing mount paths. Still validate the other
 	// settings even if a failed deploy stored a mount without a destination.
-	c.skipMountDestinationCheck = true
+	c.reuseMachineMounts = true
 
 	return &c
 }
@@ -94,6 +95,11 @@ func (c Config) WithoutLocalSources() *Config {
 func (c *Config) ValidateGroups(ctx context.Context, groups []string) (err error, extraInfo string) {
 	if len(groups) == 0 {
 		return c.Validate(ctx)
+	}
+	// Flatten drops mounts for unknown groups. A typo would look like
+	// an intentional volume removal to a deploy using --yes.
+	if info, err := c.validateMountProcesses(); err != nil {
+		return err, info
 	}
 	var config *Config
 	for _, group := range groups {
@@ -262,6 +268,25 @@ func validateSingleServiceCheckDuration(d *fly.Duration, zeroOK bool, proto, des
 	return
 }
 
+func (c *Config) validateMountProcesses() (extraInfo string, err error) {
+	if c.reuseMachineMounts || c.flattened {
+		return
+	}
+
+	groups := c.ProcessNames()
+	for _, mount := range c.Mounts {
+		for _, group := range mount.Processes {
+			// An empty name selects the default process group.
+			if group != "" && !slices.Contains(groups, group) {
+				extraInfo += fmt.Sprintf("mount %q references unknown process group %q\n", mount.Source, group)
+				err = ErrInvalidApplicationConfig
+			}
+		}
+	}
+
+	return
+}
+
 func (c *Config) validateProcessesSection() (extraInfo string, err error) {
 	for processName, cmdStr := range c.Processes {
 		if cmdStr == "" {
@@ -357,7 +382,7 @@ func (c *Config) validateMounts() (extraInfo string, err error) {
 	for _, m := range c.Mounts {
 		// The Machines API rejects this too, but only once a deploy creates or
 		// updates a Machine, and it calls the field "path".
-		if m.Destination == "" && !c.skipMountDestinationCheck {
+		if m.Destination == "" && !c.reuseMachineMounts {
 			extraInfo += fmt.Sprintf("mount '%s' has no destination; set it to the path to mount the volume at, such as destination = \"/data\"\n", m.Source)
 			err = ErrInvalidApplicationConfig
 		}
