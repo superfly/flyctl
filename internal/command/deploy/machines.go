@@ -884,6 +884,10 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 			}
 
 		case false:
+			// --update-only leaves groups without Machines empty.
+			if md.updateOnly {
+				continue
+			}
 			// Check if there are unattached volumes for new groups with mounts
 			for _, m := range groupConfig.Mounts {
 				region := md.appConfig.PrimaryRegion

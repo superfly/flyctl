@@ -901,6 +901,14 @@ func TestValidateVolumeConfigReservesSharedVolumesAcrossExistingAndNewGroups(t *
 
 	md.availableVolumeCounts["shared_data"]["qmx"] = 2
 	require.NoError(t, md.validateVolumeConfig(context.Background()))
+
+	// An update-only deploy skips beta but still needs a volume for alpha.
+	md.updateOnly = true
+	md.availableVolumeCounts["shared_data"]["qmx"] = 1
+	require.NoError(t, md.validateVolumeConfig(t.Context()))
+
+	md.availableVolumeCounts["shared_data"]["qmx"] = 0
+	require.ErrorContains(t, md.validateVolumeConfig(t.Context()), "Process group 'alpha' needs volumes")
 }
 
 func TestSetVolumesOnlyCountsResolvableVolumes(t *testing.T) {
