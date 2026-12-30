@@ -4,6 +4,8 @@
 package apptemplate
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,39 +55,51 @@ type Pair struct {
 }
 
 type Postgres struct {
-	Plan       string
-	Extensions []string
+	Plan       string   `toml:"plan"`
+	Extensions []string `toml:"extensions"`
+}
+
+// UnmarshalText reads postgres = "plan", the short form of the table.
+func (p *Postgres) UnmarshalText(plan []byte) error {
+	p.Plan = string(plan)
+	return nil
 }
 
 type Redis struct {
-	Plan     string
-	Eviction bool
+	Plan     string `toml:"plan"`
+	Eviction bool   `toml:"eviction"`
+}
+
+// UnmarshalText reads redis = "plan", the short form of the table.
+func (r *Redis) UnmarshalText(plan []byte) error {
+	r.Plan = string(plan)
+	return nil
 }
 
 type Input struct {
-	Name     string
-	Label    string
-	Type     string
-	Required bool
-	Default  string
-	Options  []Option
-	MaxBytes int
-	Help     string
-	Link     string
-	LinkText string
+	Name     string   `toml:"-"`
+	Label    string   `toml:"label"`
+	Type     string   `toml:"type"`
+	Required bool     `toml:"required"`
+	Default  string   `toml:"default"`
+	Options  []Option `toml:"options"`
+	MaxBytes int      `toml:"max_bytes"`
+	Help     string   `toml:"help"`
+	Link     string   `toml:"link"`
+	LinkText string   `toml:"link_text"`
 }
 
 type Option struct {
-	Label string
-	Value string
+	Label string `toml:"label"`
+	Value string `toml:"value"`
 }
 
 type Step struct {
-	Title    string
-	Text     string
-	Copy     string
-	Link     string
-	LinkText string
+	Title    string `toml:"title"`
+	Text     string `toml:"text"`
+	Copy     string `toml:"copy"`
+	Link     string `toml:"link"`
+	LinkText string `toml:"link_text"`
 }
 
 type Targets struct {
@@ -95,7 +109,7 @@ type Targets struct {
 }
 
 type MachineTarget struct {
-	Why string
+	Why string `toml:"why"`
 }
 
 type SpriteTarget struct {
@@ -115,13 +129,35 @@ var (
 	idPattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	inputHeader = regexp.MustCompile(`(?m)^[ \t]*\[[ \t]*inputs\.([A-Za-z0-9_]+)[ \t]*\]`)
+	goField     = regexp.MustCompile(`struct field \S+ of type `)
 
-	topFields    = []string{"format", "name", "summary", "category", "logo", "website", "source", "ha", "postgres", "redis", "storage", "ipv4", "secrets", "secret_files", "env", "inputs", "steps", "targets"}
-	inputFields  = []string{"label", "type", "required", "default", "options", "max_bytes", "help", "link", "link_text"}
-	stepFields   = []string{"title", "text", "copy", "link", "link_text"}
-	inputTypes   = []string{"text", "email", "password", "select"}
-	targetFields = []string{"recommended", "machine", "sprite"}
+	inputTypes = []string{"text", "email", "password", "select"}
 )
+
+type spec struct {
+	Format                                   int    `toml:"format"`
+	Name                                     string `toml:"name"`
+	Summary, Category, Logo, Website, Source string
+	HA                                       bool              `toml:"ha"`
+	Postgres                                 *Postgres         `toml:"postgres"`
+	Redis                                    *Redis            `toml:"redis"`
+	Storage                                  string            `toml:"storage"`
+	IPv4                                     string            `toml:"ipv4"`
+	Secrets                                  map[string]string `toml:"secrets"`
+	SecretFiles                              map[string]string `toml:"secret_files"`
+	Env                                      map[string]string `toml:"env"`
+	Inputs                                   map[string]Input  `toml:"inputs"`
+	Steps                                    []Step            `toml:"steps"`
+	Targets                                  *struct {
+		Recommended string         `toml:"recommended"`
+		Machine     *MachineTarget `toml:"machine"`
+		Sprite      *struct {
+			Why      string `toml:"why"`
+			Setup    string `toml:"setup"`
+			AutoIdle *bool  `toml:"auto_idle"`
+		} `toml:"sprite"`
+	} `toml:"targets"`
+}
 
 // PostgresPlans are the plan keys that fly mpg create takes. Load checks a
 // template's plan against them before anything is created.
@@ -163,18 +199,24 @@ func Load(dir string) (*Template, error) {
 		c.add("", "the folder's name %q isn't a template ID: lowercase letters, digits and hyphens", t.ID)
 	}
 
-	spec := map[string]any{}
-	if err := toml.Unmarshal(text, &spec); err != nil {
-		var derr *toml.DecodeError
-		if errors.As(err, &derr) {
-			row, col := derr.Position()
-			return nil, fmt.Errorf("%s: row %d column %d: %s", TemplateFile, row, col, derr.Error())
+	var s spec
+	err = toml.NewDecoder(bytes.NewReader(text)).DisallowUnknownFields().Decode(&s)
+	var strict *toml.StrictMissingError
+	var derr *toml.DecodeError
+	switch {
+	case errors.As(err, &strict):
+		for _, e := range strict.Errors {
+			row, col := e.Position()
+			c.add("", "row %d column %d: unknown key %s", row, col, strings.Join(e.Key(), "."))
 		}
-
+	case errors.As(err, &derr):
+		row, col := derr.Position()
+		return nil, fmt.Errorf("%s: row %d column %d: %s: %s", TemplateFile, row, col, strings.Join(derr.Key(), "."), goField.ReplaceAllString(strings.TrimPrefix(derr.Error(), "toml: "), ""))
+	case err != nil:
 		return nil, fmt.Errorf("%s: %w", TemplateFile, err)
 	}
 
-	t.parseSpec(c, spec, string(text))
+	t.parseSpec(c, &s, string(text))
 	t.checkConfig(c)
 	t.checkFiles(c)
 
@@ -185,183 +227,95 @@ func Load(dir string) (*Template, error) {
 	return t, nil
 }
 
-func (t *Template) parseSpec(c *checker, spec map[string]any, text string) {
-	for _, key := range sortedKeys(spec) {
-		if !slices.Contains(topFields, key) {
-			c.add(key, "unknown field")
-		}
+func (t *Template) parseSpec(c *checker, s *spec, text string) {
+	switch {
+	case s.Format > 1:
+		c.add("format", "format = %d is newer than this flyctl knows (1)", s.Format)
+	case s.Format != 1:
+		c.add("format", "required: format = 1")
 	}
-
-	switch format, ok := spec["format"].(int64); {
-	case !ok:
-		c.add("format", "required, as an integer")
-	case format > 1:
-		c.add("format", "format = %d is newer than this flyctl knows (1)", format)
-	case format != 1:
-		c.add("format", "must be 1")
+	if t.Name = s.Name; strings.TrimSpace(t.Name) == "" {
+		c.add("name", "required")
 	}
-
-	t.Name = requiredString(c, spec, "name")
-
-	if v, ok := spec["ha"]; ok {
-		ha, isBool := v.(bool)
-		if !isBool {
-			c.add("ha", "must be true or false")
-		}
-		t.HA = ha
+	t.HA = s.HA
+	t.parseServices(c, s)
+	if t.IPv4 = cmp.Or(s.IPv4, "shared"); t.IPv4 != "shared" && t.IPv4 != "dedicated" {
+		c.add("ipv4", "must be \"shared\" or \"dedicated\"")
 	}
+	t.Secrets = pairs(c, "secrets", s.Secrets)
+	t.SecretFiles = pairs(c, "secret_files", s.SecretFiles)
+	t.Env = pairs(c, "env", s.Env)
+	t.parseInputs(c, s.Inputs, text)
+	t.Steps = s.Steps
+	t.parseTargets(c, s)
 
-	t.parseServices(c, spec)
-
-	t.IPv4 = "shared"
-	if v, ok := spec["ipv4"]; ok {
-		ipv4, _ := v.(string)
-		if ipv4 != "shared" && ipv4 != "dedicated" {
-			c.add("ipv4", "must be \"shared\" or \"dedicated\"")
-		}
-		t.IPv4 = ipv4
-	}
-
-	t.Secrets = stringTable(c, spec, "secrets")
-	t.SecretFiles = stringTable(c, spec, "secret_files")
-	t.Env = stringTable(c, spec, "env")
-	t.parseInputs(c, spec, text)
-	t.parseSteps(c, spec)
-	t.parseTargets(c, spec)
-
-	for _, s := range t.Secrets {
-		checkValue(c, "[secrets] "+s.Name, s.Value, inSecrets, t)
-	}
 	t.checkKeys(c)
+	first := map[string]string{}
+	claim := func(where, name string) {
+		if other, ok := first[name]; ok {
+			c.add(where, "%s has the same name", other)
+		} else {
+			first[name] = where
+		}
+	}
+	for _, p := range t.Secrets {
+		checkValue(c, "[secrets] "+p.Name, p.Value, inSecrets, t)
+		claim("[secrets] "+p.Name, p.Name)
+	}
 	for _, f := range t.SecretFiles {
 		t.checkSecretFile(c, f)
-		if slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == f.Name }) {
-			c.add("[secret_files] "+f.Name, "also in [secrets]")
-		}
-		if slices.ContainsFunc(t.Env, func(e Pair) bool { return e.Name == f.Name }) {
-			c.add("[secret_files] "+f.Name, "also in [env]")
-		}
+		claim("[secret_files] "+f.Name, f.Name)
 	}
 	for _, e := range t.Env {
 		checkValue(c, "[env] "+e.Name, e.Value, inEnv, t)
-		if slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == e.Name }) {
-			c.add("[env] "+e.Name, "also in [secrets]")
-		}
+		claim("[env] "+e.Name, e.Name)
 	}
 	for _, in := range t.Inputs {
-		if slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == in.Name }) {
-			c.add("[inputs."+in.Name+"]", "a secret has the same name")
-		}
-		if slices.ContainsFunc(t.SecretFiles, func(f Pair) bool { return f.Name == in.Name }) {
-			c.add("[inputs."+in.Name+"]", "a secret file has the same name")
-		}
-		if slices.ContainsFunc(t.Env, func(e Pair) bool { return e.Name == in.Name }) {
-			c.add("[inputs."+in.Name+"]", "an [env] value has the same name")
-		}
+		claim("[inputs."+in.Name+"]", in.Name)
 	}
 	for i, step := range t.Steps {
-		t.checkStep(c, i+1, step)
+		where := fmt.Sprintf("[[steps]] %d", i+1)
+		if step.Title == "" {
+			c.add(where, "title is required")
+		}
+		if step.Copy != "" && step.Link != "" {
+			c.add(where, "a step has copy or link, not both")
+		}
+		if (step.Link == "") != (step.LinkText == "") {
+			c.add(where, "link and link_text go together")
+		}
+		checkValue(c, where+" copy", step.Copy, inStepCopy, t)
+		checkValue(c, where+" link", step.Link, inStep, t)
+		checkValue(c, where+" title", step.Title, inStep, t)
+		checkValue(c, where+" text", step.Text, inStepText, t)
 	}
 }
 
-func (t *Template) parseServices(c *checker, spec map[string]any) {
-	switch v := spec["postgres"].(type) {
-	case nil:
-	case string:
-		t.Postgres = &Postgres{Plan: v}
-	case map[string]any:
-		t.Postgres = &Postgres{}
-		for _, key := range sortedKeys(v) {
-			if key != "plan" && key != "extensions" {
-				c.add("postgres."+key, "unknown key")
-			}
+func (t *Template) parseServices(c *checker, s *spec) {
+	if t.Postgres = s.Postgres; t.Postgres != nil {
+		switch {
+		case t.Postgres.Plan == "":
+			c.add("postgres", "plan is required")
+		case len(PostgresPlans) > 0 && !slices.Contains(PostgresPlans, t.Postgres.Plan):
+			c.add("postgres", "unknown plan %q; fly mpg plans lists them: %s", t.Postgres.Plan, strings.Join(PostgresPlans, ", "))
 		}
-		if plan, ok := v["plan"].(string); ok {
-			t.Postgres.Plan = plan
-		} else {
-			c.add("postgres.plan", "required, as a string")
+		if slices.Contains(t.Postgres.Extensions, "") {
+			c.add("postgres.extensions", "an extension name can't be empty")
 		}
-		if exts, ok := v["extensions"]; ok {
-			list, isList := exts.([]any)
-			if !isList {
-				c.add("postgres.extensions", "must be a list of strings")
-			}
-			for _, e := range list {
-				name, isString := e.(string)
-				if !isString || name == "" {
-					c.add("postgres.extensions", "must be a list of strings")
-					break
-				}
-				t.Postgres.Extensions = append(t.Postgres.Extensions, name)
-			}
-		}
-	default:
-		c.add("postgres", "must be a plan or a table")
 	}
-	if t.Postgres != nil && t.Postgres.Plan != "" && len(PostgresPlans) > 0 && !slices.Contains(PostgresPlans, t.Postgres.Plan) {
-		c.add("postgres", "unknown plan %q; fly mpg plans lists them: %s", t.Postgres.Plan, strings.Join(PostgresPlans, ", "))
-	}
-
-	switch v := spec["redis"].(type) {
-	case nil:
-	case string:
-		t.Redis = &Redis{Plan: v}
-	case map[string]any:
-		t.Redis = &Redis{}
-		for _, key := range sortedKeys(v) {
-			if key != "plan" && key != "eviction" {
-				c.add("redis."+key, "unknown key")
-			}
-		}
-		if plan, ok := v["plan"]; ok {
-			s, isString := plan.(string)
-			if !isString {
-				c.add("redis.plan", "must be a string")
-			}
-			t.Redis.Plan = s
-		}
-		if eviction, ok := v["eviction"]; ok {
-			b, isBool := eviction.(bool)
-			if !isBool {
-				c.add("redis.eviction", "must be true or false")
-			}
-			t.Redis.Eviction = b
-		}
-	default:
-		c.add("redis", "must be a plan or a table")
-	}
-	if t.Redis != nil {
-		if t.Redis.Plan == "" {
-			t.Redis.Plan = "fixed-250mb"
-		}
+	if t.Redis = s.Redis; t.Redis != nil {
+		t.Redis.Plan = cmp.Or(t.Redis.Plan, "fixed-250mb")
 		if t.Redis.Plan != strings.ToLower(t.Redis.Plan) || strings.Contains(t.Redis.Plan, " ") {
 			c.add("redis", "plan %q must be lowercase with hyphens, such as fixed-250mb", t.Redis.Plan)
 		}
 	}
-
-	switch v := spec["storage"].(type) {
-	case nil:
-	case string:
-		if v != "tigris" {
-			c.add("storage", "the one value is \"tigris\"")
-		}
-		t.Storage = true
-	default:
+	if s.Storage != "" && s.Storage != "tigris" {
 		c.add("storage", "the one value is \"tigris\"")
 	}
+	t.Storage = s.Storage != ""
 }
 
-func (t *Template) parseInputs(c *checker, spec map[string]any, text string) {
-	raw, ok := spec["inputs"]
-	if !ok {
-		return
-	}
-	inputs, isTable := raw.(map[string]any)
-	if !isTable {
-		c.add("inputs", "use [inputs.NAME] tables")
-		return
-	}
-
+func (t *Template) parseInputs(c *checker, inputs map[string]Input, text string) {
 	var order []string
 	for _, m := range inputHeader.FindAllStringSubmatch(text, -1) {
 		order = append(order, m[1])
@@ -373,236 +327,86 @@ func (t *Template) parseInputs(c *checker, spec map[string]any, text string) {
 
 	for _, name := range order {
 		where := "[inputs." + name + "]"
-		table, ok := inputs[name].(map[string]any)
-		if !ok {
-			c.add(where, "must be a table")
-			continue
-		}
+		in := inputs[name]
+		in.Name = name
 		if !namePattern.MatchString(name) {
 			c.add(where, "the name must be letters, digits and underscores, as an environment variable")
 		}
-		for _, key := range sortedKeys(table) {
-			if !slices.Contains(inputFields, key) {
-				c.add(where, "unknown key %q", key)
-			}
-		}
-
-		in := Input{Name: name}
-		in.Label = requiredString(&checker{}, table, "label")
-		if in.Label == "" {
+		if strings.TrimSpace(in.Label) == "" {
 			c.add(where, "label is required")
 		}
-		in.Type, _ = table["type"].(string)
 		if !slices.Contains(inputTypes, in.Type) {
 			c.add(where, "type must be one of %s", strings.Join(inputTypes, ", "))
 		}
-		if v, ok := table["required"]; ok {
-			b, isBool := v.(bool)
-			if !isBool {
-				c.add(where, "required must be true or false")
-			}
-			in.Required = b
-		}
-		in.Default = optionalString(c, where, table, "default")
-		in.Help = optionalString(c, where, table, "help")
-		in.Link = optionalString(c, where, table, "link")
-		in.LinkText = optionalString(c, where, table, "link_text")
 		if (in.Link == "") != (in.LinkText == "") {
 			c.add(where, "link and link_text go together")
 		}
-
-		if v, ok := table["max_bytes"]; ok {
-			n, isInt := v.(int64)
-			if !isInt || n < 1 {
-				c.add(where, "max_bytes must be a positive integer")
-			}
-			in.MaxBytes = int(n)
+		if in.MaxBytes < 0 {
+			c.add(where, "max_bytes must be a positive integer")
 		}
-		if in.Type == "password" && in.MaxBytes == 0 {
+		if in.Type == "password" && in.MaxBytes <= 0 {
 			c.add(where, "a password input needs max_bytes")
 		}
-
-		if v, ok := table["options"]; ok {
-			list, isList := v.([]any)
-			if !isList {
-				c.add(where, "options must be a list of { label, value } tables")
-			}
-			for _, o := range list {
-				opt, isTable := o.(map[string]any)
-				label, _ := opt["label"].(string)
-				value, _ := opt["value"].(string)
-				if !isTable || label == "" || value == "" || len(opt) != 2 {
-					c.add(where, "each option is { label = \"…\", value = \"…\" }")
-					continue
-				}
-				in.Options = append(in.Options, Option{Label: label, Value: value})
-			}
+		if slices.ContainsFunc(in.Options, func(o Option) bool { return o.Label == "" || o.Value == "" }) {
+			c.add(where, "each option is { label = \"…\", value = \"…\" }")
 		}
 		if (in.Type == "select") != (len(in.Options) > 0) {
 			c.add(where, "options go with type = \"select\", and a select needs them")
 		}
 
-		if in.Default != "" {
-			if in.Type == "select" {
-				if !slices.ContainsFunc(in.Options, func(o Option) bool { return o.Value == in.Default }) {
-					c.add(where, "the default %q isn't one of the option values", in.Default)
-				}
-			} else {
-				checkValue(c, where+" default", in.Default, inDefault, t)
-			}
+		switch {
+		case in.Default == "":
+		case in.Type != "select":
+			checkValue(c, where+" default", in.Default, inDefault, t)
+		case !slices.ContainsFunc(in.Options, func(o Option) bool { return o.Value == in.Default }):
+			c.add(where, "the default %q isn't one of the option values", in.Default)
 		}
 
 		t.Inputs = append(t.Inputs, in)
 	}
 }
 
-func (t *Template) parseSteps(c *checker, spec map[string]any) {
-	raw, ok := spec["steps"]
-	if !ok {
-		return
-	}
-	list, isList := raw.([]any)
-	if !isList {
-		c.add("steps", "use [[steps]] tables")
-		return
-	}
-
-	for i, s := range list {
-		where := fmt.Sprintf("[[steps]] %d", i+1)
-		table, ok := s.(map[string]any)
-		if !ok {
-			c.add(where, "must be a table")
-			continue
-		}
-		for _, key := range sortedKeys(table) {
-			if !slices.Contains(stepFields, key) {
-				c.add(where, "unknown key %q", key)
-			}
-		}
-		step := Step{
-			Title:    optionalString(c, where, table, "title"),
-			Text:     optionalString(c, where, table, "text"),
-			Copy:     optionalString(c, where, table, "copy"),
-			Link:     optionalString(c, where, table, "link"),
-			LinkText: optionalString(c, where, table, "link_text"),
-		}
-		t.Steps = append(t.Steps, step)
-	}
-}
-
-func (t *Template) checkStep(c *checker, n int, step Step) {
-	where := fmt.Sprintf("[[steps]] %d", n)
-	if step.Title == "" {
-		c.add(where, "title is required")
-	}
-	if step.Copy != "" && step.Link != "" {
-		c.add(where, "a step has copy or link, not both")
-	}
-	if (step.Link == "") != (step.LinkText == "") {
-		c.add(where, "link and link_text go together")
-	}
-
-	checkValue(c, where+" copy", step.Copy, inStepCopy, t)
-	checkValue(c, where+" link", step.Link, inStep, t)
-	checkValue(c, where+" title", step.Title, inStep, t)
-	checkValue(c, where+" text", step.Text, inStepText, t)
-}
-
-func (t *Template) parseTargets(c *checker, spec map[string]any) {
-	raw, ok := spec["targets"]
-	if !ok {
+func (t *Template) parseTargets(c *checker, s *spec) {
+	if s.Targets == nil {
 		c.add("targets", "[targets] is required")
 		return
 	}
-	targets, isTable := raw.(map[string]any)
-	if !isTable {
-		c.add("targets", "must be a table")
-		return
-	}
-	for _, key := range sortedKeys(targets) {
-		if !slices.Contains(targetFields, key) {
-			c.add("targets."+key, "unknown target; the targets are machine and sprite")
-		}
+	t.Targets = Targets{Recommended: s.Targets.Recommended, Machine: s.Targets.Machine}
+	if t.Targets.Machine != nil && t.Targets.Machine.Why == "" {
+		c.add("targets.machine", "why is required")
 	}
 
-	if m, ok := targets["machine"]; ok {
-		table, isTable := m.(map[string]any)
-		if !isTable {
-			c.add("targets.machine", "must be a table")
-		} else {
-			for _, key := range sortedKeys(table) {
-				if key != "why" {
-					c.add("targets.machine", "unknown key %q", key)
-				}
-			}
-			t.Targets.Machine = &MachineTarget{Why: optionalString(c, "targets.machine", table, "why")}
-			if t.Targets.Machine.Why == "" {
-				c.add("targets.machine", "why is required")
-			}
+	if raw := s.Targets.Sprite; raw != nil {
+		sprite := &SpriteTarget{Why: raw.Why, Setup: raw.Setup, AutoIdle: raw.AutoIdle == nil || *raw.AutoIdle}
+		if sprite.Why == "" {
+			c.add("targets.sprite", "why is required")
 		}
-	}
-
-	if s, ok := targets["sprite"]; ok {
-		table, isTable := s.(map[string]any)
-		if !isTable {
-			c.add("targets.sprite", "must be a table")
-		} else {
-			for _, key := range sortedKeys(table) {
-				if key != "why" && key != "setup" && key != "auto_idle" {
-					c.add("targets.sprite", "unknown key %q", key)
-				}
-			}
-			sprite := &SpriteTarget{
-				Why:      optionalString(c, "targets.sprite", table, "why"),
-				Setup:    optionalString(c, "targets.sprite", table, "setup"),
-				AutoIdle: true,
-			}
-			if v, ok := table["auto_idle"]; ok {
-				b, isBool := v.(bool)
-				if !isBool {
-					c.add("targets.sprite", "auto_idle must be true or false")
-				}
-				sprite.AutoIdle = b
-			}
-			if sprite.Why == "" {
-				c.add("targets.sprite", "why is required")
-			}
+		switch {
+		case sprite.Setup == "":
+			c.add("targets.sprite", "setup is required")
+		case filepath.IsAbs(sprite.Setup) || strings.Contains(sprite.Setup, ".."):
+			c.add("targets.sprite", "setup must be a file in the folder")
+		default:
+			data, err := os.ReadFile(filepath.Join(t.Dir, sprite.Setup))
 			switch {
-			case sprite.Setup == "":
-				c.add("targets.sprite", "setup is required")
-			case filepath.IsAbs(sprite.Setup) || strings.Contains(sprite.Setup, ".."):
-				c.add("targets.sprite", "setup must be a file in the folder")
-			default:
-				data, err := os.ReadFile(filepath.Join(t.Dir, sprite.Setup))
-				switch {
-				case err != nil:
-					c.add("targets.sprite", "setup %q isn't a file in the folder", sprite.Setup)
-				case slices.Contains(strings.Split(string(data), "\n"), spriteSetupEnd):
-					c.add("targets.sprite", "setup %q can't hold a line %s", sprite.Setup, spriteSetupEnd)
-				}
+			case err != nil:
+				c.add("targets.sprite", "setup %q isn't a file in the folder", sprite.Setup)
+			case slices.Contains(strings.Split(string(data), "\n"), spriteSetupEnd):
+				c.add("targets.sprite", "setup %q can't hold a line %s", sprite.Setup, spriteSetupEnd)
 			}
-			t.Targets.Sprite = sprite
 		}
+		t.Targets.Sprite = sprite
 	}
 
 	if t.Targets.Machine == nil && t.Targets.Sprite == nil {
 		c.add("targets", "list at least one target: [targets.machine] or [targets.sprite]")
 	}
 
-	t.Targets.Recommended, _ = targets["recommended"].(string)
-	switch t.Targets.Recommended {
-	case "":
+	switch r := t.Targets.Recommended; {
+	case r != "machine" && r != "sprite":
 		c.add("targets.recommended", "required: machine or sprite")
-	case "machine":
-		if t.Targets.Machine == nil {
-			c.add("targets.recommended", "\"machine\" isn't a listed target")
-		}
-	case "sprite":
-		if t.Targets.Sprite == nil {
-			c.add("targets.recommended", "\"sprite\" isn't a listed target")
-		}
-	default:
-		c.add("targets.recommended", "must be machine or sprite")
+	case r == "machine" && t.Targets.Machine == nil, r == "sprite" && t.Targets.Sprite == nil:
+		c.add("targets.recommended", "%q isn't a listed target", r)
 	}
 }
 
@@ -618,28 +422,39 @@ func (t *Template) checkConfig(c *checker) {
 		fc.add("", "missing")
 		return
 	}
-	cfg := map[string]any{}
+	var cfg struct {
+		App           *string `toml:"app"`
+		PrimaryRegion *string `toml:"primary_region"`
+		MachineConfig *string `toml:"machine_config"`
+		Build         struct {
+			Image string `toml:"image"`
+		} `toml:"build"`
+		Files []struct {
+			LocalPath string `toml:"local_path"`
+		} `toml:"files"`
+	}
 	if err := toml.Unmarshal(text, &cfg); err != nil {
 		fc.add("", "%v", err)
 		return
 	}
 
-	if _, ok := cfg["app"]; ok {
+	if cfg.App != nil {
 		fc.add("app", "leave it out: the launch adds it")
 	}
-	if _, ok := cfg["primary_region"]; ok {
+	if cfg.PrimaryRegion != nil {
 		fc.add("primary_region", "leave it out: the launch adds it")
 	}
-
-	build, _ := cfg["build"].(map[string]any)
-	image, _ := build["image"].(string)
-	if image == "" {
+	if image := cfg.Build.Image; image == "" {
 		fc.add("[build] image", "required: a public image, pinned by digest")
 	} else if !strings.Contains(image, "@sha256:") {
 		t.Unpinned = append(t.Unpinned, image)
 	}
 
-	for _, name := range configLocalFiles(filepath.Join(t.Dir, ConfigFile)) {
+	for _, f := range cfg.Files {
+		name := f.LocalPath
+		if name == "" {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(t.Dir, filepath.Base(name)))
 		switch {
 		case strings.ContainsAny(name, `/\`):
@@ -651,17 +466,12 @@ func (t *Template) checkConfig(c *checker) {
 		}
 	}
 
-	mc, ok := cfg["machine_config"]
-	if !ok {
+	if cfg.MachineConfig == nil {
 		return
 	}
-	name, isString := mc.(string)
-	if !isString || name == "" || strings.HasPrefix(strings.TrimSpace(name), "{") {
-		fc.add("machine_config", "must name a JSON file in the folder, such as containers.json")
-		return
-	}
-	if strings.ContainsAny(name, `/\`) || !strings.HasSuffix(name, ".json") {
-		fc.add("machine_config", "%q must be a .json file in the folder itself", name)
+	name := *cfg.MachineConfig
+	if strings.ContainsAny(name, `/\{`) || !strings.HasSuffix(name, ".json") {
+		fc.add("machine_config", "must name a .json file in the folder itself, such as containers.json")
 		return
 	}
 	data, err := os.ReadFile(filepath.Join(t.Dir, name))
@@ -713,72 +523,13 @@ func (t *Template) checkFiles(parent *checker) {
 	})
 }
 
-func configLocalFiles(path string) []string {
-	text, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	var cfg struct {
-		Files []struct {
-			LocalPath string `toml:"local_path"`
-		} `toml:"files"`
-	}
-	if toml.Unmarshal(text, &cfg) != nil {
-		return nil
-	}
-	var out []string
-	for _, f := range cfg.Files {
-		if f.LocalPath != "" {
-			out = append(out, f.LocalPath)
-		}
-	}
-
-	return out
-}
-
-func requiredString(c *checker, table map[string]any, key string) string {
-	v, ok := table[key].(string)
-	if !ok || strings.TrimSpace(v) == "" {
-		c.add(key, "required, as a string")
-	}
-	return v
-}
-
-func optionalString(c *checker, where string, table map[string]any, key string) string {
-	v, ok := table[key]
-	if !ok {
-		return ""
-	}
-	s, isString := v.(string)
-	if !isString {
-		c.add(where, "%s must be a string", key)
-	}
-
-	return s
-}
-
-func stringTable(c *checker, spec map[string]any, section string) []Pair {
-	raw, ok := spec[section]
-	if !ok {
-		return nil
-	}
-	table, isTable := raw.(map[string]any)
-	if !isTable {
-		c.add("["+section+"]", "must be a table of strings")
-		return nil
-	}
+func pairs(c *checker, section string, values map[string]string) []Pair {
 	var out []Pair
-	for _, name := range sortedKeys(table) {
-		value, isString := table[name].(string)
-		where := "[" + section + "] " + name
+	for _, name := range sortedKeys(values) {
 		if !namePattern.MatchString(name) {
-			c.add(where, "the name must be letters, digits and underscores, as an environment variable")
+			c.add("["+section+"] "+name, "the name must be letters, digits and underscores, as an environment variable")
 		}
-		if !isString {
-			c.add(where, "must be a string")
-			continue
-		}
-		out = append(out, Pair{Name: name, Value: value})
+		out = append(out, Pair{Name: name, Value: values[name]})
 	}
 
 	return out

@@ -194,9 +194,9 @@ func TestLoadRefusesKeys(t *testing.T) {
 		{"input in a file", file, `"${secrets.ADMIN_EMAIL}"`, "${secrets.ADMIN_EMAIL} isn't in [secrets]"},
 		{"app in a secret in a file", `"apiv3_${random:64}"`, `"${app.name}-${random:64}"`, "${secrets.TOKEN} holds ${app.name}"},
 		{"unclosed in a file", file, `"${secrets.TOKEN"`, "[secret_files] TOKEN_FILE: an unclosed ${"},
-		{"file named as a secret", "TOKEN_FILE =", "TOKEN =", "[secret_files] TOKEN: also in [secrets]"},
-		{"file named as an env value", "TOKEN_FILE =", "URL =", "[secret_files] URL: also in [env]"},
-		{"file named as an input", "TOKEN_FILE =", "PROVIDER =", "[inputs.PROVIDER]: a secret file has the same name"},
+		{"file named as a secret", "TOKEN_FILE =", "TOKEN =", "[secret_files] TOKEN: [secrets] TOKEN has the same name"},
+		{"file named as an env value", "TOKEN_FILE =", "URL =", "[env] URL: [secret_files] URL has the same name"},
+		{"file named as an input", "TOKEN_FILE =", "PROVIDER =", "[inputs.PROVIDER]: [secret_files] PROVIDER has the same name"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

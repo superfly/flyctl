@@ -205,7 +205,12 @@ func TestLoadRefuses(t *testing.T) {
 		want  string
 	}{
 		{"newer format", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "format = 1", "format = 2", 1)}, "format = 2 is newer"},
-		{"unknown field", "example", map[string]string{TemplateFile: "colour = \"red\"\n" + goodSpec}, "colour: unknown field"},
+		{"unknown field", "example", map[string]string{TemplateFile: "colour = \"red\"\n" + goodSpec}, "row 1 column 1: unknown key colour"},
+		{"unknown key in an input", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `type = "email"`, "type = \"email\"\ncolour = \"red\"", 1)}, "unknown key inputs.ADMIN_EMAIL.colour"},
+		{"unknown target", "example", map[string]string{TemplateFile: goodSpec + "\n[targets.vm]\nwhy = \"x\"\n"}, "unknown key targets.vm"},
+		{"ha not true or false", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nha = \"yes\"", 1)}, "ha: cannot decode TOML string into bool"},
+		{"no format", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "format = 1\n", "", 1)}, "format: required: format = 1"},
+		{"no name", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "name = \"Example\"\n", "", 1)}, "name: required"},
 		{"bad ID", "Example_App", nil, "isn't a template ID"},
 		{"secret in env", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `URL = "${app.url}"`, `URL = "${random:8}"`, 1)}, "[env] URL: ${random:8} is a secret value"},
 		{"postgres password in env", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `DB_HOST = "${postgres.host}"`, `DB_HOST = "${postgres.password}"`, 1)}, "${postgres.password} is a secret value"},
@@ -218,7 +223,14 @@ func TestLoadRefuses(t *testing.T) {
 		{"select default not an option", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `default = "https://one.example"`, `default = "https://three.example"`, 1)}, "isn't one of the option values"},
 		{"options without select", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `type = "select"`, `type = "text"`, 1)}, "options go with type"},
 		{"default with app placeholder", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `default = "${random:24}"`, `default = "${app.name}"`, 1)}, "a default is plain text"},
-		{"input and secret share a name", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "KEY = ", "ADMIN_EMAIL = ", 1)}, "a secret has the same name"},
+		{"input and secret share a name", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "KEY = ", "ADMIN_EMAIL = ", 1)}, "[inputs.ADMIN_EMAIL]: [secrets] ADMIN_EMAIL has the same name"},
+		{"bad secret name", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "KEY = ", `"MY-KEY" = `, 1)}, "[secrets] MY-KEY: the name must be letters, digits and underscores"},
+		{"input without label", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "label = \"Admin email\"\n", "", 1)}, "[inputs.ADMIN_EMAIL]: label is required"},
+		{"unknown input type", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `type = "email"`, `type = "url"`, 1)}, "type must be one of text, email, password, select"},
+		{"negative max_bytes", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "max_bytes = 72", "max_bytes = -1", 1)}, "max_bytes must be a positive integer"},
+		{"option without value", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `{ label = "Two", value = "https://two.example" }`, `{ label = "Two" }`, 1)}, "each option is"},
+		{"input outside its own table", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\ninputs.EXTRA = { label = \"Extra\", type = \"text\" }", 1)}, "use one [inputs.NAME] table for each input"},
+		{"step without title", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "title = \"Sign in\"\n", "", 1)}, "[[steps]] 2: title is required"},
 		{"step copy and link", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `copy = "${secrets.ADMIN_PASSWORD}"`, "copy = \"x\"\nlink = \"${app.url}\"\nlink_text = \"Open\"", 1)}, "copy or link, not both"},
 		{"step link without text", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "link_text = \"Sign in\"\n", "", 1)}, "link and link_text go together"},
 		{"step copies unknown secret", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "${secrets.ADMIN_PASSWORD}", "${secrets.NOPE}", 1)}, "neither a secret nor an input"},
@@ -228,6 +240,15 @@ func TestLoadRefuses(t *testing.T) {
 		{"org in [env]", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `"${app.url}"`, `"${org.slug}"`, 1)}, "${org.slug} goes only in a step"},
 		{"step with postgres", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `link = "${app.url}/login"`, `link = "${postgres.host}"`, 1)}, "a step can hold ${app.name}"},
 		{"recommended not listed", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `recommended = "machine"`, `recommended = "sprite"`, 1)}, `"sprite" isn't a listed target`},
+		{"machine without why", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `why = "It stays on."`, `why = ""`, 1)}, "targets.machine: why is required"},
+		{"sprite without why", "example", map[string]string{TemplateFile: goodSpec + "\n[targets.sprite]\nsetup = \"setup.sh\"\n", "setup.sh": "#!/bin/sh\n"}, "targets.sprite: why is required"},
+		{"sprite without setup", "example", map[string]string{TemplateFile: goodSpec + "\n[targets.sprite]\nwhy = \"x\"\n"}, "targets.sprite: setup is required"},
+		{"setup outside the folder", "example", map[string]string{TemplateFile: goodSpec + "\n[targets.sprite]\nwhy = \"x\"\nsetup = \"../setup.sh\"\n"}, "setup must be a file in the folder"},
+		{"no target listed", "example", map[string]string{TemplateFile: goodSpec[:strings.Index(goodSpec, "[targets.machine]")]}, "list at least one target"},
+		{"no recommended target", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "recommended = \"machine\"\n", "", 1)}, "targets.recommended: required: machine or sprite"},
+		{"postgres as a number", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = 5", 1)}, `postgres: unknown plan "5"`},
+		{"postgres table without plan", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, `postgres = { extensions = ["vector"] }`, 1)}, "postgres: plan is required"},
+		{"empty extension", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, `postgres = { plan = "dev-256", extensions = [""] }`, 1)}, "an extension name can't be empty"},
 		{"no targets", "example", map[string]string{TemplateFile: goodSpec[:strings.Index(goodSpec, "[targets]")]}, "[targets] is required"},
 		{"sprite without setup file", "example", map[string]string{TemplateFile: goodSpec + "\n[targets.sprite]\nwhy = \"x\"\nsetup = \"sprite/setup.sh\"\n"}, `setup "sprite/setup.sh" isn't a file`},
 		{"unknown postgres plan", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, `postgres = "huge"`, 1)}, `unknown plan "huge"`},
@@ -237,6 +258,8 @@ func TestLoadRefuses(t *testing.T) {
 		{"app in fly.toml", "example", map[string]string{ConfigFile: "app = \"x\"\n" + goodConfig}, "fly.toml: app: leave it out"},
 		{"primary_region in fly.toml", "example", map[string]string{ConfigFile: "primary_region = \"iad\"\n" + goodConfig}, "primary_region: leave it out"},
 		{"no image", "example", map[string]string{ConfigFile: "[http_service]\n  internal_port = 8080\n"}, "[build] image: required"},
+		{"machine_config inline", "example", map[string]string{ConfigFile: "machine_config = '{\"containers\":[]}'\n" + goodConfig}, "machine_config: must name a .json file in the folder itself"},
+		{"machine_config in a subfolder", "example", map[string]string{ConfigFile: "machine_config = \"conf/containers.json\"\n" + goodConfig}, "machine_config: must name a .json file in the folder itself"},
 		{"machine_config not JSON", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig, "containers.json": "{"}, `"containers.json" isn't valid JSON`},
 		{"machine_config missing", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig}, `"containers.json" isn't in the folder`},
 		{"local_path missing", "example", map[string]string{ConfigFile: goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"app.conf\"\n"}, `[[files]]: local_path "app.conf" isn't in the folder`},
@@ -280,6 +303,12 @@ func TestLoadSpriteOnlyNeedsNoConfig(t *testing.T) {
 	tmpl, err := Load(writeTemplate(t, "example", files))
 	require.NoError(t, err)
 	assert.Nil(t, tmpl.Targets.Machine)
+	assert.True(t, tmpl.Targets.Sprite.AutoIdle)
+
+	files[TemplateFile] = spec + "auto_idle = false\n"
+	tmpl, err = Load(writeTemplate(t, "example", files))
+	require.NoError(t, err)
+	assert.False(t, tmpl.Targets.Sprite.AutoIdle)
 
 	files[TemplateFile] = strings.Replace(spec, `recommended = "sprite"`, "recommended = \"sprite\"\n\n[targets.machine]\nwhy = \"It stays on.\"", 1)
 	_, err = Load(writeTemplate(t, "example", files))
@@ -300,6 +329,11 @@ storage = "tigris"`, 1)
 	tmpl, err = Load(writeTemplate(t, "example", map[string]string{TemplateFile: spec}))
 	require.NoError(t, err)
 	assert.Equal(t, &Redis{Plan: "fixed-250mb"}, tmpl.Redis)
+
+	spec = strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nredis = { eviction = true }", 1)
+	tmpl, err = Load(writeTemplate(t, "example", map[string]string{TemplateFile: spec}))
+	require.NoError(t, err)
+	assert.Equal(t, &Redis{Plan: "fixed-250mb", Eviction: true}, tmpl.Redis)
 }
 
 func TestLoadIPv4(t *testing.T) {
