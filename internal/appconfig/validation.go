@@ -86,7 +86,7 @@ func (c Config) WithoutLocalSources() *Config {
 	}
 	// Machines keep their existing mount paths. Still validate the other
 	// settings even if a failed deploy stored a mount without a destination.
-	c.skipMountDestinationCheck = true
+	c.reuseMachineMounts = true
 
 	return &c
 }
@@ -301,8 +301,12 @@ func (c Config) PreviewMachineConfig(ctx context.Context, group string) (*fly.Ma
 
 func (c *Config) validateMachineConversion(ctx context.Context) (extraInfo string, err error) {
 	for _, name := range c.ProcessNames() {
-		if _, vErr := c.PreviewMachineConfig(ctx, name); vErr != nil {
+		machine, vErr := c.PreviewMachineConfig(ctx, name)
+		if vErr != nil {
 			extraInfo += fmt.Sprintf("Converting to machine in process group '%s' will fail because of: %s\n", name, vErr)
+			err = ErrInvalidApplicationConfig
+		} else if !c.flattened && !c.reuseMachineMounts && len(machine.Mounts) > 1 {
+			extraInfo += fmt.Sprintf("group '%s' has more than one [[mounts]] section defined\n", name)
 			err = ErrInvalidApplicationConfig
 		}
 	}
@@ -357,7 +361,7 @@ func (c *Config) validateMounts() (extraInfo string, err error) {
 	for _, m := range c.Mounts {
 		// The Machines API rejects this too, but only once a deploy creates or
 		// updates a Machine, and it calls the field "path".
-		if m.Destination == "" && !c.skipMountDestinationCheck {
+		if m.Destination == "" && !c.reuseMachineMounts {
 			extraInfo += fmt.Sprintf("mount '%s' has no destination; set it to the path to mount the volume at, such as destination = \"/data\"\n", m.Source)
 			err = ErrInvalidApplicationConfig
 		}

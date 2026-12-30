@@ -109,6 +109,32 @@ func TestConfig_ValidateMounts(t *testing.T) {
 	require.Contains(t, x, "group 'app' has more than one [[mounts]] section defined")
 }
 
+func TestValidateOneMountPerProcessGroup(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{
+		{Source: "data", Destination: "/data"},
+		{Source: "logs", Destination: "/logs"},
+	}
+	err, info := cfg.Validate(t.Context())
+	require.Error(t, err)
+	require.Contains(t, info, "group 'app' has more than one [[mounts]]")
+
+	cfg.Processes = map[string]string{"web": "serve", "worker": "run"}
+	cfg.Mounts[0].Processes = []string{"web", "worker"}
+	cfg.Mounts[1].Processes = []string{"worker"}
+	err, info = cfg.Validate(t.Context())
+	require.Error(t, err)
+	require.Contains(t, info, "group 'worker' has more than one [[mounts]]")
+	err, info = cfg.ValidateGroups(t.Context(), []string{"web"})
+	require.NoError(t, err, info)
+	err, info = cfg.WithoutLocalSources().Validate(t.Context())
+	require.NoError(t, err, info)
+
+	cfg.Mounts[0].Processes = []string{"web"}
+	err, info = cfg.Validate(t.Context())
+	require.NoError(t, err, info)
+}
+
 func TestConfigValidateMountDestination(t *testing.T) {
 	cfg := NewConfig()
 	cfg.Mounts = []Mount{{Source: "data", Destination: "/data"}}
