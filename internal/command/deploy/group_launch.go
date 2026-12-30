@@ -21,13 +21,21 @@ import (
 
 type groupMachine struct {
 	machine.LeasableMachine
+	clock       *launchLeaseClock
 	skipLaunch  bool
 	recovered   bool
 	stopRefresh context.CancelFunc
 }
 
+// Pair a host timestamp with the local start of the request that produced it.
+type launchLeaseClock struct {
+	sent, host time.Time
+	initial    bool // No background refresh has started yet.
+}
+
 type groupLaunch struct {
 	*fly.Machine
+	clock     *launchLeaseClock // Recovered launches acquire a separate lease.
 	expiresAt time.Time
 }
 
@@ -49,16 +57,17 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 	canary := meta["fly_canary"] == "true"
 	if err == nil {
 		m = &groupLaunch{Machine: created, expiresAt: launchLeaseDeadline(started, input.LeaseTTL)}
-		// The grant starts on the host before the launch response is sent.
-		// Renew a slow response before relying on its nonce for checks.
-		if created != nil && created.LeaseNonce != "" && time.Since(started) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
-			if canary || input.SkipLaunch || md.stageGroupChange {
-				m.expiresAt, err = md.renewGroupLease(ctx, created)
-			} else {
-				m.expiresAt, err = md.renewGroupLeaseSince(ctx, created, started)
-			}
-			if err != nil {
-				return m, false, err
+		if created != nil && created.LeaseNonce != "" {
+			host, _ := time.Parse(time.RFC3339, created.CreatedAt)
+			m.clock = &launchLeaseClock{sent: started, host: host}
+			// The grant starts on the host before the launch response is sent.
+			// Renew a slow response before relying on its nonce for checks.
+			if time.Since(started) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
+				m.clock.initial = true
+				m.expiresAt, err = md.renewGroupLease(ctx, created, m.clock)
+				if err != nil {
+					return m, false, err
+				}
 			}
 		}
 
@@ -136,7 +145,7 @@ func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.
 	for wait.Err() == nil {
 		deadline := result.expiresAt.Add(-time.Second)
 		if time.Until(deadline) <= DefaultLeaseTtl/3 {
-			result.expiresAt, leaseErr = md.renewGroupLease(wait, &owned)
+			result.expiresAt, leaseErr = md.renewGroupLease(wait, &owned, nil)
 			if leaseErr != nil {
 				return result, leaseErr
 			}
@@ -153,7 +162,7 @@ func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.
 			if fresh.HostStatus == fly.HostStatusOk && fresh.State == target && wait.Err() == nil && time.Until(deadline) > 0 {
 				// A slow Get can leave too little time for the first background refresh.
 				if time.Until(deadline) <= DefaultLeaseTtl/3 {
-					result.expiresAt, leaseErr = md.renewGroupLease(wait, &owned)
+					result.expiresAt, leaseErr = md.renewGroupLease(wait, &owned, nil)
 					if leaseErr != nil {
 						return result, leaseErr
 					}
@@ -305,18 +314,13 @@ func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (
 
 // Refresh only a grant obtained from a successful create or lease request.
 // Matching the returned version also catches a change during a slow create.
-func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine) (time.Time, error) {
-	return md.renewGroupLeaseSince(ctx, m, time.Time{})
-}
-
-func (md *machineDeployment) renewGroupLeaseSince(ctx context.Context, m *fly.Machine, launched time.Time) (time.Time, error) {
+func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine, clock *launchLeaseClock) (time.Time, error) {
 	if m.LeaseNonce == "" {
 		return time.Time{}, fmt.Errorf("missing lease on Machine %s", m.ID)
 	}
-	var renewing time.Time
-	if !launched.IsZero() {
+	renewing := time.Now()
+	if clock != nil {
 		ctx = flapsutil.WithLaunchRenewal(ctx)
-		renewing = time.Now()
 	}
 	grant, err := md.groupLease(ctx, m.ID, m.LeaseNonce)
 	if err != nil {
@@ -326,43 +330,69 @@ func (md *machineDeployment) renewGroupLeaseSince(ctx context.Context, m *fly.Ma
 	if version == "" {
 		version = m.InstanceID
 	}
-	if version == "" || grant == nil || grant.Status != "success" || grant.Data == nil || grant.Data.Nonce != m.LeaseNonce || grant.Data.Version != version {
+	matches := func(lease *fly.MachineLease) bool {
+		return lease != nil && lease.Status == "success" && lease.Data != nil &&
+			lease.Data.Nonce == m.LeaseNonce && lease.Data.Version == version
+	}
+	if version == "" || !matches(grant) {
 		return time.Time{}, fmt.Errorf("lease or version changed on Machine %s", m.ID)
 	}
-	expiresAt := time.Unix(grant.Data.ExpiresAt, 0)
-	if !launched.IsZero() {
-		expiresAt = renewedLaunchDeadline(launched, renewing, m.CreatedAt, expiresAt)
+	hostExpiry := time.Unix(grant.Data.ExpiresAt, 0)
+	expiresAt := hostExpiry
+	if clock != nil {
+		var verify bool
+		expiresAt, verify = clock.deadline(renewing, hostExpiry)
+		if verify {
+			// A long placement can make an expired response indistinguishable
+			// from a fresh one. Verify ownership and expiry with the host.
+			read, cancel := context.WithDeadline(fly.WithoutHTTPRetries(ctx), expiresAt.Add(-time.Second))
+			live, err := md.flapsClient.FindLease(read, md.app.Name, m.ID)
+			cancel()
+			if err != nil {
+				return time.Time{}, fmt.Errorf("verify renewed lease on Machine %s: %w", m.ID, err)
+			}
+			if !matches(live) || live.Data.ExpiresAt != grant.Data.ExpiresAt {
+				return time.Time{}, fmt.Errorf("lease or version changed on Machine %s", m.ID)
+			}
+			expiresAt, _ = clock.deadline(renewing, hostExpiry)
+		}
 	}
 	if time.Until(expiresAt) <= time.Second {
 		return time.Time{}, fmt.Errorf("lease expired on Machine %s", m.ID)
+	}
+	if clock != nil && clock.initial && !clock.host.IsZero() {
+		// Use the renewal as the clock sample for cleanup and cutover.
+		// A second read there could race our own background refresh.
+		*clock = launchLeaseClock{sent: renewing, host: hostExpiry.Add(-DefaultLeaseTtl)}
 	}
 
 	return expiresAt, nil
 }
 
-func renewedLaunchDeadline(launched, renewing time.Time, createdAt string, expiry time.Time) time.Time {
+func (clock launchLeaseClock) deadline(renewing, expiry time.Time) (deadline time.Time, verify bool) {
 	now := time.Now()
 	// The monotonic clock can pause during sleep. Count the longer interval.
 	elapsed := func(start time.Time) time.Duration {
 		return max(now.Sub(start), now.Round(0).Sub(start))
 	}
-	left := expiry.Sub(now)
-	if created, err := time.Parse(time.RFC3339, createdAt); err == nil {
-		// The host timestamps both creation and expiry in whole seconds.
-		// A fresh renewal must have been issued during these two requests.
-		window := expiry.Sub(created)
-		if window < DefaultLeaseTtl || window > DefaultLeaseTtl+elapsed(launched)+time.Second {
-			return time.Time{}
-		}
-		// Creation before we sent the request proves the client clock is
-		// ahead. Charge both requests in full and allow for rounding.
-		if created.Before(launched.Truncate(time.Second)) {
-			left = window - time.Second - elapsed(launched)
-		}
+	// A 201 renews the nonce for the requested TTL. Include retries and
+	// rounding down to whole seconds, but placement predates this grant.
+	left := DefaultLeaseTtl - time.Second - elapsed(renewing)
+	if clock.host.IsZero() {
+		return now.Add(min(left, expiry.Sub(now))), false
+	}
+	window, age := expiry.Sub(clock.host), elapsed(clock.sent)
+	if window < DefaultLeaseTtl || window > DefaultLeaseTtl+age+time.Second {
+		return time.Time{}, false
+	}
+	// If placement obscures the grant's age, verify it before starting
+	// background refresh. Later checks also respect the saved host bound.
+	remaining := window - time.Second - age
+	if clock.initial {
+		return now.Add(left), remaining <= time.Second && left > time.Second
 	}
 
-	// Never count more than the rounded grant from the first renewal attempt.
-	return now.Add(min(left, DefaultLeaseTtl-time.Second-elapsed(renewing)))
+	return now.Add(min(left, remaining)), false
 }
 
 func (md *machineDeployment) cleanupCanary(ctx context.Context, lm *groupMachine) (err error) {
@@ -373,7 +403,7 @@ func (md *machineDeployment) cleanupCanary(ctx context.Context, lm *groupMachine
 	m := lm.Machine()
 	// An expired nonce alone does not fence a delete. Renew the same version
 	// and bound the request by the remaining lifetime of the verified lease.
-	expiresAt, err := md.renewGroupLease(cleanup, m)
+	expiresAt, err := md.renewGroupLease(cleanup, m, lm.clock)
 	if err != nil {
 		return fmt.Errorf("could not verify lease before removing canary Machine %s: %w", m.ID, err)
 	}

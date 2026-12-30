@@ -82,8 +82,11 @@ func (t singleAttemptTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 
 	resp, err := t.next.RoundTrip(req)
-	if err == nil && resp.StatusCode != http.StatusCreated && resp.StatusCode < http.StatusBadRequest &&
-		req.Context().Value(launchRenewalKey{}) == true {
+	if err == nil && req.Context().Value(launchRenewalKey{}) == true && resp.StatusCode < http.StatusBadRequest {
+		if (req.Method == http.MethodPost && resp.StatusCode == http.StatusCreated) ||
+			(req.Method == http.MethodGet && resp.StatusCode == http.StatusOK) {
+			return resp, nil
+		}
 		_ = resp.Body.Close()
 
 		return nil, fmt.Errorf("unexpected status %d renewing a Machine launch lease", resp.StatusCode)

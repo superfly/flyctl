@@ -16,7 +16,7 @@ import (
 )
 
 func TestStageGroup(t *testing.T) {
-	for _, kind := range []string{"allowed", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed", "changed after start"} {
+	for _, kind := range []string{"allowed", "replacement clock behind", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed", "changed after start"} {
 		t.Run(kind, func(t *testing.T) {
 			old := testFlyLaunchMachine("old")
 			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "worker"
@@ -52,6 +52,9 @@ func TestStageGroup(t *testing.T) {
 					return nil, refusal
 				}
 				staged = &fly.Machine{ID: "new", Version: "v2", State: "stopped", Cordoned: true, Region: in.Region, Config: in.Config, LeaseNonce: "new-lease"}
+				if kind == "replacement clock behind" {
+					staged.CreatedAt = time.Now().Add(-26 * time.Second).UTC().Format(time.RFC3339)
+				}
 				require.False(t, composeReleaseMachine(staged, &uiex.Release{ID: "attempt", Status: "failed"}))
 				if kind == "wrong group" {
 					staged.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "other"
@@ -88,7 +91,12 @@ func TestStageGroup(t *testing.T) {
 					return grant(id, "other"), nil
 				}
 
-				return grant(id, "v2"), nil
+				g := grant(id, "v2")
+				if kind == "replacement clock behind" {
+					g.Data.ExpiresAt = time.Now().Unix() - 26 + 13
+				}
+
+				return g, nil
 			}
 			client.ReleaseLeaseFunc = func(_ context.Context, _, id, nonce string) error {
 				require.Equal(t, id+"-lease", nonce)

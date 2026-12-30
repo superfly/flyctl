@@ -1565,6 +1565,7 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(refreshCtx))
 	lm := &groupMachine{
 		LeasableMachine: machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m.Machine, false, m.expiresAt),
+		clock:           m.clock,
 		skipLaunch:      launchInput.SkipLaunch,
 		recovered:       recovered,
 		stopRefresh:     stop,

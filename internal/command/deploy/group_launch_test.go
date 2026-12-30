@@ -108,7 +108,12 @@ func TestSlowLaunchRenewal(t *testing.T) {
 		{"fast client", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
 		{"slow client, expired", -26 * time.Second, 0, 0, 0, 201, "lease expired"},
 		{"short grant", 26 * time.Second, 0, 0, 1, 201, "lease expired"},
-		{"one second guaranteed", 26 * time.Second, 8 * time.Second, 3 * time.Second, 13, 201, "lease expired"},
+		{"late placement", 26 * time.Second, 14 * time.Second, time.Second, 13, 201, ""},
+		{"placement longer than skew", 26 * time.Second, 30 * time.Second, time.Second, 13, 201, ""},
+		{"stopped", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
+		{"one second left", 26 * time.Second, 0, 11 * time.Second, 13, 201, "lease expired"},
+		{"expired during placement check", 26 * time.Second, 14 * time.Second, time.Second, 13, 201, "verify renewed lease"},
+		{"shortened during placement check", 26 * time.Second, 14 * time.Second, time.Second, 13, 201, "lease or version changed"},
 		{"slow placement", -2 * time.Second, 14 * time.Second, 0, 13, 201, ""},
 		{"redirect", 26 * time.Second, 0, 0, 13, 302, "unexpected status 302"},
 	} {
@@ -117,9 +122,27 @@ func TestSlowLaunchRenewal(t *testing.T) {
 				ctx := t.Context()
 				hostNow := func() time.Time { return time.Now().Add(-tc.skew) }
 				creates, renewals := 0, 0
+				var granted fly.MachineLease
+				var renewing time.Time
 				client, err := flapsutil.NewClientWithOptions(ctx, flaps.NewClientOpts{
 					Tokens: tokens.Parse("test-token"),
 					Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						if req.Method == http.MethodGet {
+							require.True(t, strings.HasSuffix(req.URL.Path, "/machines/m/lease"))
+							require.GreaterOrEqual(t, tc.placement, 14*time.Second)
+							time.Sleep(time.Second)
+							if tc.name == "expired during placement check" {
+								r := machineResponse(req, `{"error":"lease not found"}`)
+								r.StatusCode = http.StatusNotFound
+								return r, nil
+							}
+							if tc.name == "shortened during placement check" {
+								granted.Data.ExpiresAt--
+							}
+							b, err := json.Marshal(granted)
+
+							return machineResponse(req, string(b)), err
+						}
 						require.Equal(t, http.MethodPost, req.Method)
 						if strings.HasSuffix(req.URL.Path, "/machines") {
 							creates++
@@ -131,9 +154,11 @@ func TestSlowLaunchRenewal(t *testing.T) {
 							return machineResponse(req, string(b)), err
 						}
 						renewals++
+						renewing = time.Now()
 						require.Equal(t, "13", req.URL.Query().Get("ttl"))
 						require.Equal(t, []string{"owned"}, req.Header[flaps.NonceHeader])
-						b, err := json.Marshal(fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "owned", Version: "v", ExpiresAt: hostNow().Unix() + tc.ttl}})
+						granted = fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "owned", Version: "v", ExpiresAt: hostNow().Unix() + tc.ttl}}
+						b, err := json.Marshal(granted)
 						time.Sleep(tc.delay)
 						r := machineResponse(req, string(b))
 						r.StatusCode = tc.status
@@ -147,7 +172,7 @@ func TestSlowLaunchRenewal(t *testing.T) {
 				require.NoError(t, err)
 				md := &machineDeployment{app: &flaps.App{Name: "acme"}, flapsClient: client}
 				m, recovered, err := md.launchGroupMachine(ctx, fly.LaunchMachineInput{
-					Name: "new", LeaseTTL: 13, Config: &fly.MachineConfig{Metadata: map[string]string{}},
+					Name: "new", SkipLaunch: tc.name == "stopped", LeaseTTL: 13, Config: &fly.MachineConfig{Metadata: map[string]string{}},
 				})
 				require.Equal(t, 1, creates)
 				require.Equal(t, 1, renewals)
@@ -159,7 +184,7 @@ func TestSlowLaunchRenewal(t *testing.T) {
 				}
 				require.NoError(t, err)
 				require.Greater(t, time.Until(m.expiresAt), time.Second)
-				require.LessOrEqual(t, time.Until(m.expiresAt), 12*time.Second-tc.delay)
+				require.LessOrEqual(t, time.Until(m.expiresAt), 12*time.Second-time.Since(renewing))
 			})
 		})
 	}
@@ -181,7 +206,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 		"canary removal changed", "canary removal other attempt", "canary removal unreachable", "canary removal hook", "canary removal stalled read",
 		"canary removal clone", "canary removal missing marker", "canary removal conflicting version", "canary removal stopped",
 		"canary removal legacy", "canary removal legacy changed", "canary removal missing instance",
-		"canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
+		"canary skew", "canary skew expired", "canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			run := func(t *testing.T) {
@@ -221,6 +246,13 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					switch {
 					case strings.HasSuffix(req.URL.Path, "/machines/m/lease"):
 						switch req.Method {
+						case "GET":
+							require.True(t, strings.HasPrefix(tc, "canary skew"))
+							require.Equal(t, 1, renewals)
+							live := lease()
+							live.Data.ExpiresAt -= 26
+
+							return reply(live)
 						case "POST":
 							if values := req.Header[flaps.NonceHeader]; len(values) == 1 && values[0] == nonce {
 								renewals++
@@ -228,6 +260,12 @@ func TestGroupLaunchOutcome(t *testing.T) {
 									return fail(503)
 								}
 								live := lease()
+								if strings.HasPrefix(tc, "canary skew") {
+									live.Data.ExpiresAt -= 26
+									if tc == "canary skew expired" && renewals == 2 {
+										live.Data.ExpiresAt -= 13
+									}
+								}
 								if tc == "canary lost lease" {
 									live.Data.Nonce = "someone-else"
 								}
@@ -368,6 +406,12 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						}
 						if tc == "slow create" {
 							time.Sleep(3 * time.Second)
+							m.LeaseNonce = nonce
+							return reply(m)
+						}
+						if strings.HasPrefix(tc, "canary skew") {
+							time.Sleep(14 * time.Second)
+							m.CreatedAt = time.Now().Add(-26 * time.Second).UTC().Format(time.RFC3339)
 							m.LeaseNonce = nonce
 							return reply(m)
 						}
@@ -574,7 +618,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				})})
 				require.NoError(t, err)
 				md := &machineDeployment{app: &flaps.App{Name: "acme"}, appConfig: &appconfig.Config{AppName: "acme"}, img: "example.invalid/app:fixture", io: ios, colorize: ios.ColorScheme(), strategy: "immediate", releaseId: "release", flapsClient: client, waitTimeout: 5 * time.Second}
-				if slowRemoval || tc == "canary slow start" || tc == "slow start" || strings.HasSuffix(tc, " confirmation") {
+				if slowRemoval || strings.HasPrefix(tc, "canary skew") || tc == "canary slow start" || tc == "slow start" || strings.HasSuffix(tc, " confirmation") {
 					md.waitTimeout = DefaultWaitTimeout
 				}
 				start := time.Now()
@@ -688,6 +732,16 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					} else {
 						require.Equal(t, 1, releases)
 					}
+				case "canary skew":
+					require.NoError(t, err)
+					require.Equal(t, 2, renewals)
+					require.Equal(t, 1, destroys)
+					require.Zero(t, releases)
+				case "canary skew expired":
+					require.ErrorContains(t, err, "could not verify lease before removing canary")
+					require.Equal(t, 2, renewals)
+					require.Zero(t, destroys)
+					require.Equal(t, 1, releases)
 				case "canary delayed", "canary gateway":
 					require.NoError(t, err)
 					require.Equal(t, 1, destroys)
