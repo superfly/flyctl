@@ -252,6 +252,38 @@ func TestConfigUpdateResourcesRefusesSprites1(t *testing.T) {
 	require.ErrorContains(t, runConfigUpdate(e.ctx, testSession(api)), "which runs on Sprites 1")
 }
 
+func TestCreateRequireSprites2(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings map[string]any
+		block    bool
+	}{
+		{"Sprites 1", map[string]any{"new_sprite_backend": "fly_machine"}, true},
+		{"sent back to Sprites 1", map[string]any{"new_sprite_backend": "fly_machine", "macaroon_tokens": true}, true},
+		{"Sprites 2", map[string]any{"new_sprite_backend": "compute_provider"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.WriteHeader(http.StatusCreated)
+				}
+				writeJSONResponse(w, map[string]any{"name": "dev"})
+			})
+			api.orgSettings = tc.settings
+			e := newEnv(t, newCreate(), "dev", "--skip-console", "--require-sprites-2")
+			err := runCreate(e.ctx, testSession(api))
+			assert.Equal(t, 1, api.settingsReads)
+			if tc.block {
+				assert.Empty(t, api.requests)
+				require.EqualError(t, err, "creating a sprite with these settings requires Sprites 2, but organization acme creates Sprites 1 sprites")
+				return
+			}
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"name":"dev"}`, api.bodies[0])
+		})
+	}
+}
+
 func TestCreateBackend(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
