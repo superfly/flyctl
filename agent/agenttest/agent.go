@@ -28,6 +28,17 @@ func Start(t *testing.T, wantEstablish, probeReply string) {
 // StartWithProbe calls probe on each request. An empty reply means success.
 func StartWithProbe(t *testing.T, wantEstablish string, probe func() string) {
 	t.Helper()
+	start(t, wantEstablish, "", probe)
+}
+
+// StartWithEstablishError fails tunnel setup before the first probe.
+func StartWithEstablishError(t *testing.T, wantEstablish, message string) {
+	t.Helper()
+	start(t, wantEstablish, message, func() string { return "" })
+}
+
+func start(t *testing.T, wantEstablish, establishError string, probe func() string) {
+	t.Helper()
 
 	sockDir, err := os.MkdirTemp("", "fly-agent-test-")
 	require.NoError(t, err)
@@ -80,7 +91,11 @@ func StartWithProbe(t *testing.T, wantEstablish string, probe func() string) {
 					_ = proto.Write(conn, "ok", string(pingPayload))
 				case msg == wantEstablish:
 					establishes.Add(1)
-					_ = proto.Write(conn, "ok", string(estPayload))
+					if establishError != "" {
+						_ = proto.Write(conn, "err", establishError)
+					} else {
+						_ = proto.Write(conn, "ok", string(estPayload))
+					}
 				case strings.HasPrefix(msg, "probe "):
 					if probeReply := probe(); probeReply == "" {
 						_ = proto.Write(conn, "ok")
