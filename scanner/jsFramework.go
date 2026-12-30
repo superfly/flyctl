@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,8 +74,8 @@ const (
 // It runs after every other scanner, so a project that was detected as
 // something else before (its own Dockerfile, a server in another language
 // with a SvelteKit front end, a prebuilt static site) still is.
-func configureSvelteKitStarter(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	return scanJSFramework(sourceDir, svelteKitStarter)
+func configureSvelteKitStarter(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, config, svelteKitStarter)
 }
 
 // svelteKitMajor captures the major version of a range such as "^3.2.0".
@@ -143,11 +144,11 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 // criteria: if you are running node, the running node version must be at least 16,
 // for bun the running bun version must be at least 0.5.3.  If there turns out to be
 // demand for earlier versions of node or bun, we can adjust this requirement.
-func configureJsFramework(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	return scanJSFramework(sourceDir, noJSStarter)
+func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, config, noJSStarter)
 }
 
-func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
+func scanJSFramework(sourceDir string, config *ScannerConfig, starter jsStarter) (*SourceInfo, error) {
 	// first ensure that there is a package.json
 	if !checksPass(sourceDir, fileExists("package.json")) {
 		return nil, nil
@@ -336,21 +337,11 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 		srcInfo.SkipDatabase = true
 	}
 
-	// etract port from EXPOSE statement in dockerfile
-	dockerfile, err := os.ReadFile("Dockerfile")
-	if err == nil {
-		m := portRegex.FindStringSubmatch(string(dockerfile))
-
-		for i, name := range portRegex.SubexpNames() {
-			if len(m) > 0 && name == "port" {
-				portFromDockerfile, err := strconv.Atoi(m[i])
-				if err == nil {
-					srcInfo.Port = portFromDockerfile
-
-					continue
-				}
-			}
-		}
+	var stage dockerfileStage
+	if dockerfile, err := os.ReadFile("Dockerfile"); err == nil {
+		srcInfo.DockerfilePath = filepath.Join(sourceDir, "Dockerfile")
+		stage = scanDockerfileStage(dockerfile, config)
+		srcInfo.Port = stage.port
 	}
 
 	// While redundant and requires dual matenance, it has been a point of
@@ -370,8 +361,10 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 		srcInfo.Port = 8080
 	} else if startScript, ok := scripts["start"].(string); ok && strings.Contains(startScript, "meteor") {
 		srcInfo.Family = "Meteor"
+		// Route to the same port we tell Meteor to listen on.
+		srcInfo.Port = cmp.Or(config.ExistingPort, 3000)
 		srcInfo.Env = map[string]string{
-			"PORT":     "3000",
+			"PORT":     strconv.Itoa(srcInfo.Port),
 			"ROOT_URL": "APP_URL",
 		}
 	} else if deps["@nestjs/core"] != nil {
@@ -400,9 +393,7 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 		}
 	}
 
-	if srcInfo.Port == 0 {
-		srcInfo.Port = 3000
-	}
+	srcInfo.Port = cmp.Or(srcInfo.Port, config.ExistingPort, stage.fallbackPort, 3000)
 
 	return srcInfo, nil
 }

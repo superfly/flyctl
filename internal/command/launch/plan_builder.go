@@ -324,11 +324,21 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 
 	appConfig.AppName = lp.AppName
 
-	return &LaunchManifest{
-		Plan:       lp,
-		PlanSource: planSource,
-		Config:     appConfig,
-	}, buildCache, nil
+	m := &LaunchManifest{Plan: lp, PlanSource: planSource, Config: appConfig}
+	if flag.GetBool(ctx, "manifest") && srcInfo != nil && srcInfo.DockerfilePath != "" {
+		m.Dockerfile = &dockerfilePlan{Target: flag.GetString(ctx, "build-target"), CopiedConfig: copiedConfig}
+		if port := flag.GetInt(ctx, "internal-port"); port > 0 {
+			lp.HttpServicePort = port
+			lp.HttpServicePortSetByScanner = false
+		} else if !copiedConfig {
+			m.Dockerfile.ScannedPort = srcInfo.Port
+		}
+		if volumes := flag.GetStringSlice(ctx, "volume"); len(volumes) > 0 {
+			m.Dockerfile.Volume = volumes[0]
+		}
+	}
+
+	return m, buildCache, nil
 }
 
 // planPostgres adds Postgres to the plan when the scanner wants it or the
@@ -531,6 +541,25 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		if existingPort == 0 {
 			existingPort = appConfig.InternalPort()
 		}
+		// Old manifests don't distinguish a copied fly.toml from a fresh scan.
+		if optionalCache != nil && m.Plan.ScannerFamily == "Dockerfile" {
+			copiedConfig = true
+		}
+		rescanPort := false
+		if d := m.Dockerfile; d != nil && planStep == "" {
+			copiedConfig = d.CopiedConfig
+			if !flag.IsSpecified(ctx, "build-target") && d.Target != "" {
+				if err := flag.SetString(ctx, "build-target", d.Target); err != nil {
+					return nil, err
+				}
+			}
+			// Only replace an unedited scanner port when choosing another target.
+			changed := flag.GetString(ctx, "build-target") != d.Target
+			rescanPort = changed && d.ScannedPort != 0 && d.ScannedPort == m.Plan.HttpServicePort && !flag.IsSpecified(ctx, "internal-port")
+			if rescanPort {
+				existingPort = 0
+			}
+		}
 		srcInfo, appConfig.Build, err = determineSourceInfoWithPort(ctx, appConfig, copiedConfig, workingDir, existingPort)
 		if err != nil {
 			return nil, err
@@ -546,6 +575,12 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 
 			return nil, fmt.Errorf("launch manifest was created for a %s, but this is a %s", expected, got)
 		}
+		if rescanPort {
+			m.Plan.HttpServicePort = srcInfo.Port
+		}
+	}
+	if srcInfo != nil && srcInfo.Family == "Dockerfile" && len(appConfig.Mounts) > 0 {
+		srcInfo.Volumes = nil
 	}
 
 	var originalCompute *appconfig.Compute
@@ -553,17 +588,15 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		originalCompute = m.Config.ComputeForGroup("")
 	}
 
+	m.Config = appConfig
+
 	return &launchState{
 		originalCompute: originalCompute,
 		workingDir:      workingDir,
 		configPath:      configPath,
 		configDest:      dest,
-		LaunchManifest: LaunchManifest{
-			m.Plan,
-			m.PlanSource,
-			appConfig,
-		},
-		env: envVars,
+		LaunchManifest:  m,
+		env:             envVars,
 		planBuildCache: planBuildCache{
 			tentativeAppName: tentative,
 			appConfig:        appConfig,

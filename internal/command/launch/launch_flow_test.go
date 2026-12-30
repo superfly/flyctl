@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -883,6 +884,127 @@ func TestLaunchPythonBuildpackRequirements(t *testing.T) {
 			procfile, err := os.ReadFile(filepath.Join(res.dir, "Procfile"))
 			require.NoError(t, err)
 			assert.Contains(t, string(procfile), "web: "+tc.wantCommand+"\n")
+		})
+	}
+}
+
+func TestLaunchDockerfileStages(t *testing.T) {
+	const dockerfile = `FROM alpine AS base
+expose 3210
+FROM base AS web
+FROM alpine AS worker
+expose 9000
+VOLUME /worker-data
+`
+	worker := []appconfig.Mount{{Source: "worker_data", Destination: "/worker-data"}}
+	for _, tc := range []struct {
+		name   string
+		flags  []string
+		target string
+		port   int
+		mounts []appconfig.Mount
+	}{
+		{"last stage", nil, "", 9000, worker},
+		{"inherited", []string{"--build-target", "web"}, "web", 3210, nil},
+		{"explicit Dockerfile", []string{"--dockerfile", "Dockerfile", "--build-target", "web"}, "web", 3210, nil},
+		{"overrides", []string{"--internal-port", "5555", "--volume", "custom:/data"}, "", 5555, []appconfig.Mount{{Source: "custom", Destination: "/data"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _, err := newManifestEnv().launchFrom(t, map[string]string{"Dockerfile": dockerfile}, append([]string{"--yes"}, tc.flags...)...)
+			require.NoError(t, err)
+			cfg := loadFlyToml(t, res.dir)
+			assert.Equal(t, tc.target, cfg.DockerBuildTarget())
+			assert.Equal(t, tc.port, cfg.InternalPort())
+			assert.Equal(t, tc.mounts, cfg.Mounts)
+		})
+	}
+}
+
+func TestLaunchJSDockerfilePort(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+	const node = `{"scripts":{"start":"node server.js"}}`
+	const meteor = `{"scripts":{"start":"meteor run"}}`
+	for _, tc := range []struct {
+		name, pkg, instructions, server string
+		port                            int
+	}{
+		{"Meteor", meteor, "expose 4000", "", 3000},
+		{"Meteor with an uppercase port", meteor, "EXPOSE 4000", "", 3000},
+		{"selected stage", node, "expose 3210\nFROM node AS worker\nexpose 4000", "", 3210},
+		{"source before fallback", node, "expose 4000", "const port = 5000", 5000},
+		{"uppercase before source", node, "EXPOSE 4000", "const port = 5000", 4000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"package.json": tc.pkg,
+				"server.js":    tc.server,
+				"Dockerfile":   "FROM node AS web\n" + tc.instructions + "\n",
+			}
+			res, _, err := newManifestEnv().launchFrom(t, files, "--yes", "--build-target", "web")
+			require.NoError(t, err)
+			cfg := loadFlyToml(t, res.dir)
+			assert.Equal(t, "web", cfg.DockerBuildTarget())
+			assert.Equal(t, tc.port, cfg.InternalPort())
+			if tc.pkg == meteor {
+				assert.Equal(t, "3000", cfg.Env["PORT"])
+			} else {
+				assert.Equal(t, "NodeJS", res.manifest.Plan.ScannerFamily)
+			}
+		})
+	}
+}
+
+func TestLaunchDockerfileCopiedMount(t *testing.T) {
+	const config = copyConfigBase + "[[mounts]]\nsource='data'\ndestination='/data'\ninitial_size='10gb'\n"
+	files := map[string]string{"Dockerfile": "FROM alpine AS build\nVOLUME /data\nFROM alpine AS web\nVOLUME /temp\n"}
+	res, err := newManifestEnv().buildManifestWithFlyToml(t, files, config, "--copy-config", "--no-deploy")
+	require.NoError(t, err)
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+	assert.Equal(t, []appconfig.Mount{{Source: "data", Destination: "/data", InitialSize: "10gb"}}, loadFlyToml(t, res.dir).Mounts)
+}
+
+func TestLaunchDockerfileManifest(t *testing.T) {
+	const service = "app = 'old-app'\n[http_service]\n  internal_port = 4000\n"
+	const copied = service + "[[mounts]]\nsource='custom'\ndestination='/data'\ninitial_size='10gb'\n"
+	const dockerfile = "FROM alpine AS web\nexpose 3000\nVOLUME /var/lib/my-data\n"
+	const worker = "FROM alpine AS worker\nEXPOSE 9000\nVOLUME /worker\n"
+	data := []appconfig.Mount{{Source: "my_data", Destination: "/var/lib/my-data"}}
+	for _, tc := range []struct {
+		name, config, extra string
+		save, resume        []string
+		target              string
+		port                int
+		mounts              []appconfig.Mount
+	}{
+		{"fresh", "", "", nil, nil, "", 3000, data},
+		{"saved target", "", worker, []string{"--dockerfile", "Dockerfile", "--build-target", "web"}, nil, "web", 3000, data},
+		{"new target", "", worker, nil, []string{"--build-target", "web"}, "web", 3000, data},
+		{"overrides", "", worker, []string{"--internal-port", "5555", "--volume", "custom:/data"}, nil, "", 5555, []appconfig.Mount{{Source: "custom", Destination: "/data"}}},
+		{"copied", copied, "", nil, nil, "", 4000, []appconfig.Mount{{Source: "custom", Destination: "/data", InitialSize: "10gb"}}},
+		{"copied without mounts", service + "[deploy]\nstrategy='canary'\n", "", nil, nil, "", 4000, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			writeFiles(t, dir, map[string]string{"Dockerfile": dockerfile + tc.extra})
+			args := append([]string{"--manifest"}, tc.save...)
+			if tc.config != "" {
+				writeFiles(t, dir, map[string]string{"fly.toml": tc.config})
+				args = append(args, "--copy-config")
+			}
+			env := newManifestEnv()
+			manifest, _, err := env.launchWithConfig(t, dir, args...)
+			require.NoError(t, err)
+			writeFiles(t, dir, map[string]string{"plan.json": manifest})
+			_, _, err = env.launchWithConfig(t, dir, append([]string{"--from-manifest", "plan.json"}, tc.resume...)...)
+			require.NoError(t, err)
+			cfg := loadFlyToml(t, dir)
+			assert.Equal(t, tc.target, cfg.DockerBuildTarget())
+			assert.Equal(t, tc.port, cfg.InternalPort())
+			assert.Equal(t, tc.mounts, cfg.Mounts)
 		})
 	}
 }
