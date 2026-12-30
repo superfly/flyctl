@@ -10,11 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/spf13/pflag"
 	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command/mpg"
@@ -87,6 +89,7 @@ func (r *runner) capture(ctx context.Context, note string, stdin string, args ..
 	if err != nil {
 		return stdout.String(), fmt.Errorf("fly %s: %w", args[0]+" "+args[1], err)
 	}
+
 	return stdout.String(), nil
 }
 
@@ -106,8 +109,28 @@ type launch struct {
 	public   bool
 }
 
+// launchFlags are the fly launch flags that a template launch uses.
+var launchFlags = []string{"template", "input", "target", "name", "org", "region", "yes", "access-token", "verbose", "debug"}
+
+func checkFlags(ctx context.Context) error {
+	var unused []string
+	flag.FromContext(ctx).Visit(func(f *pflag.Flag) {
+		if !slices.Contains(launchFlags, f.Name) {
+			unused = append(unused, "--"+f.Name)
+		}
+	})
+	if len(unused) > 0 {
+		return fmt.Errorf("%s can't be used with --template", strings.Join(unused, ", "))
+	}
+
+	return nil
+}
+
 // Launch launches the template in ref, a folder or an ID in the templates repo.
 func Launch(ctx context.Context, ref string) (err error) {
+	if err := checkFlags(ctx); err != nil {
+		return err
+	}
 	streams := iostreams.FromContext(ctx)
 	out := streams.ErrOut
 	ask := streams.IsInteractive() && !flag.GetYes(ctx)
@@ -118,6 +141,7 @@ func Launch(ctx context.Context, ref string) (err error) {
 		if err != nil {
 			return err
 		}
+		defer os.RemoveAll(tmp)
 		if dir, err = Download(ctx, ref, tmp); err != nil {
 			return err
 		}
@@ -158,9 +182,9 @@ func Launch(ctx context.Context, ref string) (err error) {
 
 	l.app = flag.GetString(ctx, "name")
 	if l.app == "" {
-		l.app = t.ID + "-test-" + strings.ToLower(RandomString(4))
+		l.app = t.ID + "-" + strings.ToLower(RandomString(4))
 		for strings.ContainsAny(l.app[len(l.app)-4:], "0123456789") {
-			l.app = t.ID + "-test-" + strings.ToLower(RandomString(4))
+			l.app = t.ID + "-" + strings.ToLower(RandomString(4))
 		}
 	}
 	l.values = NewValues(l.app)
@@ -210,12 +234,13 @@ func Launch(ctx context.Context, ref string) (err error) {
 	if err := launchTarget(ctx); err != nil {
 		fmt.Fprintf(out, "\nThe launch stopped: %v\n", err)
 		if _, serr := os.Stat(l.recFile); serr == nil {
-			fmt.Fprintf(out, "To remove what it made: fly-wip destroy --template-app %s\n", l.app)
+			fmt.Fprintf(out, "To remove what it made: fly apps destroy --template-app %s\n", l.app)
 		}
 		return err
 	}
 
 	l.finish(streams.Out, time.Since(start))
+
 	return nil
 }
 
@@ -227,6 +252,7 @@ func sourceName() string {
 	if ref == "" {
 		ref = defaultRef
 	}
+
 	return repo + "@" + ref
 }
 
@@ -246,6 +272,7 @@ func chooseTarget(t *Template, target string) (string, error) {
 	default:
 		return "", fmt.Errorf("--target %q: use machine or sprite", target)
 	}
+
 	return target, nil
 }
 
@@ -265,6 +292,7 @@ func redisPlanName(ctx context.Context, key string) (string, error) {
 		}
 		keys = append(keys, k)
 	}
+
 	return "", fmt.Errorf("%s: redis plan %q isn't one of %s", TemplateFile, key, strings.Join(keys, ", "))
 }
 
@@ -322,6 +350,7 @@ func (l *launch) save() error {
 	if err := os.MkdirAll(filepath.Dir(l.recFile), 0o700); err != nil {
 		return err
 	}
+
 	return os.WriteFile(l.recFile, data, 0o600)
 }
 
@@ -559,6 +588,7 @@ func (l *launch) sprite(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, r.self, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = r.dir, r.errOut, r.errOut
 	cmd.Stdin = strings.NewReader(spriteSetup(string(script), l.values.AppURL, l.inputs))
+
 	return cmd.Run()
 }
 
@@ -574,6 +604,7 @@ func spriteSetup(script, url string, inputs []InputValue) string {
 	b.WriteString("set -e\ncat > ~/setup.sh <<'SETUP_SH'\n")
 	b.WriteString(strings.TrimRight(script, "\n"))
 	b.WriteString("\nSETUP_SH\nbash ~/setup.sh\n")
+
 	return b.String()
 }
 
@@ -603,6 +634,7 @@ func (l *launch) secrets() (map[string]string, error) {
 		out[in.Input.Name] = in.Value
 	}
 	l.keepShown(out)
+
 	return out, nil
 }
 
@@ -618,7 +650,8 @@ func (l *launch) keepShown(values map[string]string) {
 }
 
 // writeConfig writes the work copy's fly.toml: the template's, with app,
-// primary_region, the filled-in [env] and containers.json inline.
+// primary_region, the filled-in [env], and containers.json and each [[files]]
+// local_path inline.
 func (l *launch) writeConfig(env map[string]string) error {
 	path := filepath.Join(l.r.dir, ConfigFile)
 	cfg, err := appconfig.LoadConfig(filepath.Join(l.t.Dir, ConfigFile))
@@ -647,6 +680,18 @@ func (l *launch) writeConfig(env map[string]string) error {
 		}
 		cfg.MachineConfig = compact.String()
 	}
+
+	for i, f := range cfg.Files {
+		if f.LocalPath == "" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(l.r.dir, f.LocalPath))
+		if err != nil {
+			return err
+		}
+		cfg.Files[i].LocalPath, cfg.Files[i].RawValue = "", string(data)
+	}
+
 	return cfg.WriteToFile(path)
 }
 
@@ -695,5 +740,5 @@ func (l *launch) finish(out io.Writer, took time.Duration) {
 	} else {
 		fmt.Fprintf(out, "\nThe work copy of the folder: %s (fly deploy there deploys again)\n", l.r.dir)
 	}
-	fmt.Fprintf(out, "Destroy the app and everything it made: fly-wip destroy --template-app %s\n", l.app)
+	fmt.Fprintf(out, "Destroy the app and everything it made: fly apps destroy --template-app %s\n", l.app)
 }

@@ -92,6 +92,7 @@ func writeTemplate(t *testing.T, id string, files map[string]string) string {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
 	}
+
 	return dir
 }
 
@@ -164,6 +165,9 @@ func TestLoadRefuses(t *testing.T) {
 		{"image not pinned", "example", map[string]string{ConfigFile: "[build]\n  image = \"example/app:1.0\"\n"}, "must be pinned by digest"},
 		{"container image not pinned", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig, "containers.json": `{"containers":[{"name":"app"},{"name":"db","image":"mysql:8"}]}`}, `containers.json: container db: image "mysql:8" must be pinned`},
 		{"machine_config missing", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig}, `"containers.json" isn't in the folder`},
+		{"local_path missing", "example", map[string]string{ConfigFile: goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"app.conf\"\n"}, `[[files]]: local_path "app.conf" isn't in the folder`},
+		{"local_path outside", "example", map[string]string{ConfigFile: goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"../app.conf\"\n"}, `local_path "../app.conf" must be a file in the folder itself`},
+		{"local_path not text", "example", map[string]string{ConfigFile: goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"app.conf\"\n", "app.conf": "\xff\x00"}, `local_path "app.conf" must be a text file`},
 		{"extra file", "example", map[string]string{"Dockerfile": "FROM scratch\n"}, "Dockerfile isn't a file the template needs"},
 		{"no README", "example", map[string]string{"README.md": ""}, "no README.md"},
 	}

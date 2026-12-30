@@ -87,7 +87,13 @@ a volume with --volume to keep the data across restarts.
 
 --no-deploy writes fly.toml without deploying, but the app and any planned
 databases are still created; --no-db, --no-redis and --no-object-storage
-skip those.`
+skip those.
+
+--template launches a ready-made app instead: a template's ID from
+https://github.com/superfly/templates, or a folder in the same format. It
+creates the database, Redis or bucket that the template needs, sets its
+secrets and deploys it. fly asks for the template's inputs, or takes them
+from --input. Without a terminal or with --yes, it doesn't ask.`
 		short = `Create and configure a new app from source or a Docker image`
 	)
 
@@ -231,7 +237,7 @@ skip those.`
 		},
 		flag.String{
 			Name:        "template",
-			Description: "Launch an app template: a folder with fly.toml and fly-template.toml, or a template's ID in the templates repo",
+			Description: "Launch an app template: a template's ID from https://github.com/superfly/templates, or a folder in that format",
 		},
 		flag.StringArray{
 			Name:        "input",
@@ -369,6 +375,11 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 func run(ctx context.Context) (err error) {
 	if ref := flag.GetString(ctx, "template"); ref != "" {
 		return apptemplate.Launch(ctx, ref)
+	}
+	for _, name := range []string{"input", "target"} {
+		if flag.IsSpecified(ctx, name) {
+			return fmt.Errorf("--%s needs --template", name)
+		}
 	}
 
 	io := iostreams.FromContext(ctx)

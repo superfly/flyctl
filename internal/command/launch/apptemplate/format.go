@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -172,6 +173,7 @@ func Load(dir string) (*Template, error) {
 			row, col := derr.Position()
 			return nil, fmt.Errorf("%s: row %d column %d: %s", TemplateFile, row, col, derr.Error())
 		}
+
 		return nil, fmt.Errorf("%s: %w", TemplateFile, err)
 	}
 
@@ -313,6 +315,7 @@ func (t *Template) checkLogo(c *checker) {
 		case cfg.Width < 256 && cfg.Height < 256:
 			c.add("logo", "%q is %dx%d; a PNG must be at least 256 px", t.Logo, cfg.Width, cfg.Height)
 		}
+
 		return
 	}
 
@@ -701,6 +704,18 @@ func (t *Template) checkConfig(c *checker) {
 		fc.add("[build] image", "%q must be pinned by digest (@sha256:…)", image)
 	}
 
+	for _, name := range configLocalFiles(filepath.Join(t.Dir, ConfigFile)) {
+		data, err := os.ReadFile(filepath.Join(t.Dir, filepath.Base(name)))
+		switch {
+		case strings.ContainsAny(name, `/\`):
+			fc.add("[[files]]", "local_path %q must be a file in the folder itself", name)
+		case err != nil:
+			fc.add("[[files]]", "local_path %q isn't in the folder", name)
+		case !utf8.Valid(data):
+			fc.add("[[files]]", "local_path %q must be a text file", name)
+		}
+	}
+
 	mc, ok := cfg["machine_config"]
 	if !ok {
 		return
@@ -782,6 +797,7 @@ func (t *Template) checkFiles(parent *checker) {
 		if !allowed[filepath.ToSlash(rel)] {
 			c.add("", "%s isn't a file the template needs (FORMAT.md, rule 8)", filepath.ToSlash(rel))
 		}
+
 		return nil
 	})
 }
@@ -806,6 +822,7 @@ func configLocalFiles(path string) []string {
 			out = append(out, f.LocalPath)
 		}
 	}
+
 	return out
 }
 
@@ -826,6 +843,7 @@ func optionalString(c *checker, where string, table map[string]any, key string) 
 	if !isString {
 		c.add(where, "%s must be a string", key)
 	}
+
 	return s
 }
 
@@ -852,6 +870,7 @@ func stringTable(c *checker, spec map[string]any, section string) []Pair {
 		}
 		out = append(out, Pair{Name: name, Value: value})
 	}
+
 	return out
 }
 
@@ -861,5 +880,6 @@ func sortedKeys[V any](m map[string]V) []string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+
 	return keys
 }
