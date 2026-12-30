@@ -36,6 +36,7 @@ type depotWorker struct {
 	stopHealth context.CancelFunc
 	healthDone chan struct{}
 	proxy      *url.URL
+	attempts   int
 }
 
 func (w *depotWorker) connect(ctx context.Context, meta *uiex.BuilderMeta) (*client.Client, string, error) {
@@ -49,6 +50,7 @@ func (w *depotWorker) connect(ctx context.Context, meta *uiex.BuilderMeta) (*cli
 }
 
 func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error) {
+	w.attempts++
 	if w.client != nil {
 		return w.client, nil
 	}

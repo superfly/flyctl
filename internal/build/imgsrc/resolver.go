@@ -361,7 +361,11 @@ func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostre
 			if s.Name() == "depot.dev" && r.depotFallback != nil && i+1 < len(strategies) &&
 				!contextEnded(ctx) && isDepotFallbackError(err) {
 				r.depotFallback.dockerOptions = &opts
-				fmt.Fprintln(streams.ErrOut, "Depot builder setup failed; retrying with a Docker builder...")
+				if _, ok := stderrors.AsType[*depotCertificateError](err); ok {
+					fmt.Fprintln(streams.ErrOut, "After two Depot failures (x509: certificate signed by unknown authority), retrying with a Docker builder...")
+				} else {
+					fmt.Fprintln(streams.ErrOut, "Depot builder setup failed; retrying with a Docker builder...")
+				}
 
 				continue
 			}

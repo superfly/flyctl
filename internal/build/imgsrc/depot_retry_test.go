@@ -62,6 +62,8 @@ func TestDepotStatusAfterSolve(t *testing.T) {
 // while the deploy is active. Each attempt records its own IDs and finishes its
 // build before retrying.
 func TestDepotBuildRetry(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 	previousProvider := otel.GetTracerProvider()
@@ -95,7 +97,13 @@ func TestDepotBuildRetry(t *testing.T) {
 		publish          bool
 		firstBadCA       bool
 		secondBadCA      bool
+		sameIssuer       bool
 		sameWorker       bool
+		sameBuild        bool
+		proxy            bool
+		scope            depotBuilderScope
+		secrets          map[string]string
+		wantFallback     bool
 		cancelAfterFirst bool
 		wantAttempts     int
 		wantError        string
@@ -126,8 +134,15 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "raw closing connection returns final error", firstErr: rawClosing, secondErr: secondBuildFailure, wantAttempts: 2, wantError: "second Depot build failed"},
 		{name: "recovered from nested RPC closing connection", firstErr: nestedRPCClosing, wantAttempts: 2},
 		{name: "nested RPC closing connection returns final error", firstErr: nestedRPCClosing, secondErr: secondBuildFailure, wantAttempts: 2, wantError: "second Depot build failed"},
-		{name: "recovered from mismatched worker CA", firstBadCA: true, wantAttempts: 2},
+		{name: "recovered from mismatched worker CA", firstBadCA: true, sameIssuer: true, wantAttempts: 2},
 		{name: "mismatched worker CA retry limit", firstBadCA: true, secondBadCA: true, wantAttempts: 2, wantError: "x509: certificate signed by unknown authority"},
+		{name: "untrusted certificates for the same target", firstBadCA: true, secondBadCA: true, sameWorker: true, wantAttempts: 2, wantError: "x509: certificate signed by unknown authority", wantFallback: true},
+		{name: "certificate signature diagnostic", firstBadCA: true, secondBadCA: true, sameWorker: true, sameIssuer: true, wantAttempts: 2, wantError: "unknown authority"},
+		{name: "reused Depot build", firstBadCA: true, sameBuild: true, wantAttempts: 2, wantError: "unknown authority"},
+		{name: "configured HTTPS proxy", firstBadCA: true, secondBadCA: true, sameWorker: true, proxy: true, wantAttempts: 2, wantError: "unknown authority"},
+		{name: "app cache stays on Depot", firstBadCA: true, secondBadCA: true, sameWorker: true, scope: DepotBuilderScopeApp, wantAttempts: 2, wantError: "unknown authority"},
+		{name: "build secrets stay on Depot", firstBadCA: true, secondBadCA: true, sameWorker: true, secrets: map[string]string{"KEY": "value"}, wantAttempts: 2, wantError: "unknown authority"},
+		{name: "certificate failure after Solve", firstErr: eof, secondBadCA: true, sameWorker: true, wantAttempts: 2, wantError: "unknown authority"},
 		{name: "retry limit", firstErr: eof, secondErr: eof, wantAttempts: 2, wantError: "error reading from server: EOF"},
 		{name: "other unavailable", firstErr: status.Error(codes.Unavailable, "registry unavailable"), wantAttempts: 1, wantError: "registry unavailable"},
 		{name: "unexpected EOF", firstErr: status.Error(codes.Unavailable, "error reading from server: unexpected EOF"), firstStatusErr: true, wantAttempts: 1, wantError: "unexpected EOF"},
@@ -144,6 +159,9 @@ func TestDepotBuildRetry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder.Reset()
+			if tc.proxy {
+				t.Setenv("HTTPS_PROXY", "http://proxy.invalid")
+			}
 			t.Setenv("TMPDIR", t.TempDir())
 			testTimeout := 10 * time.Second
 			if tc.firstNotReady {
@@ -179,12 +197,18 @@ func TestDepotBuildRetry(t *testing.T) {
 				first:  serveDepotRetryWorker(t, firstWorker, firstWorkerID),
 				second: serveDepotRetryWorker(t, &depotRetryWorker{solveErr: tc.secondErr, digest: digest}, secondWorkerID),
 			}
+			// A matching issuer name adds a signature diagnostic to the bare
+			// unknown-authority error.
+			issuer := "unrelated CA"
+			if tc.sameIssuer {
+				issuer = "depot test"
+			}
 			if tc.firstBadCA {
-				wrongCA, _ := depotTestCert(t)
+				wrongCA, _ := depotTestCertWithSubject(t, issuer)
 				connections[first].GetActive().CaCert.Cert = wrongCA
 			}
 			if tc.secondBadCA {
-				wrongCA, _ := depotTestCert(t)
+				wrongCA, _ := depotTestCertWithSubject(t, issuer)
 				connections[second].GetActive().CaCert.Cert = wrongCA
 			}
 			finished := make(chan *cliv1.FinishBuildRequest, 3)
@@ -243,7 +267,7 @@ func TestDepotBuildRetry(t *testing.T) {
 				require.Len(t, finished, len(created))
 
 				id, ensureErr := first, tc.firstEnsureErr
-				if attempts == 2 {
+				if attempts == 2 && !tc.sameBuild {
 					id, ensureErr = second, tc.secondEnsureErr
 				}
 				attrs := make(map[string]string)
@@ -275,7 +299,8 @@ func TestDepotBuildRetry(t *testing.T) {
 				}
 				return depotBuildAttempt(ctx, streams, opts, dockerfilePath, state, scope, timeout)
 			}
-			image, err := depotBuildWithAttempt(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy", Publish: tc.publish}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, depotProvisionTimeout, attempt)
+			image, err := depotBuildWithAttempt(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy", Publish: tc.publish, BuildSecrets: tc.secrets}, dockerfile, newBuild(42, false), tc.scope, depotProvisionTimeout, attempt)
+			require.Equal(t, tc.wantFallback, isDepotFallbackError(err))
 			if tc.wantError == "" {
 				require.NoError(t, err)
 				require.Equal(t, digest, image.ID)
@@ -323,7 +348,9 @@ func TestDepotBuildRetry(t *testing.T) {
 					require.Contains(t, result.GetError().GetError(), "worker not ready")
 				case status.Code(attemptErr) == codes.Canceled:
 					require.NotNil(t, result.GetCanceled())
-				case attemptErr != nil || badCA:
+				case badCA:
+					require.Contains(t, result.GetError().GetError(), "certificate signed by unknown authority")
+				case attemptErr != nil:
 					require.NotNil(t, result.GetError())
 				default:
 					require.NotNil(t, result.GetSuccess())
@@ -379,6 +406,7 @@ func TestDepotBuildFallbackEligibility(t *testing.T) {
 		{name: "negative DNS then authentication refusal", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true}), connect.NewError(connect.CodePermissionDenied, fmt.Errorf("forbidden"))}},
 		{name: "negative DNS then other failure", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true}), io.ErrUnexpectedEOF}},
 		{name: "setup then acquisition deadline", stages: [2]string{"ensure_builder", "acquire"}, errs: [2]error{io.ErrUnexpectedEOF, errDepotWorkerDeadline}, want: true},
+		{name: "certificate failure then acquisition deadline", stages: [2]string{"tls_handshake", "acquire"}, errs: [2]error{unknownAuthority, errDepotWorkerDeadline}},
 		{name: "authentication refusal then acquisition deadline", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid token")), errDepotWorkerDeadline}},
 		{name: "acquisition deadline then authentication refusal", stages: [2]string{"acquire", "acquire"}, errs: [2]error{errDepotWorkerDeadline, connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid token"))}},
 		{name: "build interrupted before acquisition deadline", stages: [2]string{"ready", "acquire"}, errs: [2]error{connectionTimeout, errDepotWorkerDeadline}},
