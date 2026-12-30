@@ -21,6 +21,7 @@ import (
 
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/command/launch/apptemplate"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/prompt"
 )
@@ -31,19 +32,26 @@ func newDestroy() *cobra.Command {
 app has a Tigris bucket for statics, the bucket is deleted too.
 
 You're asked to confirm each app, and declining stops the command. Pass
---yes to skip the prompts; without a terminal, --yes is required.`
+--yes to skip the prompts; without a terminal, --yes is required.
+
+--template-app destroys an app that fly launch --template made on this
+computer, with the database, Redis, bucket or Sprite made for it.`
 
 		short = "Permanently destroy one or more apps"
 		usage = "destroy <app name(s)>"
 	)
 
-	destroy := command.New(usage, short, long, RunDestroy,
+	destroy := command.New(usage, short, long, runDestroy,
 		command.RequireSession)
 
 	destroy.Args = cobra.ArbitraryArgs
 
 	flag.Add(destroy,
 		flag.Yes(),
+		flag.String{
+			Name:        "template-app",
+			Description: "Destroy an app that fly launch --template made on this computer, and every service it made",
+		},
 	)
 
 	destroy.ValidArgsFunction = completion.Adapt(completion.CompleteApps)
@@ -51,6 +59,18 @@ You're asked to confirm each app, and declining stops the command. Pass
 	destroy.Aliases = []string{"delete", "remove", "rm"}
 
 	return destroy
+}
+
+func runDestroy(ctx context.Context) error {
+	app := flag.GetString(ctx, "template-app")
+	if app == "" {
+		return RunDestroy(ctx)
+	}
+	if len(flag.Args(ctx)) > 0 {
+		return errors.New("name the app with --template-app or as an argument, not both")
+	}
+
+	return apptemplate.Destroy(ctx, app)
 }
 
 // TODO: make internal once the destroy package is removed

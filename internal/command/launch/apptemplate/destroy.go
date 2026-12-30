@@ -113,13 +113,16 @@ func Destroy(ctx context.Context, app string) error {
 	if appGone {
 		fmt.Fprintf(out, "  the app %s: already gone\n", rec.App)
 	}
-	if streams.IsInteractive() && !flag.GetYes(ctx) {
-		ok, err := prompt.Confirm(ctx, "Destroy all of it?")
-		if err != nil {
+	if !flag.GetYes(ctx) {
+		switch confirmed, err := prompt.Confirm(ctx, "Destroy all of it?"); {
+		case err == nil:
+			if !confirmed {
+				return errors.New("nothing was destroyed")
+			}
+		case prompt.IsNonInteractive(err):
+			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
+		default:
 			return err
-		}
-		if !ok {
-			return errors.New("nothing was destroyed")
 		}
 	}
 
@@ -144,5 +147,6 @@ func Destroy(ctx context.Context, app string) error {
 		return err
 	}
 	fmt.Fprintf(out, "\nDestroyed %s and everything its launch made.\n", rec.App)
+
 	return nil
 }
