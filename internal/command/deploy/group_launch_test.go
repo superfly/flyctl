@@ -119,6 +119,22 @@ func TestLeaseAge(t *testing.T) {
 	}
 }
 
+func TestLaunchRenewalCountsSleep(t *testing.T) {
+	// Sleep and a backward correction can cancel out on the wall clock.
+	// Only sleep during the renewal consumes the new grant's lifetime.
+	start := leaseInstant{local: time.Now(), uptime: time.Minute}
+	wake := leaseInstant{local: start.local, uptime: start.uptime + 26*time.Second}
+	clock := launchLeaseClock{sent: start, host: start.local.Truncate(time.Second), initial: true}
+
+	deadline, verify := clock.deadline(wake, wake, clock.host.Add(39*time.Second))
+	require.False(t, verify)
+	require.Equal(t, 12*time.Second, deadline.Sub(wake.local))
+
+	deadline, verify = clock.deadline(start, wake, clock.host.Add(13*time.Second))
+	require.False(t, verify)
+	require.True(t, deadline.Before(wake.local))
+}
+
 func TestSlowLaunchRenewal(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
 	for _, tc := range []struct {

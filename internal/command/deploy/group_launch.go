@@ -32,8 +32,13 @@ type leaseInstant struct {
 	uptime time.Duration
 }
 
-func leaseNow() leaseInstant {
+// Sample uptime on the outside of both timestamps to include the whole request.
+func leaseSent() leaseInstant {
 	return leaseInstant{uptime: leaseUptime(), local: time.Now()}
+}
+
+func leaseReceived() leaseInstant {
+	return leaseInstant{local: time.Now(), uptime: leaseUptime()}
 }
 
 // Pair a host timestamp with the local start of the request that produced it.
@@ -62,7 +67,7 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 	}
 	meta := input.Config.Metadata
 	meta[deployUpdateIDMetadataKey] = ulid.Make().String()
-	started := leaseNow()
+	started := leaseSent()
 	created, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
 	canary := meta["fly_canary"] == "true"
 	if err == nil {
@@ -307,7 +312,7 @@ func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (
 			ttl = min(ttl, max(2, int(time.Until(deadline)/(3*time.Second))))
 		}
 		attempt, cancel := context.WithTimeout(ctx, time.Duration(min(5, ttl))*time.Second)
-		sent := leaseNow()
+		sent := leaseSent()
 		grant, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(attempt), md.app.Name, id, &ttl, nonce)
 		cancel()
 		conflict := nonce == "" && isReleaseCommandLeaseConflict(err)
@@ -329,7 +334,7 @@ func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine
 	if m.LeaseNonce == "" {
 		return time.Time{}, fmt.Errorf("missing lease on Machine %s", m.ID)
 	}
-	renewing := time.Now()
+	renewing := leaseSent()
 	if clock != nil {
 		ctx = flapsutil.WithLaunchRenewal(ctx)
 	}
@@ -352,7 +357,7 @@ func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine
 	expiresAt := hostExpiry
 	if clock != nil {
 		var verify bool
-		expiresAt, verify = clock.deadline(renewing, hostExpiry)
+		expiresAt, verify = clock.deadline(renewing, leaseReceived(), hostExpiry)
 		if verify {
 			// A long placement can make an expired response indistinguishable
 			// from a fresh one. Verify ownership and expiry with the host.
@@ -365,7 +370,7 @@ func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine
 			if !matches(live) || live.Data.ExpiresAt != grant.Data.ExpiresAt {
 				return time.Time{}, fmt.Errorf("lease or version changed on Machine %s", m.ID)
 			}
-			expiresAt, _ = clock.deadline(renewing, hostExpiry)
+			expiresAt, _ = clock.deadline(renewing, leaseReceived(), hostExpiry)
 		}
 	}
 	if time.Until(expiresAt) <= time.Second {
@@ -381,7 +386,7 @@ func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine
 	return expiresAt, nil
 }
 
-// A wall-clock correction between renewals must not age a new grant.
+// A wall-clock correction before or during renewal must not age a new grant.
 // Go's monotonic clock can pause during sleep. Use a counter that includes
 // sleep when available, falling back to the longer local interval.
 func leaseAge(monotonic, wall, startUptime, endUptime time.Duration) time.Duration {
@@ -392,16 +397,19 @@ func leaseAge(monotonic, wall, startUptime, endUptime time.Duration) time.Durati
 	return max(monotonic, wall)
 }
 
-func (clock launchLeaseClock) deadline(renewing, expiry time.Time) (deadline time.Time, verify bool) {
-	now := time.Now()
+func (clock launchLeaseClock) deadline(renewing, received leaseInstant, expiry time.Time) (deadline time.Time, verify bool) {
+	now := received.local
+	elapsed := func(start leaseInstant) time.Duration {
+		return leaseAge(now.Sub(start.local), now.Round(0).Sub(start.local), start.uptime, received.uptime)
+	}
 	// A 201 renews the nonce for the requested TTL. Include retries and
 	// rounding down to whole seconds, but placement predates this grant.
-	left := DefaultLeaseTtl - time.Second - max(now.Sub(renewing), now.Round(0).Sub(renewing))
+	left := DefaultLeaseTtl - time.Second - elapsed(renewing)
 	if clock.host.IsZero() {
 		return now.Add(min(left, expiry.Sub(now))), false
 	}
 	window := expiry.Sub(clock.host)
-	age := leaseAge(now.Sub(clock.sent.local), now.Round(0).Sub(clock.sent.local), clock.sent.uptime, leaseUptime())
+	age := elapsed(clock.sent)
 	if window < DefaultLeaseTtl || window > DefaultLeaseTtl+age+time.Second {
 		return time.Time{}, false
 	}
