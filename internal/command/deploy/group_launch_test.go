@@ -135,6 +135,22 @@ func TestLaunchRenewalCountsSleep(t *testing.T) {
 	require.True(t, deadline.Before(wake.local))
 }
 
+func TestRenewalClockDrift(t *testing.T) {
+	start := leaseInstant{local: time.Now(), uptime: time.Minute}
+	age := time.Minute - 4*time.Millisecond
+	received := leaseInstant{local: start.local.Add(age), uptime: start.uptime + age}
+	renewing := leaseInstant{local: received.local.Add(-18 * time.Millisecond), uptime: received.uptime - 18*time.Millisecond}
+	clock := launchLeaseClock{sent: start, host: time.Unix(100, 0)}
+	// Grants at 100.995s and 161.001s look 61s apart on the wire.
+	deadline, verify := clock.deadline(renewing, received, time.Unix(174, 0))
+	require.False(t, verify)
+	require.Equal(t, 12*time.Second-18*time.Millisecond, deadline.Sub(received.local))
+
+	// Another full second cannot be explained by rounding.
+	deadline, _ = clock.deadline(renewing, received, time.Unix(175, 0))
+	require.True(t, deadline.IsZero())
+}
+
 func TestSlowLaunchRenewal(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
 	for _, tc := range []struct {

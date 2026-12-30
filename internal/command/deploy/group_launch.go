@@ -409,13 +409,15 @@ func (clock launchLeaseClock) deadline(renewing, received leaseInstant, expiry t
 		return now.Add(min(left, expiry.Sub(now))), false
 	}
 	window := expiry.Sub(clock.host)
-	age := elapsed(clock.sent)
-	if window < DefaultLeaseTtl || window > DefaultLeaseTtl+age+time.Second {
+	remaining := window - time.Second - elapsed(clock.sent)
+	// A small clock drift across a second boundary can make 59.996s
+	// look like 61s between host stamps. Compare whole seconds only
+	// when rejecting implausibly long grants, never for the deadline.
+	if window < DefaultLeaseTtl || remaining.Truncate(time.Second) > DefaultLeaseTtl {
 		return time.Time{}, false
 	}
 	// If placement obscures the grant's age, verify it before starting
 	// background refresh. Later checks also respect the saved host bound.
-	remaining := window - time.Second - age
 	if clock.initial {
 		return now.Add(left), remaining <= time.Second && left > time.Second
 	}

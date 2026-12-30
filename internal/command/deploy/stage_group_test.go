@@ -18,7 +18,7 @@ import (
 )
 
 func TestStageGroup(t *testing.T) {
-	for _, kind := range []string{"allowed", "replacement clock behind", "renewal retry", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed", "changed after start"} {
+	for _, kind := range []string{"allowed", "replacement clock behind", "renewal retry", "clock drift", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed", "changed after start"} {
 		run := func(t *testing.T) {
 			old := testFlyLaunchMachine("old")
 			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "worker"
@@ -57,6 +57,10 @@ func TestStageGroup(t *testing.T) {
 				if kind == "renewal retry" {
 					time.Sleep(5 * time.Second)
 					staged.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+				}
+				if kind == "clock drift" {
+					// Create just before a host second rolls over.
+					staged.CreatedAt = time.Now().Add(990 * time.Millisecond).UTC().Format(time.RFC3339)
 				}
 				if kind == "replacement clock behind" {
 					staged.CreatedAt = time.Now().Add(-26 * time.Second).UTC().Format(time.RFC3339)
@@ -105,6 +109,14 @@ func TestStageGroup(t *testing.T) {
 					return delayedLaunchRenewal(renewals, nonce, "v2", deleted && !started)
 				}
 				g := grant(id, "v2")
+				if kind == "clock drift" {
+					// A 20ms gain over the minute crosses another host second.
+					offset := 990 * time.Millisecond
+					if *ttl == 13 && deleted {
+						offset += 20 * time.Millisecond
+					}
+					g.Data.ExpiresAt = time.Now().Add(offset).Unix() + int64(*ttl)
+				}
 				if kind == "replacement clock behind" {
 					g.Data.ExpiresAt = time.Now().Unix() - 26 + 13
 				}
@@ -120,6 +132,9 @@ func TestStageGroup(t *testing.T) {
 			client.DestroyFunc = func(c context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
 				deadline, ok := c.Deadline()
 				require.True(t, ok && time.Until(deadline) > 65*time.Second)
+				if kind == "clock drift" {
+					time.Sleep(time.Minute - 5*time.Millisecond)
+				}
 				deleted = true
 				calls = append(calls, "delete:"+in.ID)
 				require.Equal(t, "old-lease", nonce)
@@ -203,7 +218,7 @@ func TestStageGroup(t *testing.T) {
 			require.Contains(t, flyerr.GetErrorSuggestion(retryErr), "Another replacement may already be running")
 		}
 		t.Run(kind, func(t *testing.T) {
-			if kind == "renewal retry" {
+			if kind == "renewal retry" || kind == "clock drift" {
 				// Initialize the state waiter's process signal listener outside synctest.
 				defer ctrlc.Hook(func() {}).Done()
 				synctest.Test(t, run)
