@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/azazeal/pause"
@@ -125,7 +126,7 @@ func StartDaemon(ctx context.Context) (*Client, error) {
 		logger.Debugf("started agent process (pid: %d, log: %s)", cmd.Process.Pid, logFile)
 	}
 
-	switch client, err := waitForClient(ctx); {
+	switch client, err := waitForClient(ctx, DefaultClient); {
 	case err == nil:
 		return client, nil
 	case ctx.Err() != nil:
@@ -164,6 +165,15 @@ func expectedIfSocketPathTooLong(err error, socket string) error {
 	}
 
 	return err
+}
+
+// UnixSocketsBlocked reports whether err means the system refused to create a
+// unix socket at all, as some sandboxes do. No socket path works there, unlike
+// a refusal to bind or connect to one path.
+func UnixSocketsBlocked(err error) bool {
+	var se *os.SyscallError
+
+	return errors.As(err, &se) && se.Syscall == "socket" && errors.Is(se.Err, syscall.EPERM)
 }
 
 type alreadyStartingError struct{ error }
@@ -257,16 +267,25 @@ func (se *startError) Description() string {
 	return sb.String()
 }
 
-func waitForClient(ctx context.Context) (*Client, error) {
+func waitForClient(ctx context.Context, dial func(context.Context) (*Client, error)) (*Client, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("waiting for agent client: %w", context.DeadlineExceeded))
 	defer cancel()
 
+	blocked := false
 	for ctx.Err() == nil {
 		pause.For(ctx, 50*time.Millisecond)
 
-		if c, err := DefaultClient(ctx); err == nil {
+		c, err := dial(ctx)
+		if err == nil {
 			return c, nil
 		}
+		blocked = blocked || UnixSocketsBlocked(err)
+	}
+
+	// This side can't dial whatever the agent does, and an agent started from
+	// here is under the same restriction.
+	if blocked {
+		return nil, flyerr.Expected(ctx.Err())
 	}
 
 	return nil, ctx.Err()

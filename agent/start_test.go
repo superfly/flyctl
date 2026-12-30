@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,6 +100,38 @@ func TestStartFailureWithOverlongSocketPathIsExpected(t *testing.T) {
 	if flyerr.IsExpected(short) {
 		t.Fatal("an ordinary start failure must still be reported")
 	}
+}
+
+// Where the system refuses to create unix sockets, the agent can't bind and
+// this side can't dial. Neither is a flyctl bug.
+func TestStartFailureWithUnixSocketsBlockedIsExpected(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dialErr error
+		want    bool
+	}{
+		{"socket creation refused", dialError("socket", syscall.EPERM), true},
+		{"connection to this path refused", dialError("connect", syscall.EPERM), false},
+		{"out of file descriptors", dialError("socket", syscall.EMFILE), false},
+		{"agent not running", ErrAgentNotRunning, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+
+			_, err := waitForClient(ctx, func(context.Context) (*Client, error) { return nil, tc.dialErr })
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("waitForClient() error = %v, want the deadline", err)
+			}
+			if got := flyerr.IsExpected(&startError{error: err}); got != tc.want {
+				t.Fatalf("expected = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func dialError(call string, errno syscall.Errno) error {
+	return &net.OpError{Op: "dial", Net: "unix", Err: os.NewSyscallError(call, errno)}
 }
 
 func TestAgentCommandProcessGroup(t *testing.T) {
