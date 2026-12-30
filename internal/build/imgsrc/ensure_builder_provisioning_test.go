@@ -13,7 +13,10 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 func TestEnsureBuilderDuringProvisioning(t *testing.T) {
@@ -116,7 +119,7 @@ func TestEnsureBuilderDuringProvisioning(t *testing.T) {
 }
 
 func TestEnsureBuilderStopsWaiting(t *testing.T) {
-	for _, scenario := range []string{"canceled", "same name with a new ID", "incompatible builder", "forbidden"} {
+	for _, scenario := range []string{"canceled", "timeout", "same name with a new ID", "incompatible builder", "forbidden"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(testingContext(t))
@@ -136,7 +139,7 @@ func TestEnsureBuilderStopsWaiting(t *testing.T) {
 					},
 					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
 						reads++
-						if reads == 1 {
+						if reads == 1 || scenario == "timeout" {
 							return nil, nil
 						}
 						if scenario == "forbidden" {
@@ -154,14 +157,25 @@ func TestEnsureBuilderStopsWaiting(t *testing.T) {
 				if scenario == "canceled" {
 					time.AfterFunc(time.Second, cancel)
 				}
+				recorder := recordBuilderSpans(t)
+				ctx, command := tracing.CMDSpan(ctx, "cmd.deploy")
+				defer command.End()
 				start := time.Now()
 				_, _, err := p.EnsureBuilder(ctx, "iad", false)
 				require.ErrorIs(t, err, ErrWaitingForBuilder)
+				span := builderSpan(t, recorder, "ensure_builder")
+				require.Equal(t, codes.Error, span.Status().Code)
 				switch scenario {
 				case "canceled":
 					require.ErrorIs(t, err, context.Canceled)
 					require.Equal(t, time.Second, time.Since(start))
 					require.Equal(t, 1, reads)
+				case "timeout":
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.NoError(t, ctx.Err())
+					require.Contains(t, span.Attributes(), attribute.String("failure.context_state", "deadline"))
+					require.Contains(t, span.Attributes(), attribute.Bool("failure.deadline_elapsed", true))
+					require.Contains(t, span.Attributes(), attribute.String("context.cause.type", "deadline"))
 				case "same name with a new ID":
 					require.ErrorContains(t, err, "builder changed")
 				case "incompatible builder":
