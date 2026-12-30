@@ -154,6 +154,21 @@ func isDepotFallbackError(err error) bool {
 	return errors.As(err, &fallbackErr)
 }
 
+// Only a direct ListWorkers failure can carry this marker. The assigned
+// target identifies the route requested, not the peer that answered.
+type depotCertificateError struct {
+	error
+	buildID, target string
+}
+
+func (e *depotCertificateError) Unwrap() error { return e.error }
+
+func repeatedDepotCertificateError(first, second error) bool {
+	var a, b *depotCertificateError
+	return errors.As(first, &a) && errors.As(second, &b) &&
+		a.buildID != b.buildID && a.target == b.target
+}
+
 func isDepotAcquisitionDNSNotFound(err error) bool {
 	var dnsErr *net.DNSError
 	return connect.CodeOf(err) == connect.CodeUnavailable && errors.As(err, &dnsErr) &&
@@ -179,14 +194,19 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 	// Once a worker reached readiness the first attempt may have run customer build steps.
 	firstCode := connect.CodeOf(firstErr)
 	firstAuthRefusal := firstCode == connect.CodeUnauthenticated || firstCode == connect.CodePermissionDenied
-	acquireDeadline := firstStage != "ready" && !firstAuthRefusal && errors.Is(err, errDepotWorkerDeadline)
+	// An acquisition timeout on the retry doesn't confirm a certificate failure.
+	firstCertificate := firstStage == "tls_handshake" && isDepotUnknownAuthorityHandshake(firstErr)
+	acquireDeadline := firstStage != "ready" && !firstAuthRefusal && !firstCertificate && errors.Is(err, errDepotWorkerDeadline)
 	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
 	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
 	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)
 	repeatedDeadline := isDepotTLSHandshakeDeadline(firstErr) && isDepotTLSHandshakeDeadline(err)
+	// An org Docker builder can't guarantee app-scoped caching or BuildKit secrets.
+	repeatedCertificate := scope == DepotBuilderScopeOrganization && len(opts.BuildSecrets) == 0 &&
+		repeatedDepotCertificateError(firstErr, err)
 	repeatedDNSNotFound := firstStage == "acquire" && buildState.BuilderMeta.DepotConnectionStage == "acquire" &&
 		isDepotAcquisitionDNSNotFound(firstErr) && isDepotAcquisitionDNSNotFound(err)
-	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset || repeatedDeadline)) {
+	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset || repeatedDeadline || repeatedCertificate)) {
 		err = &depotFallbackError{err: err}
 	}
 
@@ -246,7 +266,13 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	stop()
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, !errors.Is(buildErr, errDepotProxyForbidden), errors.Wrap(buildErr, "connecting to Depot builder")
+		err := errors.Wrap(buildErr, "connecting to Depot builder")
+		target := buildState.BuilderMeta.DepotAcquisitionTarget
+		if build.ID != "" && target != "" && !contextEnded(provisionCtx) && buildkit.directUnknownAuthority(buildErr) {
+			err = &depotCertificateError{error: err, buildID: build.ID, target: target}
+		}
+
+		return nil, !errors.Is(buildErr, errDepotProxyForbidden), err
 	}
 
 	tb := render.NewTextBlock(ctx, "Building image with Depot")
@@ -266,6 +292,19 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, hostname, false)
 
 	return image, false, err
+}
+
+func (w *depotWorker) directUnknownAuthority(err error) bool {
+	// A later probe could mask an earlier failure. Exclude configured HTTPS
+	// proxies even when NO_PROXY bypassed the proxy for this worker.
+	if w.attempts != 1 || w.client == nil || w.machine.Cert == "" ||
+		w.proxy != nil || os.Getenv("HTTPS_PROXY") != "" || os.Getenv("https_proxy") != "" {
+		return false
+	}
+	st, ok := grpcerrors.AsGRPCStatus(err)
+
+	return ok && st.Code() == codes.Unavailable &&
+		st.Message() == `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`
 }
 
 func isDepotConnectionLoss(err error) bool {

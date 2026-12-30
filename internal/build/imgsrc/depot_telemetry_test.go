@@ -472,6 +472,21 @@ func TestDepotUnknownAuthorityHandshake(t *testing.T) {
 	}
 }
 
+func TestDirectUnknownAuthority(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	const message = `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`
+	worker := &depotWorker{client: new(client.Client), attempts: 1}
+	worker.machine.Cert = "configured"
+	err := status.Error(codes.Unavailable, message)
+	require.True(t, worker.directUnknownAuthority(fmt.Errorf("failed to list workers: %w", err)))
+	require.False(t, worker.directUnknownAuthority(errors.New(message)))
+	require.False(t, worker.directUnknownAuthority(status.Error(codes.PermissionDenied, message)))
+	require.False(t, worker.directUnknownAuthority(status.Error(codes.Unavailable, message+" additional detail")))
+	worker.attempts++
+	require.False(t, worker.directUnknownAuthority(err))
+}
+
 func TestDepotTLSHandshakeEOFLimit(t *testing.T) {
 	fakeDepotAPI(t, serveDepotHandshakeEOF(t, "builder.test"))
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -575,9 +590,14 @@ func fakeDepotAPI(t *testing.T, connection *cliv1.GetBuildKitConnectionResponse)
 
 func depotTestCert(t *testing.T, serverNames ...string) (string, string) {
 	t.Helper()
+	return depotTestCertWithSubject(t, "depot test", serverNames...)
+}
+
+func depotTestCertWithSubject(t *testing.T, subject string, serverNames ...string) (string, string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "depot test"}, DNSNames: append([]string{"builder.test"}, serverNames...), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: subject}, DNSNames: append([]string{"builder.test"}, serverNames...), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
