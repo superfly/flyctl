@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 func newBuildersTestClient(t *testing.T, handler http.HandlerFunc) (context.Context, *Client) {
@@ -85,6 +86,19 @@ func TestFinishBuild_ErrorMessages(t *testing.T) {
 		assert.NotContains(t, err.Error(), "ensure depot builder failed")
 		assert.NotContains(t, err.Error(), "create build failed")
 		assert.NotContains(t, err.Error(), "please try again")
+		assert.False(t, flyerr.IsExpected(err))
+	})
+
+	t.Run("app deleted during the build", func(t *testing.T) {
+		ctx, client := newBuildersTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<!DOCTYPE html>\n<html></html>"))
+		})
+
+		resp, err := client.FinishBuild(ctx, FinishBuildRequest{AppName: "my-app"})
+		require.Nil(t, resp)
+		require.EqualError(t, err, `finish build failed (status 404): could not find app "my-app", it may have been deleted during the build`)
+		assert.True(t, flyerr.IsExpected(err))
 	})
 
 	t.Run("decode error on 200", func(t *testing.T) {
