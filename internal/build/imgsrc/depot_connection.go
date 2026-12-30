@@ -79,7 +79,7 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 		if err == nil {
 			probes++
 			started = time.Now()
-			hostname, err = workerHostname(ctx, c)
+			hostname, err = workerHostname(withReadinessProbe(ctx), c)
 			probeTime += time.Since(started)
 		}
 		if err == nil {

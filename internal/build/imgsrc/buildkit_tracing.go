@@ -40,7 +40,7 @@ func (t buildkitTracer) Start(ctx context.Context, name string, opts ...trace.Sp
 	}
 	switch name {
 	case "moby.buildkit.v1.Control/Solve", "moby.buildkit.v1.Control/ListWorkers", "moby.buildkit.v1.Control/Status", "moby.buildkit.v1.Control/Session":
-		span = buildkitTransportSpan{Span: span}
+		span = buildkitTransportSpan{Span: span, readinessProbe: isReadinessProbe(ctx)}
 		ctx = trace.ContextWithSpan(ctx, span)
 	}
 	if name == "moby.buildkit.v1.Control/Solve" {
@@ -49,6 +49,20 @@ func (t buildkitTracer) Start(ctx context.Context, name string, opts ...trace.Sp
 	}
 
 	return ctx, span
+}
+
+type readinessProbeKey struct{}
+
+// withReadinessProbe marks a ListWorkers call as a check on whether a new
+// Depot worker is ready yet.
+func withReadinessProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readinessProbeKey{}, true)
+}
+
+func isReadinessProbe(ctx context.Context) bool {
+	probe, _ := ctx.Value(readinessProbeKey{}).(bool)
+
+	return probe
 }
 
 type solveContextKey struct{}
