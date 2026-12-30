@@ -11,6 +11,7 @@ import (
 	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag/completion"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -65,6 +66,9 @@ destroyed too.`
 func runDestroy(ctx context.Context) error {
 	if !flag.GetBool(ctx, "template-app") {
 		return RunDestroy(ctx)
+	}
+	if flag.IsSpecified(ctx, flagnames.AccessToken) {
+		return errors.New("--access-token can't be used with --template-app: the commands the destroy runs use FLY_ACCESS_TOKEN or the saved login, so set FLY_ACCESS_TOKEN instead")
 	}
 	apps := flag.Args(ctx)
 	if len(apps) == 0 {
