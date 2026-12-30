@@ -735,6 +735,9 @@ func TestDestroyBlueMachinesStopsRefreshAfterFallbackOrNotFound(t *testing.T) {
 	for _, tc := range []string{"not found", "force destroy"} {
 		t.Run(tc, func(t *testing.T) {
 			client := &mock.FlapsClient{
+				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+					return &fly.Machine{ID: id, Version: "v1", State: fly.MachineStateDestroyed}, nil
+				},
 				DestroyFunc: func(_ context.Context, _ string, _ fly.RemoveMachineInput, nonce string) error {
 					if tc == "not found" {
 						return &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}
@@ -752,7 +755,7 @@ func TestDestroyBlueMachinesStopsRefreshAfterFallbackOrNotFound(t *testing.T) {
 			bg := newBlueGreenStrategy(client, 1)
 			defer bg.ctrlcHook.Done()
 			m := bg.blueMachines[0].leasableMachine.Machine()
-			m.LeaseNonce = "original"
+			m.LeaseNonce, m.Version = "original", "v1"
 			if tc == "force destroy" {
 				m.HostStatus = fly.HostStatusUnreachable
 			}

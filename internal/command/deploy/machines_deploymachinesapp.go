@@ -713,6 +713,9 @@ type machineUpdateEntry struct {
 	previousMachine *fly.Machine
 	leasableMachine machine.LeasableMachine
 	launchInput     *fly.LaunchMachineInput
+
+	// A bluegreen lookup miss requires fresh checks through the rest of teardown.
+	blueLookupErr error
 }
 
 type machineUpdateEntries []*machineUpdateEntry

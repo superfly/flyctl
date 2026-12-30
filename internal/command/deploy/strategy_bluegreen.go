@@ -905,13 +905,13 @@ func (bg *blueGreen) CordonBlueMachines(ctx context.Context) error {
 			// 408 leaves the machine uncordoned, which prolongs the window
 			// where blue is still taking traffic after green went ready.
 			err := retry.Do(
-				func() error { return gm.leasableMachine.Cordon(ctx) },
+				func() error { return bg.writeBlue(ctx, gm, gm.leasableMachine.Cordon) },
 				retry.Context(ctx),
 				retry.Attempts(bg.teardownRetryAttempts),
 				retry.Delay(bg.teardownRetryDelay),
 				retry.MaxDelay(10*time.Second),
 				retry.DelayType(retry.BackOffDelay),
-				retry.RetryIf(flapsutil.IsTransientFlapsError),
+				retry.RetryIf(retryBlueWrite),
 				retry.LastErrorOnly(true),
 				retry.OnRetry(func(n uint, err error) {
 					fmt.Fprintf(bg.io.ErrOut, "  Retrying cordon for machine %s (attempt %d/%d): %v\n",
@@ -960,8 +960,16 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 			}
 			// Do not replay a POST with no response. The generic network
 			// substring check can even match "eof" in the app's URL.
+			lm := gm.leasableMachine
+			attempts := 0
+			var miss error
 			err := retry.Do(
-				func() error { return gm.leasableMachine.Stop(fly.WithoutHTTPRetries(ctx), bg.stopSignal) },
+				func() error {
+					attempts++
+					return bg.writeBlue(fly.WithoutHTTPRetries(ctx), gm, func(ctx context.Context) error {
+						return lm.Stop(ctx, bg.stopSignal)
+					})
+				},
 				retry.Context(ctx),
 				retry.Attempts(bg.teardownRetryAttempts),
 				retry.Delay(bg.teardownRetryDelay),
@@ -969,21 +977,39 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 				retry.DelayType(retry.BackOffDelay),
 				retry.RetryIf(func(err error) bool {
 					var response *flaps.FlapsError
-					return errors.As(err, &response) && response.ResponseStatusCode != 0 && flapsutil.IsTransientFlapsError(err)
+					if miss != nil || !retry.IsRecoverable(err) || !errors.As(err, &response) || response.ResponseStatusCode == 0 {
+						return false
+					}
+					if response.ResponseStatusCode == http.StatusNotFound {
+						if attempts != 1 || !lm.HasLease() || lm.Machine().State != fly.MachineStateStarted {
+							return false
+						}
+						miss = err
+
+						return true
+					}
+
+					return flapsutil.IsTransientFlapsError(err)
 				}),
 				retry.LastErrorOnly(true),
 				retry.OnRetry(func(n uint, err error) {
 					fmt.Fprintf(bg.io.ErrOut, "  Retrying stop for machine %s (attempt %d/%d): %v\n",
-						bg.colorize.Bold(gm.leasableMachine.FormattedMachineId()), n+2, bg.teardownRetryAttempts, err)
+						bg.colorize.Bold(lm.FormattedMachineId()), n+2, bg.teardownRetryAttempts, err)
 				}),
 			)
 			if err != nil {
-				id := gm.leasableMachine.Machine().ID
+				id := lm.Machine().ID
 				tracing.RecordError(ctx, span, err, "failed to stop blue machine")
+				if miss != nil && attempts > 1 {
+					err = fmt.Errorf("%w (stop retry: %w)", miss, err)
+				}
 				cause := fmt.Errorf("failed to stop machine %s: %w", id, err)
 				mu.Lock()
 				bg.stopErrors[id] = cause
 				mu.Unlock()
+				if bg.isAborted() {
+					return ErrAborted
+				}
 				fmt.Fprintf(bg.io.ErrOut, "  [warn] %v\n  Inspect with: fly machine status -a %s %s\n", cause, bg.app.Name, id)
 			}
 
@@ -996,6 +1022,57 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// The tag, cordon and stop phases run in order, with one worker per entry.
+// Once a lookup misses, the ID alone cannot identify the original run.
+func (bg *blueGreen) writeBlue(ctx context.Context, entry *machineUpdateEntry, write func(context.Context) error) error {
+	if entry.blueLookupErr != nil {
+		return bg.verifiedBlueWrite(ctx, entry.leasableMachine, fly.MachineStateStarted, write)
+	}
+	err := write(ctx)
+	if isFlapsNotFound(err) {
+		entry.blueLookupErr = err
+	}
+
+	return err
+}
+
+func retryBlueWrite(err error) bool {
+	return retry.IsRecoverable(err) && (isFlapsNotFound(err) || flapsutil.IsTransientFlapsError(err))
+}
+
+// Recheck after any backoff. A failed read is not a failed write and must
+// never itself authorize a retry.
+func (bg *blueGreen) verifiedBlueWrite(ctx context.Context, lm machine.LeasableMachine, state string, write func(context.Context) error) error {
+	// Cleanup can start without a listed host status. The fresh read
+	// below must always confirm a healthy host before we write.
+	if !lm.HasLease() || (state == fly.MachineStateStarted && !hostIsOk(lm.Machine())) {
+		return retry.Unrecoverable(errors.New("cannot verify the original machine and lease"))
+	}
+	ctx, cancel := context.WithCancel(fly.WithoutHTTPRetries(ctx))
+	defer cancel()
+	go bg.cancelOnAbort(ctx, cancel)
+	expires, err := bg.verifyBlueState(ctx, lm, state)
+	if bg.isAborted() {
+		return retry.Unrecoverable(ErrAborted)
+	}
+	if err != nil {
+		return retry.Unrecoverable(fmt.Errorf("could not verify machine %s: %w", lm.Machine().ID, err))
+	}
+	// An expired nonce does not prevent a write. Leave a second of margin.
+	bounded, done := context.WithDeadline(ctx, expires.Add(-time.Second))
+	defer done()
+	if err := bounded.Err(); err != nil {
+		return retry.Unrecoverable(err)
+	}
+
+	err = write(bounded)
+	if err != nil && bg.isAborted() {
+		return retry.Unrecoverable(errors.Join(ErrAborted, err))
+	}
+
+	return err
 }
 
 func withUnconfirmedStops(err error, pending map[string]error) error {
@@ -1185,13 +1262,20 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr
 	}
 	results := make(chan stopResult, len(waitable))
 	machineIDToState := map[string]string{}
-	pending := maps.Clone(bg.stopErrors)
-	for _, lm := range waitable.machines() {
+	pending := make(map[string]error)
+	maps.Copy(pending, bg.stopErrors)
+	for _, entry := range waitable {
+		lm := entry.leasableMachine
 		id, m := lm.FormattedMachineId(), lm.Machine()
 		machineIDToState[id] = m.State
+		// A recovered lookup still requires evidence that this run stopped.
+		if pending[m.ID] == nil && entry.blueLookupErr != nil {
+			pending[m.ID] = fmt.Errorf("machine %s: %w", m.ID, entry.blueLookupErr)
+		}
+		guarded := pending[m.ID] != nil
 		go func() {
 			var err error
-			if bg.stopErrors[m.ID] != nil {
+			if guarded {
 				err = bg.observeBlueStop(waitCtx, m)
 			} else {
 				err = machine.WaitForStartOrStop(waitCtx, bg.app.Name, m, "stop", timeout)
@@ -1262,9 +1346,51 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr
 	}
 }
 
-// Recheck in the destroy worker: siblings may have spent the remaining
-// wait budget or outlasted our lease while this Machine was queued.
-func (bg *blueGreen) verifyBlueStop(ctx context.Context, lm machine.LeasableMachine) (time.Time, error) {
+// A DELETE and the next GET can both hit a stale replica. Neither a
+// missing record nor a Machine stuck in destroying proves removal.
+func (bg *blueGreen) blueGone(ctx context.Context, m *fly.Machine) (bool, error) {
+	ctx, cancel := context.WithCancel(fly.WithoutHTTPRetries(ctx))
+	defer cancel()
+	go bg.cancelOnAbort(ctx, cancel)
+	for range 2 {
+		read, done := context.WithTimeout(ctx, bg.hostStatusTimeout)
+		current, err := bg.flaps.Get(read, bg.app.Name, m.ID)
+		readErr := read.Err()
+		done()
+		if bg.isAborted() {
+			return false, ErrAborted
+		}
+		if readErr != nil {
+			return false, readErr
+		}
+		if isFlapsNotFound(err) || errors.Is(err, flaps.ErrFlapsNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if current == nil || current.ID != m.ID || blueStopVersion(m) == "" || blueStopVersion(current) != blueStopVersion(m) {
+			return false, errors.New("could not confirm machine identity")
+		}
+		switch current.State {
+		case fly.MachineStateDestroyed:
+			return true, nil
+		case fly.MachineStateDestroying:
+			continue
+		case fly.MachineStateStopped:
+			if sameBlueRun(m, current) {
+				return false, nil
+			}
+		}
+
+		return false, errors.New("could not confirm the original stopped machine")
+	}
+
+	return false, errors.New("could not confirm machine removal")
+}
+
+// Check the same lease, version and run before writing again.
+func (bg *blueGreen) verifyBlueState(ctx context.Context, lm machine.LeasableMachine, state string) (time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
@@ -1289,8 +1415,8 @@ func (bg *blueGreen) verifyBlueStop(ctx context.Context, lm machine.LeasableMach
 	if deadline, _ := ctx.Deadline(); !time.Now().Before(deadline) {
 		return time.Time{}, context.DeadlineExceeded
 	}
-	if !sameBlueRun(m, current) || current.State != fly.MachineStateStopped || lease.Data.ExpiresAt <= time.Now().Unix() {
-		return time.Time{}, errors.New("could not confirm a stopped machine under the original lease")
+	if !sameBlueRun(m, current) || current.State != state || lease.Data.ExpiresAt <= time.Now().Unix() {
+		return time.Time{}, fmt.Errorf("could not confirm a %s machine under the original lease", state)
 	}
 
 	return time.Unix(lease.Data.ExpiresAt, 0), ctx.Err()
@@ -1305,7 +1431,8 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 		WithMaxGoroutines(bg.maxConcurrent)
 
 	// Workers read stopErrors and remove only confirmed deletions from pending.
-	pending := maps.Clone(bg.stopErrors)
+	pending := make(map[string]error)
+	maps.Copy(pending, bg.stopErrors)
 	var mu sync.Mutex
 	for _, gm := range bg.blueMachines {
 		p.Go(func() error {
@@ -1313,51 +1440,24 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 				return ErrAborted
 			}
 
-			// Do not force or replay cleanup after a lost stop response. A
-			// Machine that starts again must be allowed to refuse deletion.
 			lm := gm.leasableMachine
-			if cause := bg.stopErrors[lm.Machine().ID]; cause != nil {
-				cleanup, cancel := context.WithDeadline(ctx, bg.stopDeadline)
-				defer cancel()
-				go bg.cancelOnAbort(cleanup, cancel)
-				expires, err := bg.verifyBlueStop(cleanup, lm)
-				if bg.isAborted() {
-					return errors.Join(ErrAborted, cause)
-				}
-				if err != nil {
-					return fmt.Errorf("%w (cleanup skipped: %w)", cause, err)
-				}
-				// An expired nonce does not prevent deletion. As in canary
-				// cleanup, leave a second of margin on the verified lease.
-				remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(cleanup), expires.Add(-time.Second))
-				defer stop()
-				if err := remove.Err(); err != nil {
-					return fmt.Errorf("%w (cleanup skipped: %w)", cause, err)
-				}
-				if err := lm.Destroy(remove, false); err != nil {
-					if !isFlapsNotFound(err) {
-						if bg.isAborted() {
-							err = errors.Join(err, ErrAborted)
-						}
-
-						return fmt.Errorf("could not remove stopped machine %s: %w", lm.Machine().ID, err)
-					}
-					lm.MarkDestroyed()
-				}
-				mu.Lock()
-				delete(pending, lm.Machine().ID)
-				mu.Unlock()
-
-				return nil
-			}
-
-			// Destroy is idempotent from flyctl's perspective: destroying an
-			// already-destroyed machine returns 404, which we treat as success
-			// (the desired state is "machine gone"), and the leasable-wrapper
-			// treats a machine it already destroyed as a no-op. Retrying
-			// transient failures directly translates into fewer "hanging blue
-			// machines" support tickets after otherwise-successful deploys.
+			id := lm.Machine().ID
+			cause := bg.stopErrors[id]
+			// A lost stop response still allows only a single non-forced delete.
+			// After any 404, never fall back to an unleased or forced retry.
 			destroyOp := func() error {
+				if cause != nil || gm.blueLookupErr != nil {
+					cleanup := ctx
+					if !bg.stopDeadline.IsZero() {
+						var cancel context.CancelFunc
+						cleanup, cancel = context.WithDeadline(ctx, bg.stopDeadline)
+						defer cancel()
+					}
+
+					return bg.verifiedBlueWrite(cleanup, lm, fly.MachineStateStopped, func(ctx context.Context) error {
+						return lm.Destroy(ctx, false)
+					})
+				}
 				forceDestroy := func() error {
 					// The exact call behind `fly machine destroy --force`:
 					// kill=true and no nonce.
@@ -1387,25 +1487,48 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 				default:
 					err = forceDestroy()
 				}
-				if err != nil && !isFlapsNotFound(err) {
+				if err != nil {
 					return err
 				}
 
-				// A 404 or a successful unleased destroy also means the Machine
-				// is gone. Stop refreshing its lease before deferred cleanup.
 				lm.MarkDestroyed()
 
 				return nil
 			}
 
 			err := retry.Do(
-				destroyOp,
+				func() error {
+					err := destroyOp()
+					if !retry.IsRecoverable(err) || !isFlapsNotFound(err) {
+						return err
+					}
+					gm.blueLookupErr = err
+					gone, checkErr := bg.blueGone(ctx, lm.Machine())
+					if checkErr != nil {
+						return retry.Unrecoverable(checkErr)
+					}
+					if !gone {
+						return err
+					}
+					lm.MarkDestroyed()
+
+					return nil
+				},
 				retry.Context(ctx),
 				retry.Attempts(bg.teardownRetryAttempts),
 				retry.Delay(bg.teardownRetryDelay),
 				retry.MaxDelay(10*time.Second),
 				retry.DelayType(retry.BackOffDelay),
-				retry.RetryIf(flapsutil.IsTransientFlapsError),
+				retry.RetryIf(func(err error) bool {
+					if cause != nil || !retry.IsRecoverable(err) {
+						return false
+					}
+					if gm.blueLookupErr != nil {
+						return isFlapsNotFound(err)
+					}
+
+					return flapsutil.IsTransientFlapsError(err)
+				}),
 				retry.LastErrorOnly(true),
 				retry.OnRetry(func(n uint, err error) {
 					fmt.Fprintf(bg.io.ErrOut, "  Retrying destroy for machine %s (attempt %d/%d): %v\n",
@@ -1418,11 +1541,20 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to destroy blue machine")
+				if cause != nil {
+					return fmt.Errorf("%w (cleanup skipped: %w)", cause, err)
+				}
+				if gm.blueLookupErr != nil {
+					pending[lm.Machine().ID] = err
+
+					return fmt.Errorf("could not confirm removal of machine %s: %w", lm.Machine().ID, err)
+				}
 				bg.hangingBlueMachines = append(bg.hangingBlueMachines, lm.Machine().ID)
 
 				return nil
 			}
 
+			delete(pending, id)
 			fmt.Fprintf(bg.io.ErrOut, "  Machine %s destroyed\n", bg.colorize.Bold(gm.leasableMachine.FormattedMachineId()))
 
 			return nil
@@ -2110,6 +2242,7 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 	var (
 		untaggedMu sync.Mutex
 		untagged   []string
+		inspect    = make(map[string]error)
 	)
 
 	p := pool.New().WithMaxGoroutines(bg.maxConcurrent)
@@ -2117,14 +2250,16 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 		p.Go(func() {
 			err := retry.Do(
 				func() error {
-					return mach.leasableMachine.SetMetadata(ctx, fly.MachineConfigMetadataKeyFlyctlBGTag, safeToDestroyValue)
+					return bg.writeBlue(ctx, mach, func(ctx context.Context) error {
+						return mach.leasableMachine.SetMetadata(ctx, fly.MachineConfigMetadataKeyFlyctlBGTag, safeToDestroyValue)
+					})
 				},
 				retry.Context(ctx),
 				retry.Attempts(bg.tagRetryAttempts),
 				retry.Delay(bg.tagRetryDelay),
 				retry.MaxDelay(10*time.Second),
 				retry.DelayType(retry.BackOffDelay),
-				retry.RetryIf(flapsutil.IsTransientFlapsError),
+				retry.RetryIf(retryBlueWrite),
 				retry.LastErrorOnly(true),
 				retry.OnRetry(func(n uint, err error) {
 					fmt.Fprintf(bg.io.ErrOut, "  Retrying safe-for-deletion tag for machine %s (attempt %d/%d): %v\n",
@@ -2145,7 +2280,11 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 				bg.colorize.Bold(mach.leasableMachine.FormattedMachineId()), bg.tagRetryAttempts, err)
 
 			untaggedMu.Lock()
-			untagged = append(untagged, mach.leasableMachine.Machine().ID)
+			id := mach.leasableMachine.Machine().ID
+			untagged = append(untagged, id)
+			if mach.blueLookupErr != nil {
+				inspect[id] = err
+			}
 			untaggedMu.Unlock()
 		})
 	}
@@ -2155,6 +2294,12 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 	if len(untagged) > 0 {
 		span.SetAttributes(attribute.Int("untagged_blue_machines", len(untagged)))
 		span.SetAttributes(attribute.StringSlice("untagged_blue_machine_ids", untagged))
+		if len(inspect) > 0 {
+			// The original Machine or lease may already have changed.
+			bg.printBlueInspection(inspect)
+
+			return nil
+		}
 		fmt.Fprintf(bg.io.ErrOut,
 			"  [warn] %d blue machine(s) could not be tagged safe-for-deletion. "+
 				"The deployment will still proceed; if a later step fails you may need to remove them manually with:\n    %s\n",
