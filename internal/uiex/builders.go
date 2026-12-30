@@ -9,7 +9,6 @@ import (
 	"net/http"
 
 	"github.com/superfly/flyctl/internal/config"
-	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 type CreateBuildRequest struct {
@@ -153,12 +152,9 @@ func (c *Client) FinishBuild(ctx context.Context, in FinishBuildRequest) (*Build
 		return &response, nil
 
 	case http.StatusNotFound:
-		// CreateBuild found this app, so it was most likely deleted while the
-		// build ran, as CI does with preview apps, or the token lost access to
-		// it. Neither is a flyctl bug, so this isn't sent to Sentry. The API
-		// answers the same if only the build record is missing, which can't be
-		// told apart here. The body is an HTML page, so it's left out.
-		return nil, flyerr.Expected(fmt.Errorf("finish build failed (status %d): could not find app %q, it may have been deleted during the build", res.StatusCode, in.AppName))
+		// A missing build returns the same 404 as a deleted app. Keep the
+		// error reportable and leave the HTML error page out of the warning.
+		return nil, fmt.Errorf("finish build failed (status %d): app or build not found", res.StatusCode)
 
 	default:
 		return nil, fmt.Errorf("finish build failed (status %d): %s", res.StatusCode, string(body))

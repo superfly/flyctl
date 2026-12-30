@@ -89,7 +89,7 @@ func TestFinishBuild_ErrorMessages(t *testing.T) {
 		assert.False(t, flyerr.IsExpected(err))
 	})
 
-	t.Run("app deleted during the build", func(t *testing.T) {
+	t.Run("404 omits HTML and remains reportable", func(t *testing.T) {
 		ctx, client := newBuildersTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte("<!DOCTYPE html>\n<html></html>"))
@@ -97,8 +97,8 @@ func TestFinishBuild_ErrorMessages(t *testing.T) {
 
 		resp, err := client.FinishBuild(ctx, FinishBuildRequest{AppName: "my-app"})
 		require.Nil(t, resp)
-		require.EqualError(t, err, `finish build failed (status 404): could not find app "my-app", it may have been deleted during the build`)
-		assert.True(t, flyerr.IsExpected(err))
+		require.EqualError(t, err, "finish build failed (status 404): app or build not found")
+		assert.False(t, flyerr.IsExpected(err))
 	})
 
 	t.Run("decode error on 200", func(t *testing.T) {
