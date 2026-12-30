@@ -109,6 +109,27 @@ func TestConfig_ValidateMounts(t *testing.T) {
 	require.Contains(t, x, "group 'app' has more than one [[mounts]] section defined")
 }
 
+func TestConfigValidateMountDestination(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{{Source: "data", Destination: "/data"}}
+	info, err := cfg.validateMounts()
+	require.NoError(t, err)
+	require.Empty(t, info)
+
+	cfg.Mounts = []Mount{{Source: "data"}}
+	info, err = cfg.validateMounts()
+	require.ErrorIs(t, err, ErrInvalidApplicationConfig)
+	require.Contains(t, info, "mount 'data' has no destination")
+
+	// Restarts don't use the mounts, and must not change the original.
+	cfg.Mounts = append(cfg.Mounts, Mount{Source: "logs", Destination: "/logs"})
+	restart := cfg.WithoutLocalSources()
+	_, err = restart.validateMounts()
+	require.NoError(t, err)
+	require.Equal(t, []Mount{{Source: "logs", Destination: "/logs"}}, restart.Mounts)
+	require.Equal(t, []Mount{{Source: "data"}, {Source: "logs", Destination: "/logs"}}, cfg.Mounts)
+}
+
 func TestConfigValidateServiceChecksWithoutPort(t *testing.T) {
 	const (
 		warning   = "defines health checks but has no internal_port"

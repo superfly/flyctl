@@ -84,6 +84,11 @@ func (c Config) WithoutLocalSources() *Config {
 		build.Compose = nil
 		c.Build = &build
 	}
+	// A failed deploy can leave a mount without a destination in the stored
+	// release. Machines keep the mounts they have, so it doesn't matter here.
+	c.Mounts = slices.DeleteFunc(slices.Clone(c.Mounts), func(m Mount) bool {
+		return m.Destination == ""
+	})
 
 	return &c
 }
@@ -352,6 +357,13 @@ func (c *Config) validateMounts() (extraInfo string, err error) {
 	}
 
 	for _, m := range c.Mounts {
+		// The Machines API rejects this too, but only once a deploy creates or
+		// updates a Machine, and it calls the field "path".
+		if m.Destination == "" {
+			extraInfo += fmt.Sprintf("mount '%s' has no destination; set it to the path to mount the volume at, such as destination = \"/data\"\n", m.Source)
+			err = ErrInvalidApplicationConfig
+		}
+
 		if m.InitialSize != "" {
 			v, vErr := helpers.ParseSize(m.InitialSize, units.FromHumanSize, units.GB)
 			switch {

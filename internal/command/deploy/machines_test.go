@@ -1106,6 +1106,14 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		_, err = NewMachineDeployment(restartCtx, args)
 		require.ErrorContains(t, err, "not valid")
 	})
+	t.Run("restart with a stored mount without a destination", func(t *testing.T) {
+		cfg := &appconfig.Config{AppName: app.Name, Mounts: []appconfig.Mount{{Source: "data"}}}
+		mountCtx := appconfig.WithConfig(ctx, cfg)
+		_, err := NewMachineDeployment(mountCtx, MachineDeploymentArgs{App: app, DeploymentImage: "example"})
+		require.ErrorContains(t, err, "not valid")
+		_, err = NewMachineDeployment(mountCtx, MachineDeploymentArgs{App: app, RestartOnly: true})
+		require.NoError(t, err)
+	})
 }
 
 func TestDetermineAppConfigForMachinesMissingLocalFile(t *testing.T) {
