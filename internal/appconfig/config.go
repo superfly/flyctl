@@ -13,6 +13,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/projectfile"
@@ -154,6 +155,10 @@ func (f File) toMachineFile(root projectfile.Directory) (*fly.File, error) {
 		// deploy changes into the selected working directory before loading --config.
 		content, err := root.Read(".", f.LocalPath)
 		if err != nil {
+			if projectfile.IsOutsideProject(err) {
+				err = flyerr.Expected(err)
+			}
+
 			return nil, fmt.Errorf("could not read file %s: %w", f.LocalPath, err)
 		}
 		rawValue := base64.StdEncoding.EncodeToString(content)
