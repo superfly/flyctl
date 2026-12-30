@@ -338,10 +338,14 @@ func scanJSFramework(sourceDir string, config *ScannerConfig, starter jsStarter)
 	}
 
 	var stage dockerfileStage
-	if dockerfile, err := os.ReadFile("Dockerfile"); err == nil {
-		srcInfo.DockerfilePath = filepath.Join(sourceDir, "Dockerfile")
+	dockerfilePath := filepath.Join(sourceDir, "Dockerfile")
+	if dockerfile, err := os.ReadFile(dockerfilePath); err == nil {
+		srcInfo.DockerfilePath = dockerfilePath
 		stage = scanDockerfileStage(dockerfile, config)
 		srcInfo.Port = stage.port
+		if !config.CopiedConfig {
+			srcInfo.Volumes = stage.mounts()
+		}
 	}
 
 	// While redundant and requires dual matenance, it has been a point of

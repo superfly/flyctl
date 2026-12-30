@@ -578,9 +578,11 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		if rescanPort {
 			m.Plan.HttpServicePort = srcInfo.Port
 		}
-	}
-	if srcInfo != nil && srcInfo.Family == "Dockerfile" && len(appConfig.Mounts) > 0 {
-		srcInfo.Volumes = nil
+		// Older JavaScript manifests never inferred a Dockerfile mount,
+		// and don't say whether the config was copied.
+		if optionalCache != nil && m.Dockerfile == nil && srcInfo.DockerfilePath != "" && scannerFamily != "Dockerfile" {
+			srcInfo.Volumes = nil
+		}
 	}
 
 	var originalCompute *appconfig.Compute

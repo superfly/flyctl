@@ -956,6 +956,35 @@ func TestLaunchJSDockerfilePort(t *testing.T) {
 	}
 }
 
+func TestLaunchJSDockerfileMounts(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+	files := map[string]string{
+		"package.json": `{"scripts":{"start":"node server.js"}}`,
+		"Dockerfile":   "FROM node AS base\nVOLUME /var/lib/my-data\nFROM base AS web\nFROM node AS worker\nVOLUME /worker\n",
+	}
+	// --path selects the app directory even if the parent has its own Dockerfile.
+	parent := t.TempDir()
+	t.Chdir(parent)
+	writeFiles(t, parent, map[string]string{"package.json": files["package.json"], "Dockerfile": "FROM node AS web\nVOLUME /parent\n"})
+	dir := filepath.Join(parent, "child")
+	writeFiles(t, dir, files)
+	res, err := newManifestEnv().buildManifestIn(t, dir, "--yes", "--no-deploy", "--build-target", "web")
+	require.NoError(t, err)
+	require.Equal(t, "NodeJS", res.manifest.Plan.ScannerFamily)
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+	assert.Equal(t, []appconfig.Mount{{Source: "my_data", Destination: "/var/lib/my-data"}}, loadFlyToml(t, res.dir).Mounts)
+
+	// Even a plain VOLUME must not add a mount to a copied config.
+	res, err = newManifestEnv().buildManifestWithFlyToml(t, files, copyConfigBase, "--copy-config", "--no-deploy")
+	require.NoError(t, err)
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+	assert.Empty(t, loadFlyToml(t, res.dir).Mounts)
+}
+
 func TestLaunchDockerfileCopiedMount(t *testing.T) {
 	const config = copyConfigBase + "[[mounts]]\nsource='data'\ndestination='/data'\ninitial_size='10gb'\n"
 	files := map[string]string{"Dockerfile": "FROM alpine AS build\nVOLUME /data\nFROM alpine AS web\nVOLUME /temp\n"}

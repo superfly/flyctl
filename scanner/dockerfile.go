@@ -55,10 +55,7 @@ func ScanDockerfile(dockerfilePath string, config *ScannerConfig) (*SourceInfo, 
 
 	stage := scanDockerfileStage(dockerfile, config)
 	s.Port = cmp.Or(stage.port, config.ExistingPort, stage.fallbackPort, defaultPort)
-	s.Volumes = stage.volumes
-	if len(s.Volumes) == 0 {
-		s.Volumes = stage.fallbackVolumes
-	}
+	s.Volumes = stage.mounts()
 
 	return s, nil
 }
@@ -68,6 +65,14 @@ func ScanDockerfile(dockerfilePath string, config *ScannerConfig) (*SourceInfo, 
 type dockerfileStage struct {
 	port, fallbackPort       int
 	volumes, fallbackVolumes []Volume
+}
+
+func (s dockerfileStage) mounts() []Volume {
+	if len(s.volumes) > 0 {
+		return s.volumes
+	}
+
+	return s.fallbackVolumes
 }
 
 func (s *dockerfileStage) matchOriginal(data []byte) {
