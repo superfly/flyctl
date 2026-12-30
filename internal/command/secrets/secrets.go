@@ -127,9 +127,10 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 		IgnoreYesFlag:    args.IgnoreYes,
 	})
 	if err != nil {
-		// Without a usable release or a Machine that Fly Launch manages, there
-		// is nothing to redeploy. That's the app's state, not a flyctl bug.
-		if len(machines) == 0 && errors.Is(err, deploy.ErrNoCurrentRelease) {
+		// Planning lists Machines again. An unreachable Launch Machine can
+		// lack an image even when it was missing from the first list.
+		var noRelease *deploy.NoCurrentReleaseError
+		if len(machines) == 0 && errors.As(err, &noRelease) && noRelease.NoLaunchMachines {
 			err = noLaunchMachinesError(app.Name)
 		}
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)

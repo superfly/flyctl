@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,6 +26,8 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 	"gopkg.in/yaml.v3"
 )
@@ -301,44 +302,63 @@ func TestRunUnsetYesDoesNotAnswerDeploymentPrompts(t *testing.T) {
 // Machines made with fly machine run aren't in the Fly Launch list, so an app
 // that only has those and no usable release leaves nothing to redeploy.
 func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
-	planErr := fmt.Errorf("could not find image to use for deployment; backend error was: %w", deploy.ErrNoCurrentRelease)
-	otherErr := errors.New("machine service unavailable")
+	manual := &fly.Machine{ID: "manual", State: fly.MachineStateStarted, Config: &fly.MachineConfig{}}
+	// An unreachable Launch Machine may have no image to fall back to.
+	launch := &fly.Machine{ID: "launch", State: fly.MachineStateStarted, HostStatus: fly.HostStatusUnreachable,
+		Config: &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2}}}
 	for _, tc := range []struct {
-		name     string
-		machines []*fly.Machine
-		err      error
-		explain  bool
+		name                     string
+		initial, planned, active []*fly.Machine
+		releaseErr               error
+		explain                  bool
 	}{
-		{"no release and no Launch Machines", nil, planErr, true},
-		{"no release but a Launch Machine", []*fly.Machine{{ID: "one"}}, planErr, false},
-		{"another failure without Launch Machines", nil, otherErr, false},
+		{name: "manual Machines only", active: []*fly.Machine{manual}, explain: true},
+		{name: "Launch Machine present", initial: []*fly.Machine{launch}, planned: []*fly.Machine{launch}},
+		{name: "Launch Machine appears during planning", planned: []*fly.Machine{launch}},
+		{name: "active list finds a Launch Machine", active: []*fly.Machine{launch}},
+		{name: "Launch Machine disappears during planning", initial: []*fly.Machine{launch}},
+		{name: "release lookup failed", releaseErr: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, _, _ := mutationContext(t, newSet())
+			ctx, _, errOut := mutationContext(t, newSet())
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+					return nil, tc.releaseErr
+				},
+			})
 			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
 				return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
 					return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"processes":{"app":"server"}}}}}`), resp.Data)
 				})
 			}})
+			reads := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
 					return &flaps.App{Name: name, Status: "deployed"}, nil
 				},
 				ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
-					return tc.machines, nil, nil
+					reads++
+					if reads == 1 {
+						return tc.initial, nil, nil
+					}
+					return tc.planned, nil, nil
+				},
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+					return tc.active, nil
 				},
 			})
-			previous := newMachineDeployment
-			t.Cleanup(func() { newMachineDeployment = previous })
-			newMachineDeployment = func(context.Context, deploy.MachineDeploymentArgs) (deploy.MachineDeployment, error) {
-				return nil, tc.err
-			}
 
 			err := DeploySecrets(ctx, "selected-app", DeploymentArgs{})
+			require.Error(t, err)
 			// Expected errors stay out of Sentry. The others must still be reported.
 			require.Equal(t, tc.explain, flyerr.IsExpected(err))
+			if tc.releaseErr != nil {
+				require.ErrorIs(t, err, tc.releaseErr)
+				return
+			}
 			if !tc.explain {
-				require.ErrorIs(t, err, tc.err)
+				require.ErrorContains(t, err, "app has no current release")
+				require.NotContains(t, errOut.String(), "there are none to update")
 
 				return
 			}

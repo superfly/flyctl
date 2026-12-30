@@ -166,6 +166,7 @@ type machineDeployment struct {
 	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
+	noLaunchMachines      bool
 	releaseCommandMachine machine.MachineSet
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
 	availableVolumeCounts map[string]map[string]int
@@ -444,6 +445,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		return err
 	}
 
+	initiallyEmpty := len(machines) == 0
 	missingGroups := md.missingProcessGroups(machines)
 	if md.strategy == "bluegreen" && len(missingGroups) > 0 && (md.app.Deployed() || md.app.MachineCount > 0 || len(machines) > 0) {
 		terminal.Debugf("Machine list omitted configured process groups %s; refreshing before deploy\n", strings.Join(missingGroups, ", "))
@@ -536,8 +538,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		md.retainFilteredMachine(m)
 	}
 
+	// The refresh or the active list can find a Launch Machine missing
+	// from an earlier read. Only claim there are none if the lists agree.
+	md.noLaunchMachines = initiallyEmpty && nMachines == 0 && !slices.ContainsFunc(activeMachines, (*fly.Machine).IsFlyAppsPlatform)
 	if nMachines == 0 && len(activeMachines) > 0 {
-		if !md.updateOnly {
+		if !md.updateOnly && (!md.restartOnly || md.noLaunchMachines) {
 			outcome := "we'll create one now"
 			if md.restartOnly {
 				outcome = "there are none to update"
@@ -911,8 +916,12 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 	return nil
 }
 
-// ErrNoCurrentRelease means no release can supply the image to deploy.
-var ErrNoCurrentRelease = errors.New("app has no current release")
+// NoCurrentReleaseError records whether the planner also found no Launch Machines.
+type NoCurrentReleaseError struct {
+	NoLaunchMachines bool
+}
+
+func (*NoCurrentReleaseError) Error() string { return "app has no current release" }
 
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
@@ -930,7 +939,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if err == nil {
-		err = ErrNoCurrentRelease
+		err = &NoCurrentReleaseError{NoLaunchMachines: md.noLaunchMachines}
 	}
 	var image string
 	var fallback []*fly.MachineConfig

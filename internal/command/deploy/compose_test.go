@@ -793,7 +793,9 @@ func TestComposeRestartUnavailableRelease(t *testing.T) {
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
 		return []*fly.Machine{unreachable}, nil
 	}})
-	require.ErrorIs(t, md.setImg(ctx), ErrNoCurrentRelease)
+	var noRelease *NoCurrentReleaseError
+	require.ErrorAs(t, md.setImg(ctx), &noRelease)
+	require.False(t, noRelease.NoLaunchMachines)
 	lookupErr = context.DeadlineExceeded
 	require.ErrorIs(t, md.setImg(ctx), lookupErr)
 	require.Empty(t, md.img)
