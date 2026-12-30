@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/deploy"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/iostreams"
@@ -71,6 +72,8 @@ type DeploymentArgs struct {
 	// IgnoreYes keeps the running command's --yes from answering the
 	// deployment's prompts, such as detaching a volume.
 	IgnoreYes bool
+	// fly secrets deploy checks for Launch Machines before calling DeploySecrets.
+	sawLaunchMachine bool
 }
 
 // newMachineDeployment is deploy.NewMachineDeployment, swapped in tests to
@@ -121,11 +124,16 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 	md, err := newMachineDeployment(ctx, deploy.MachineDeploymentArgs{
 		App:              app,
 		RestartOnly:      true,
+		SawLaunchMachine: args.sawLaunchMachine || len(machines) > 0 || cfg.SawLaunchMachine,
 		SkipHealthChecks: args.Detach,
 		SkipDNSChecks:    args.Detach || !args.CheckDNS,
 		IgnoreYesFlag:    args.IgnoreYes,
 	})
 	if err != nil {
+		var noRelease *deploy.NoCurrentReleaseError
+		if errors.As(err, &noRelease) && noRelease.NoLaunchMachines {
+			err = noLaunchMachinesError(app.Name)
+		}
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)
 
 		return tracing.MachineFailureSite(ctx, "secrets.plan", err)
@@ -137,6 +145,18 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 	}
 
 	return err
+}
+
+// noLaunchMachinesError says how to apply a saved change to an app that has
+// no usable release to redeploy and no Machines that fly secrets updates.
+func noLaunchMachinesError(appName string) error {
+	return flyerr.Expected(flyerr.GenericErr{
+		Err:      "the app has no Machines managed by Fly Launch to update",
+		Descript: "The app has no usable release to redeploy, and fly secrets doesn't update other Machines, such as those made with 'fly machine run'.",
+		Suggest: fmt.Sprintf("To apply the change to one of those Machines, run 'fly machine update <machine-id> --app %s --yes'. "+
+			"Add --skip-start to keep a stopped Machine stopped. "+
+			"Machines that 'fly deploy' creates will also use it.", appName),
+	})
 }
 
 // updateError describes a failed appsecrets.Update. When the secrets changed

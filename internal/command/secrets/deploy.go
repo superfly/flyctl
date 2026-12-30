@@ -69,8 +69,8 @@ func runDeploy(ctx context.Context) (err error) {
 	}
 
 	return DeploySecrets(ctx, app.Name, DeploymentArgs{
-		Stage:    false,
-		Detach:   flag.GetBool(ctx, "detach"),
-		CheckDNS: flag.GetBool(ctx, "dns-checks"),
+		sawLaunchMachine: true,
+		Detach:           flag.GetBool(ctx, "detach"),
+		CheckDNS:         flag.GetBool(ctx, "dns-checks"),
 	})
 }

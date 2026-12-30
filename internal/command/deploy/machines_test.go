@@ -295,6 +295,23 @@ func TestSetMachinesForDeploymentAllowsDetachedProcessGroupMachinesForRolling(t 
 	assert.True(t, md.isFirstDeploy)
 }
 
+func TestSetMachinesForDeploymentOnlyPromisesAMachineWhenDeploying(t *testing.T) {
+	for _, restartOnly := range []bool{false, true} {
+		detachedMachine := testProcessGroupMachine("detached-app", "", nil)
+		md := testMachineDeploymentForSetMachines(t, "rolling", nil, []*fly.Machine{detachedMachine})
+		ios, _, _, errOut := iostreams.Test()
+		md.io = ios
+		md.restartOnly = restartOnly
+
+		require.NoError(t, md.setMachinesForDeployment(t.Context()))
+		if restartOnly {
+			require.Empty(t, errOut.String(), "image recovery can still find a Launch Machine")
+		} else {
+			require.Contains(t, errOut.String(), "so we'll create one now.")
+		}
+	}
+}
+
 func TestSetMachinesForDeploymentDoesNotReportFilteredFlyLaunchMachinesAsDetached(t *testing.T) {
 	managedMachine := testFlyLaunchMachine("managed-app")
 	managedMachine.Region = "ord"

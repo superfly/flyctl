@@ -22,9 +22,12 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 	"gopkg.in/yaml.v3"
 )
@@ -294,4 +297,108 @@ func TestRunUnsetYesDoesNotAnswerDeploymentPrompts(t *testing.T) {
 	require.ErrorIs(t, runUnset(ctx), stop)
 	require.NotNil(t, got, "runUnset must reach the deployment")
 	require.True(t, got.IgnoreYesFlag)
+}
+
+// Machines made with fly machine run aren't in the Fly Launch list, so an app
+// that only has those and no usable release leaves nothing to redeploy.
+func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
+	manual := &fly.Machine{ID: "manual", State: fly.MachineStateStarted, Config: &fly.MachineConfig{}}
+	// An unreachable Launch Machine may have no image to fall back to.
+	launch := &fly.Machine{ID: "launch", State: fly.MachineStateStarted, HostStatus: fly.HostStatusUnreachable,
+		Config: &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2}}}
+	incomplete := &fly.Machine{ID: "unreachable", State: fly.MachineStateStarted, HostStatus: fly.HostStatusUnreachable, IncompleteConfig: launch.Config}
+	deleted := &fly.Machine{ID: "old", State: fly.MachineStateDestroyed, Config: launch.Config}
+	for _, tc := range []struct {
+		name                     string
+		initial, planned, active []*fly.Machine
+		reconstruction           []*fly.Machine
+		retained                 []*fly.Machine
+		stagedDeploy             bool
+		releaseErr               error
+		explain                  bool
+	}{
+		{name: "manual Machines only", active: []*fly.Machine{manual}, explain: true},
+		{name: "config reconstructed from manual Machines", reconstruction: []*fly.Machine{manual}, active: []*fly.Machine{manual}, explain: true},
+		{name: "only config reconstruction finds a Launch Machine", reconstruction: []*fly.Machine{launch}},
+		{name: "config lookup finds an incomplete Launch Machine", reconstruction: []*fly.Machine{manual, incomplete}, active: []*fly.Machine{manual}},
+		{name: "Compose recovery finds an incomplete Launch Machine", retained: []*fly.Machine{incomplete}, active: []*fly.Machine{manual}},
+		{name: "Compose recovery finds only a deleted Machine", retained: []*fly.Machine{deleted}, active: []*fly.Machine{manual}, explain: true},
+		{name: "only secrets deploy saw a Launch Machine", stagedDeploy: true, initial: []*fly.Machine{launch}, active: []*fly.Machine{manual}},
+		{name: "Launch Machine present", initial: []*fly.Machine{launch}, planned: []*fly.Machine{launch}},
+		{name: "Launch Machine appears during planning", planned: []*fly.Machine{launch}},
+		{name: "active list finds a Launch Machine", active: []*fly.Machine{launch}},
+		{name: "Launch Machine disappears during planning", initial: []*fly.Machine{launch}, active: []*fly.Machine{manual}},
+		{name: "release lookup failed", releaseErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newSet()
+			if tc.stagedDeploy {
+				cmd = newDeploy()
+			}
+			ctx, _, errOut := mutationContext(t, cmd)
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+					if tc.retained != nil {
+						return []uiex.Release{{ID: "attempt", Status: "failed", ImageRef: "web:2", Config: uiex.ReleaseConfig{Compose: true}}}, nil
+					}
+					return nil, tc.releaseErr
+				},
+				GetCurrentReleaseFunc: func(context.Context, string) (*uiex.Release, error) { return nil, nil },
+			})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+				return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
+					if tc.reconstruction != nil {
+						return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":null}}}`), resp.Data)
+					}
+					return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"processes":{"app":"server"}}}}}`), resp.Data)
+				})
+			}})
+			reads := 0
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+					return &flaps.App{Name: name, Status: "deployed"}, nil
+				},
+				ListFunc: func(_ context.Context, _, query string) ([]*fly.Machine, error) {
+					if query != "" {
+						require.Contains(t, query, "include_deleted=true")
+						return tc.retained, nil
+					}
+					return tc.reconstruction, nil
+				},
+				ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+					reads++
+					if reads == 1 {
+						return tc.initial, nil, nil
+					}
+					return tc.planned, nil, nil
+				},
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+					return tc.active, nil
+				},
+			})
+
+			var err error
+			if tc.stagedDeploy {
+				err = runDeploy(ctx)
+			} else {
+				err = DeploySecrets(ctx, "selected-app", DeploymentArgs{})
+			}
+			require.Error(t, err)
+			// Expected errors stay out of Sentry. The others must still be reported.
+			require.Equal(t, tc.explain, flyerr.IsExpected(err))
+			if tc.releaseErr != nil {
+				require.ErrorIs(t, err, tc.releaseErr)
+				return
+			}
+			if !tc.explain {
+				require.ErrorContains(t, err, "app has no current release")
+				require.NotContains(t, errOut.String(), "there are none to update")
+
+				return
+			}
+			require.Contains(t, errOut.String(), "so there are none to update.")
+			require.EqualError(t, err, "the app has no Machines managed by Fly Launch to update")
+			require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine update <machine-id> --app selected-app --yes")
+		})
+	}
 }

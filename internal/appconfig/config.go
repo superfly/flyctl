@@ -107,6 +107,9 @@ type Config struct {
 	// stored release. A deploy manifest carries this path separately.
 	DetectedComposeFile string `toml:"-" json:"-"`
 
+	// Config reconstruction may see a Launch Machine missing from a later deployment plan.
+	SawLaunchMachine bool `toml:"-" json:"-"`
+
 	// Set when it fails to unmarshal fly.toml into Config
 	v2UnmarshalError error
 

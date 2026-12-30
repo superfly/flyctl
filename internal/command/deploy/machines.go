@@ -70,6 +70,8 @@ type MachineDeploymentArgs struct {
 	SkipReleaseCommand bool
 	MaxUnavailable     *float64
 	RestartOnly        bool
+	// SawLaunchMachine records a Launch Machine seen before planning a restart.
+	SawLaunchMachine bool
 	// IgnoreYesFlag stops a --yes on the running command from answering the
 	// deployment's prompts, for commands that take --yes for other reasons.
 	IgnoreYesFlag         bool
@@ -166,6 +168,8 @@ type machineDeployment struct {
 	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
+	sawLaunchEarlier      bool
+	noLaunchMachines      bool
 	releaseCommandMachine machine.MachineSet
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
 	availableVolumeCounts map[string]map[string]int
@@ -343,6 +347,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		skipDNSChecks:         args.SkipDNSChecks,
 		skipReleaseCommand:    args.SkipReleaseCommand,
 		restartOnly:           args.RestartOnly,
+		sawLaunchEarlier:      args.SawLaunchMachine,
 		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
@@ -383,7 +388,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 
 		return nil, err
 	}
-	if err := md.setImg(ctx); err != nil {
+	// Compose image recovery can still find a Launch Machine.
+	err = md.setImg(ctx)
+	if md.restartOnly && md.isFirstDeploy && !md.updateOnly && md.noLaunchMachines {
+		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so there are none to update. Learn more at \nhttps://docs.fly.io/launch\n\n", md.colorize.Yellow("[WARNING]"))
+	}
+	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to set img")
 
 		return nil, err
@@ -444,6 +454,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		return err
 	}
 
+	initiallyEmpty := !md.sawLaunchEarlier && len(machines) == 0
 	missingGroups := md.missingProcessGroups(machines)
 	if md.strategy == "bluegreen" && len(missingGroups) > 0 && (md.app.Deployed() || md.app.MachineCount > 0 || len(machines) > 0) {
 		terminal.Debugf("Machine list omitted configured process groups %s; refreshing before deploy\n", strings.Join(missingGroups, ", "))
@@ -536,8 +547,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		md.retainFilteredMachine(m)
 	}
 
+	// The refresh or the active list can find a Launch Machine missing
+	// from an earlier read. Only claim there are none if the lists agree.
+	md.noLaunchMachines = initiallyEmpty && nMachines == 0 && !slices.ContainsFunc(activeMachines, (*fly.Machine).IsFlyAppsPlatform)
 	if nMachines == 0 && len(activeMachines) > 0 {
-		if !md.updateOnly {
+		if !md.updateOnly && !md.restartOnly {
 			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
 		}
 		md.isFirstDeploy = true
@@ -907,6 +921,13 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 	return nil
 }
 
+// NoCurrentReleaseError records whether all lookups agreed there were no Launch Machines.
+type NoCurrentReleaseError struct {
+	NoLaunchMachines bool
+}
+
+func (*NoCurrentReleaseError) Error() string { return "app has no current release" }
+
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
 		return md.setComposeImageRole(ctx)
@@ -914,7 +935,11 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
 	if err == nil && release != nil {
-		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
+		recovery := composeRecovery{appName: md.app.Name}
+		md.img, md.composeProjectImage, err = md.restartImage(ctx, release, &recovery)
+		if recovery.sawLaunchMachine {
+			md.noLaunchMachines = false
+		}
 		if err != nil || md.img != "" {
 			return err
 		}
@@ -923,7 +948,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if err == nil {
-		err = errors.New("app has no current release")
+		err = &NoCurrentReleaseError{NoLaunchMachines: md.noLaunchMachines}
 	}
 	var image string
 	var fallback []*fly.MachineConfig
