@@ -193,18 +193,48 @@ func TestBlueGreenStopRetry(t *testing.T) {
 // with a lease and a full event history, including changes between phases.
 func TestBlueGreenLookupMiss(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		misses map[string]int
+		name, state string
+		misses      map[string]int
 	}{
-		{"tag", map[string]int{"tag": 1}},
-		{"cordon", map[string]int{"cordon": 1}},
-		{"stop", map[string]int{"stop": 1}},
-		{"destroy", map[string]int{"destroy": 1}},
-		{"all", map[string]int{"tag": 2, "cordon": 2, "stop": 1, "destroy": 2}},
+		{"tag", "started", map[string]int{"tag": 1}},
+		{"cordon", "started", map[string]int{"cordon": 1}},
+		{"stop", "started", map[string]int{"stop": 1}},
+		{"destroy", "started", map[string]int{"destroy": 1}},
+		{"all", "started", map[string]int{"tag": 2, "cordon": 2, "stop": 1, "destroy": 2}},
+		{"stopped tag", "stopped", map[string]int{"tag": 1}},
+		{"stopped cordon", "stopped", map[string]int{"cordon": 1}},
+		{"stopped destroy", "stopped", map[string]int{"destroy": 1}},
+		{"kept stopped", "stopped", map[string]int{"tag": 1}},
+		{"suspended tag", "suspended", map[string]int{"tag": 1}},
+		{"suspended cordon", "suspended", map[string]int{"cordon": 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &mock.FlapsClient{}
 			bg, m := leasedBlueMachine(t, c)
+			m.State = tc.state
+			switch m.State {
+			case "stopped":
+				m.Events = []*fly.MachineEvent{
+					{ID: "m2", Type: "metadata_update", Status: "stopped"},
+					{ID: "m1", Type: "metadata_update", Status: "stopped"},
+					{ID: "exit", Type: "exit", Status: "stopped"},
+					{ID: "stop", Type: "stop", Status: "stopping"},
+				}
+				if tc.name == "kept stopped" {
+					m.Events = []*fly.MachineEvent{
+						{ID: "ready", Type: "uncordon", Status: "stopped"},
+						{ID: "idle", Type: "update", Status: "stopped", Source: "flyd"},
+					}
+				}
+			case "suspended":
+				m.Events = []*fly.MachineEvent{{ID: "idle", Type: "suspension", Status: "suspended"}}
+			}
+			current := *m
+			record := func(kind, state string) {
+				current.State = state
+				current.Events = append([]*fly.MachineEvent{{ID: kind, Type: kind, Status: state}}, current.Events...)
+				current.Events = current.Events[:min(5, len(current.Events))]
+			}
 			calls := map[string]int{}
 			missed := false
 			call := func(ctx context.Context, operation string) error {
@@ -217,6 +247,21 @@ func TestBlueGreenLookupMiss(t *testing.T) {
 				if calls[operation] <= tc.misses[operation] {
 					missed = true
 					return missingBlueMachine()
+				}
+				switch operation {
+				case "tag":
+					record("metadata_update", current.State)
+				case "cordon":
+					record("cordon", current.State)
+				case "stop":
+					// Stopping an already stopped Machine adds no event.
+					switch current.State {
+					case "started":
+						record("stop", "stopping")
+						record("exit", "stopped")
+					case "suspended":
+						record("stop", "stopped")
+					}
 				}
 
 				return nil
@@ -240,11 +285,10 @@ func TestBlueGreenLookupMiss(t *testing.T) {
 				return call(ctx, "stop")
 			}
 			c.WaitFunc = func(context.Context, string, string, ...flaps.WaitOption) error { return nil }
-			c.GetFunc = func(ctx context.Context, _, _ string) (*fly.Machine, error) {
-				if calls["stop"] > tc.misses["stop"] {
-					return lostStopSnapshot(ctx, "stopped", m, 0, bg.aborted, func() {})
-				}
-				return m, nil
+			c.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+				snapshot := current
+
+				return &snapshot, nil
 			}
 			c.DestroyFunc = func(ctx context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
 				if nonce != "original" || (missed && in.Kill) {
@@ -258,6 +302,104 @@ func TestBlueGreenLookupMiss(t *testing.T) {
 			for _, op := range []string{"tag", "cordon", "stop", "destroy"} {
 				require.Equal(t, 1+tc.misses[op], calls[op], op)
 			}
+		})
+	}
+}
+
+func TestBlueGreenUnreachableTagMiss(t *testing.T) {
+	for _, scenario := range []string{"still unreachable", "recovered", "replacement", "lost lease", "delete refused", "restart before outage"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := &mock.FlapsClient{}
+			bg, m := leasedBlueMachine(t, c)
+			if scenario != "restart before outage" {
+				m.HostStatus, m.Events = fly.HostStatusUnreachable, nil
+			}
+			tags, reads, deletes := 0, 0, 0
+			c.SetMetadataFunc = func(context.Context, string, string, string, string) error {
+				tags++
+				return missingBlueMachine()
+			}
+			c.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+				reads++
+				current := *m
+				if scenario == "restart before outage" {
+					if reads == 1 {
+						current.Events = append([]*fly.MachineEvent{{ID: "again", Type: "start", Status: "started"}}, m.Events...)
+					} else {
+						current.HostStatus, current.Events = fly.HostStatusUnreachable, nil
+					}
+				} else if reads > 1 { // after the host refresh
+					switch scenario {
+					case "recovered":
+						current.HostStatus = fly.HostStatusOk
+					case "replacement":
+						current.Version, current.InstanceID = "v2", "v2"
+					}
+				}
+
+				return &current, nil
+			}
+			if scenario == "lost lease" {
+				c.FindLeaseFunc = func(context.Context, string, string) (*fly.MachineLease, error) {
+					return nil, missingBlueMachine()
+				}
+			}
+			c.DestroyFunc = func(ctx context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
+				deletes++
+				if _, ok := ctx.Deadline(); !ok || in.ID != m.ID || nonce != "original" || !in.Kill {
+					t.Error("unverified unreachable cleanup")
+				}
+				if scenario == "delete refused" {
+					return &flaps.FlapsError{ResponseStatusCode: 409, OriginalError: errors.New("stale nonce")}
+				}
+
+				return nil
+			}
+			require.NoError(t, bg.TagBlueMachinesAsSafeForDeletion(t.Context()))
+			err := bg.tearDownBlueMachines(t.Context(), 0)
+			require.Equal(t, 1, tags)
+			switch scenario {
+			case "still unreachable":
+				require.NoError(t, err)
+				require.Equal(t, 1, deletes)
+			case "delete refused":
+				require.Error(t, err)
+				require.Equal(t, 1, deletes)
+			default:
+				require.Error(t, err)
+				require.Zero(t, deletes)
+			}
+		})
+	}
+}
+
+func TestBlueGreenIdleRestartAfterMiss(t *testing.T) {
+	for _, scenario := range []string{"restart requested", "restart reported later"} {
+		t.Run(scenario, func(t *testing.T) {
+			c := &mock.FlapsClient{}
+			bg, m := leasedBlueMachine(t, c)
+			m.State = "stopped"
+			m.Events = []*fly.MachineEvent{
+				{ID: "tag", Type: "metadata_update", Status: "stopped"},
+				{ID: "exit", Type: "exit", Status: "stopped", Request: &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{RequestedStop: true}}},
+				{ID: "end", Type: "stop", Status: "stopping"},
+			}
+			current := *m
+			if scenario == "restart requested" {
+				m.Events[2].Type = "restart"
+			} else {
+				exit := &fly.MachineEvent{ID: "exit", Type: "exit", Status: "stopped", Request: &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{Restarting: true}}}
+				current.Events = []*fly.MachineEvent{m.Events[0], exit, m.Events[2]}
+			}
+			c.GetFunc = func(context.Context, string, string) (*fly.Machine, error) { return &current, nil }
+			calls := 0
+			c.CordonFunc = func(context.Context, string, string, string) error {
+				calls++
+				return missingBlueMachine()
+			}
+			require.NoError(t, bg.CordonBlueMachines(t.Context()))
+			require.Equal(t, 1, calls)
+			require.Error(t, bg.WaitForBlueMachinesToBeStopped(t.Context()))
 		})
 	}
 }

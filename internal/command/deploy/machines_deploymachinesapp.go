@@ -716,6 +716,8 @@ type machineUpdateEntry struct {
 
 	// A bluegreen lookup miss requires fresh checks through the rest of teardown.
 	blueLookupErr error
+	// Set only when both the list and the pre-cordon refresh agree.
+	blueStillUnreachable bool
 }
 
 type machineUpdateEntries []*machineUpdateEntry
