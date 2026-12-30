@@ -2326,9 +2326,10 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 	defer span.End()
 
 	var (
-		untaggedMu sync.Mutex
-		untagged   []string
-		inspect    = make(map[string]error)
+		untaggedMu    sync.Mutex
+		untagged      []string
+		manualCleanup []string
+		inspect       = make(map[string]error)
 	)
 
 	p := pool.New().WithMaxGoroutines(bg.maxConcurrent)
@@ -2369,7 +2370,10 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 			id := mach.leasableMachine.Machine().ID
 			untagged = append(untagged, id)
 			if mach.blueLookupErr != nil {
+				// The original Machine or lease may already have changed.
 				inspect[id] = err
+			} else {
+				manualCleanup = append(manualCleanup, id)
 			}
 			untaggedMu.Unlock()
 		})
@@ -2380,16 +2384,15 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 	if len(untagged) > 0 {
 		span.SetAttributes(attribute.Int("untagged_blue_machines", len(untagged)))
 		span.SetAttributes(attribute.StringSlice("untagged_blue_machine_ids", untagged))
-		if len(inspect) > 0 {
-			// The original Machine or lease may already have changed.
-			bg.printBlueInspection(inspect)
-
-			return nil
-		}
+	}
+	if len(inspect) > 0 {
+		bg.printBlueInspection(inspect)
+	}
+	if len(manualCleanup) > 0 {
 		fmt.Fprintf(bg.io.ErrOut,
 			"  [warn] %d blue machine(s) could not be tagged safe-for-deletion. "+
 				"The deployment will still proceed; if a later step fails you may need to remove them manually with:\n    %s\n",
-			len(untagged), formatDestroyCommand(bg.app.Name, untagged))
+			len(manualCleanup), formatDestroyCommand(bg.app.Name, manualCleanup))
 	}
 
 	return nil

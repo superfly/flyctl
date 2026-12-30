@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -304,6 +305,33 @@ func TestBlueGreenLookupMiss(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBlueGreenMixedTagFailures(t *testing.T) {
+	c := &mock.FlapsClient{}
+	bg := newBlueGreenStrategy(c, 3)
+	t.Cleanup(bg.ctrlcHook.Done)
+	bg.appConfig.AppName = bg.app.Name
+	var output blueGreenOutputBuffer
+	bg.io.ErrOut = &output
+	c.SetMetadataFunc = func(_ context.Context, _, id, _, _ string) error {
+		switch id {
+		case "1":
+			return missingBlueMachine()
+		case "2":
+			return &flaps.FlapsError{ResponseStatusCode: 503, OriginalError: errors.New("unavailable")}
+		}
+
+		return nil
+	}
+
+	require.NoError(t, bg.TagBlueMachinesAsSafeForDeletion(t.Context()))
+	got := output.String()
+	require.Equal(t, 1, strings.Count(got, "fly machine status"))
+	require.Contains(t, got, "fly machine status -a test-app 1\n")
+	require.Contains(t, got, "1 blue machine(s) could not be tagged")
+	require.Equal(t, 1, strings.Count(got, "fly machine destroy"))
+	require.Contains(t, got, "fly machine destroy --force -a test-app 2\n")
 }
 
 func TestBlueGreenUnreachableTagMiss(t *testing.T) {
