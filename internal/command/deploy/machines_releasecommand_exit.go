@@ -118,7 +118,7 @@ type releaseHistoryEvent struct {
 
 func (e releaseHistoryEvent) exitReceipt() (*releaseExitReceipt, error) {
 	x := e.Request.Exit
-	if e.Request.Monitor != nil {
+	if e.Request.Monitor != nil && e.Request.Monitor.Exit != nil {
 		if x != nil {
 			return nil, errors.New("exit event has conflicting payloads")
 		}
@@ -136,7 +136,7 @@ func releaseExitFromRequest(req *fly.MachineRequest) (*releaseExitReceipt, error
 		return nil, errors.New("missing release command exit request")
 	}
 	x := req.ExitEvent
-	if req.MonitorEvent != nil {
+	if req.MonitorEvent != nil && req.MonitorEvent.ExitEvent != nil {
 		if x != nil {
 			return nil, errors.New("exit event has conflicting payloads")
 		}

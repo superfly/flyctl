@@ -95,6 +95,19 @@ func TestReleaseCommandStartTimedOut(t *testing.T) {
 	}
 }
 
+func TestReleaseHistoryExitWithEmptyMonitor(t *testing.T) {
+	var event releaseHistoryEvent
+	require.NoError(t, json.Unmarshal([]byte(`{"request":{"MonitorEvent":{},"exit_event":{"exit_code":0,"oom_killed":true}}}`), &event))
+	exit, err := event.exitReceipt()
+	require.NoError(t, err)
+	require.Zero(t, *exit.ExitCode)
+	require.True(t, exit.OOMKilled)
+
+	event.Request.Monitor.Exit = &releaseExitReceipt{ExitCode: new(7)}
+	_, err = event.exitReceipt()
+	require.ErrorContains(t, err, "conflicting")
+}
+
 func TestExplicitReleaseExitCode(t *testing.T) {
 	for _, tc := range []struct {
 		name, payload string

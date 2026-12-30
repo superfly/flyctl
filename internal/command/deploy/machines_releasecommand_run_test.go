@@ -36,6 +36,10 @@ func TestReleaseExitFromRequest(t *testing.T) {
 	req.ExitEvent = &fly.MachineExitEvent{ExitCode: 1}
 	_, err = releaseExitFromRequest(req)
 	require.ErrorContains(t, err, "conflicting")
+	req.MonitorEvent.ExitEvent = nil
+	exit, err = releaseExitFromRequest(req)
+	require.NoError(t, err)
+	require.Equal(t, 1, *exit.ExitCode)
 	_, err = releaseExitFromRequest(nil)
 	require.Error(t, err)
 }
