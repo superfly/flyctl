@@ -307,10 +307,12 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 	launch := &fly.Machine{ID: "launch", State: fly.MachineStateStarted, HostStatus: fly.HostStatusUnreachable,
 		Config: &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2}}}
 	incomplete := &fly.Machine{ID: "unreachable", State: fly.MachineStateStarted, HostStatus: fly.HostStatusUnreachable, IncompleteConfig: launch.Config}
+	deleted := &fly.Machine{ID: "old", State: fly.MachineStateDestroyed, Config: launch.Config}
 	for _, tc := range []struct {
 		name                     string
 		initial, planned, active []*fly.Machine
 		reconstruction           []*fly.Machine
+		retained                 []*fly.Machine
 		stagedDeploy             bool
 		releaseErr               error
 		explain                  bool
@@ -319,6 +321,8 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 		{name: "config reconstructed from manual Machines", reconstruction: []*fly.Machine{manual}, active: []*fly.Machine{manual}, explain: true},
 		{name: "only config reconstruction finds a Launch Machine", reconstruction: []*fly.Machine{launch}},
 		{name: "config lookup finds an incomplete Launch Machine", reconstruction: []*fly.Machine{manual, incomplete}, active: []*fly.Machine{manual}},
+		{name: "Compose recovery finds an incomplete Launch Machine", retained: []*fly.Machine{incomplete}, active: []*fly.Machine{manual}},
+		{name: "Compose recovery finds only a deleted Machine", retained: []*fly.Machine{deleted}, active: []*fly.Machine{manual}, explain: true},
 		{name: "only secrets deploy saw a Launch Machine", stagedDeploy: true, initial: []*fly.Machine{launch}, active: []*fly.Machine{manual}},
 		{name: "Launch Machine present", initial: []*fly.Machine{launch}, planned: []*fly.Machine{launch}},
 		{name: "Launch Machine appears during planning", planned: []*fly.Machine{launch}},
@@ -334,8 +338,12 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 			ctx, _, errOut := mutationContext(t, cmd)
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+					if tc.retained != nil {
+						return []uiex.Release{{ID: "attempt", Status: "failed", ImageRef: "web:2", Config: uiex.ReleaseConfig{Compose: true}}}, nil
+					}
 					return nil, tc.releaseErr
 				},
+				GetCurrentReleaseFunc: func(context.Context, string) (*uiex.Release, error) { return nil, nil },
 			})
 			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
 				return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
@@ -350,7 +358,11 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
 					return &flaps.App{Name: name, Status: "deployed"}, nil
 				},
-				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+				ListFunc: func(_ context.Context, _, query string) ([]*fly.Machine, error) {
+					if query != "" {
+						require.Contains(t, query, "include_deleted=true")
+						return tc.retained, nil
+					}
 					return tc.reconstruction, nil
 				},
 				ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
@@ -384,6 +396,7 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 
 				return
 			}
+			require.Contains(t, errOut.String(), "so there are none to update.")
 			require.EqualError(t, err, "the app has no Machines managed by Fly Launch to update")
 			require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine update <machine-id> --app selected-app --yes")
 		})

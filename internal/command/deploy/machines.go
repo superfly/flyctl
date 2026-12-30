@@ -388,7 +388,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 
 		return nil, err
 	}
-	if err := md.setImg(ctx); err != nil {
+	// Compose image recovery can still find a Launch Machine.
+	err = md.setImg(ctx)
+	if md.restartOnly && md.isFirstDeploy && !md.updateOnly && md.noLaunchMachines {
+		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so there are none to update. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+	}
+	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to set img")
 
 		return nil, err
@@ -546,12 +551,8 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	// from an earlier read. Only claim there are none if the lists agree.
 	md.noLaunchMachines = initiallyEmpty && nMachines == 0 && !slices.ContainsFunc(activeMachines, (*fly.Machine).IsFlyAppsPlatform)
 	if nMachines == 0 && len(activeMachines) > 0 {
-		if !md.updateOnly && (!md.restartOnly || md.noLaunchMachines) {
-			outcome := "we'll create one now"
-			if md.restartOnly {
-				outcome = "there are none to update"
-			}
-			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so %s. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"), outcome)
+		if !md.updateOnly && !md.restartOnly {
+			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
 		}
 		md.isFirstDeploy = true
 	}
@@ -934,7 +935,11 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
 	if err == nil && release != nil {
-		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
+		recovery := composeRecovery{appName: md.app.Name}
+		md.img, md.composeProjectImage, err = md.restartImage(ctx, release, &recovery)
+		if recovery.sawLaunchMachine {
+			md.noLaunchMachines = false
+		}
 		if err != nil || md.img != "" {
 			return err
 		}

@@ -134,6 +134,7 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 		return false, nil
 	}
 
+	recovery := composeRecovery{appName: appName}
 	var machines []*fly.Machine
 	if incompleteComposeRelease(release) {
 		machines, err = flapsutil.ClientFromContext(ctx).List(ctx, appName, "")
@@ -143,7 +144,7 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 		if err != nil {
 			return false, fmt.Errorf("checking deployed Compose Machines: %w", err)
 		}
-		release, err = deployedComposeRelease(ctx, client, appName, release, machines, true)
+		release, err = recovery.deployedRelease(ctx, client, release, machines, true)
 		if err != nil {
 			return false, err
 		}
@@ -158,7 +159,7 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 
 	// A separate console image can come from any registry. Compare it
 	// with the services that actually ran in that release.
-	role, err := legacyComposeImage(ctx, appName, release, machines)
+	role, err := recovery.legacyImage(ctx, release, machines)
 	if err != nil {
 		return false, err
 	}
@@ -166,9 +167,14 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 	return role != nil && *role, nil
 }
 
-func retainedComposeMachines(ctx context.Context, appName, key, value string) ([]*fly.Machine, error) {
+type composeRecovery struct {
+	appName          string
+	sawLaunchMachine bool
+}
+
+func (recovery *composeRecovery) retainedMachines(ctx context.Context, key, value string) ([]*fly.Machine, error) {
 	query := url.Values{"include_deleted": {"true"}, "metadata." + key: {value}}
-	machines, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
+	machines, err := flapsutil.ClientFromContext(ctx).List(ctx, recovery.appName, query.Encode())
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -176,14 +182,23 @@ func retainedComposeMachines(ctx context.Context, appName, key, value string) ([
 		return nil, fmt.Errorf("checking the previous Compose service images: %w", err)
 	}
 
+	// A Machine may identify itself as managed even if its incomplete
+	// config can't establish which release reached it.
+	for _, m := range machines {
+		if m != nil && m.IsFlyAppsPlatform() && !m.IsReleaseCommandMachine() && !m.IsFlyAppsConsole() {
+			recovery.sawLaunchMachine = true
+			break
+		}
+	}
+
 	return machines, nil
 }
 
 // A rollout can scale to zero even if its final status update was lost. Recover
 // the image choice before a new release severs the link to those Machines.
-func legacyComposeImage(ctx context.Context, appName string, release *uiex.Release, machines []*fly.Machine) (*bool, error) {
+func (recovery *composeRecovery) legacyImage(ctx context.Context, release *uiex.Release, machines []*fly.Machine) (*bool, error) {
 	if !incompleteComposeRelease(release) && release.ID != "" {
-		retained, err := retainedComposeMachines(ctx, appName, fly.MachineConfigMetadataKeyFlyReleaseId, release.ID)
+		retained, err := recovery.retainedMachines(ctx, fly.MachineConfigMetadataKeyFlyReleaseId, release.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -201,7 +216,7 @@ func legacyComposeImage(ctx context.Context, appName string, release *uiex.Relea
 
 // A rollout can reach Machines and lose its final status update. If a later
 // attempt also fails, the last completed release can predate the deployed one.
-func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName string, latest *uiex.Release, machines []*fly.Machine, compose bool) (*uiex.Release, error) {
+func (recovery *composeRecovery) deployedRelease(ctx context.Context, client uiexutil.Client, latest *uiex.Release, machines []*fly.Machine, compose bool) (*uiex.Release, error) {
 	deployed := make(map[string]bool)
 	for _, m := range machines {
 		if m == nil || !m.IsFlyAppsPlatform() || temporaryDeployMachine(m) || awaitingCutover(m) {
@@ -222,7 +237,7 @@ func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName
 	var current *uiex.Release
 	if compose {
 		var err error
-		current, err = client.GetCurrentRelease(ctx, appName)
+		current, err = client.GetCurrentRelease(ctx, recovery.appName)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -237,7 +252,7 @@ func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName
 	// The API orders releases newest first. Match actual IDs, since a
 	// Machine can lack a version and concurrent releases can share one.
 	const historyLimit = 25
-	history, err := client.ListReleases(ctx, appName, historyLimit)
+	history, err := client.ListReleases(ctx, recovery.appName, historyLimit)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -252,7 +267,7 @@ func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName
 	// status write. Check retained app Machines once for the entire retry chain.
 	var retained []*fly.Machine
 	if len(deployed) == 0 {
-		retained, err = retainedComposeMachines(ctx, appName, fly.MachineConfigMetadataKeyFlyPlatformVersion, fly.MachineFlyPlatformVersion2)
+		retained, err = recovery.retainedMachines(ctx, fly.MachineConfigMetadataKeyFlyPlatformVersion, fly.MachineFlyPlatformVersion2)
 		if err != nil {
 			return nil, err
 		}
@@ -361,7 +376,7 @@ func (md *machineDeployment) usesMachineConfig() bool {
 
 // Restarts clone the deployed Machines. A config reconstructed from them
 // can lack [build], so save the image choice while the evidence is available.
-func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Release) (string, *bool, error) {
+func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Release, recovery *composeRecovery) (string, *bool, error) {
 	role := release.Config.Build.ComposeProjectImage
 	machineConfig := role == nil && md.usesMachineConfig()
 	if (role != nil || machineConfig) && !incompleteComposeRelease(release) {
@@ -381,7 +396,7 @@ func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Rel
 		return release.ImageRef, nil, nil
 	}
 	if incompleteComposeRelease(release) {
-		previous, err := deployedComposeRelease(ctx, md.uiexClient, md.app.Name, release, machines, compose)
+		previous, err := recovery.deployedRelease(ctx, md.uiexClient, release, machines, compose)
 		if err != nil {
 			return "", nil, err
 		}
@@ -399,7 +414,7 @@ func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Rel
 		var err error
 		role, err = composeMachineImage(release, machines)
 		if err == nil && role == nil && !release.Config.NonCompose {
-			role, err = legacyComposeImage(ctx, md.app.Name, release, machines)
+			role, err = recovery.legacyImage(ctx, release, machines)
 		}
 		if err != nil {
 			return "", nil, err

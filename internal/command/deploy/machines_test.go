@@ -305,7 +305,7 @@ func TestSetMachinesForDeploymentOnlyPromisesAMachineWhenDeploying(t *testing.T)
 
 		require.NoError(t, md.setMachinesForDeployment(t.Context()))
 		if restartOnly {
-			require.Contains(t, errOut.String(), "so there are none to update.")
+			require.Empty(t, errOut.String(), "image recovery can still find a Launch Machine")
 		} else {
 			require.Contains(t, errOut.String(), "so we'll create one now.")
 		}
