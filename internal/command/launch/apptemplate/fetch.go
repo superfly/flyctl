@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -39,14 +38,10 @@ func Download(ctx context.Context, id, dir string) (string, error) {
 		ref = defaultRef
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://api.github.com/repos/%s/tarball/%s", repo, ref), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://github.com/%s/archive/%s.tar.gz", repo, ref), nil)
 	if err != nil {
 		return "", err
 	}
-	if token := githubToken(ctx); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -54,7 +49,7 @@ func Download(ctx context.Context, id, dir string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("downloading %s@%s: GitHub answered %s. The repo isn't public: set GITHUB_TOKEN or sign in with gh auth login, or pass a local folder", repo, ref, resp.Status)
+		return "", fmt.Errorf("downloading %s@%s: GitHub answered %s", repo, ref, resp.Status)
 	}
 
 	gz, err := gzip.NewReader(resp.Body)
@@ -110,20 +105,8 @@ func Download(ctx context.Context, id, dir string) (string, error) {
 	if !found {
 		return "", fmt.Errorf("%s@%s has no template %q", repo, ref, id)
 	}
-	return dest, nil
-}
 
-func githubToken(ctx context.Context) string {
-	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
-		if v := os.Getenv(name); v != "" {
-			return v
-		}
-	}
-	out, err := exec.CommandContext(ctx, "gh", "auth", "token").Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
+	return dest, nil
 }
 
 // CopyDir copies the folder src to dst, skipping dotfiles.
@@ -154,6 +137,7 @@ func CopyDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
+
 		return os.WriteFile(target, data, info.Mode().Perm()|0o600)
 	})
 }
