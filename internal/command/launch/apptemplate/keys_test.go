@@ -208,7 +208,19 @@ func TestLoadRefusesKeys(t *testing.T) {
 	}
 }
 
+func noBillingCheck(context.Context, *uiex.Organization, bool) error { return nil }
+
 func fakeLaunch(t *testing.T, root, target, failOn string) (printed, input string, err error) {
+	t.Helper()
+	spec := keySpec()
+	if target == "sprite" {
+		spec = strings.Replace(spec, "[[steps]]\ntitle = \"Copy your token\"\ncopy = \"${secrets.TOKEN}\"\n\n[[steps]]\ntitle = \"Read your signing key\"\ncopy = \"${secrets.PEM}\"\n\n", "", 1)
+	}
+
+	return fakeLaunchSpec(t, root, target, failOn, spec, noBillingCheck)
+}
+
+func fakeLaunchSpec(t *testing.T, root, target, failOn, spec string, checkBilling func(context.Context, *uiex.Organization, bool) error) (printed, input string, err error) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake fly is a shell script")
@@ -216,27 +228,43 @@ func fakeLaunch(t *testing.T, root, target, failOn string) (printed, input strin
 	fake := t.TempDir()
 	stdin := filepath.Join(fake, "stdin")
 	script := fmt.Sprintf(`#!/bin/sh
-echo "$@" >> '%s/args'
+echo "$@" >> '%[1]s/args'
 case "$1 $2" in
-"secrets import" | "sprites exec") cat > '%s' ;;
+"secrets import" | "sprites exec") cat > '%[2]s' ;;
 "sprites url") echo '{"url":"https://example.sprites.app"}' ;;
+"sprites list") cat '%[1]s/sprites' 2>/dev/null ;;
+"mpg create") echo '{"id":"cluster1"}' ;;
+"mpg attach") printf '\nPostgres cluster cluster1 is being attached to example-abcd\nThe following secret was added to example-abcd:\n  DATABASE_URL=postgresql://fly-user:pgsecret123@pgbouncer.abc.flympg.net/fly-db\n' ;;
+"storage create") printf 'Setting the following secrets on example-abcd:\nAWS_ACCESS_KEY_ID: tid_key123\nAWS_ENDPOINT_URL_S3: https://fly.storage.tigris.dev\nAWS_REGION: auto\nAWS_SECRET_ACCESS_KEY: tsec_secret123\nBUCKET_NAME: example-abcd-files\n' ;;
 esac
-if [ "$1 $2" = '%s' ]; then echo "refused" >&2; exit 1; fi
+if [ "$1 $2" = '%[3]s' ]; then echo "refused" >&2; exit 1; fi
 exit 0
 `, root, stdin, failOn)
 	require.NoError(t, os.WriteFile(filepath.Join(fake, "fly"), []byte(script), 0o755))
 
-	savedExecutable, savedExists := executable, appExists
-	t.Cleanup(func() { executable, appExists = savedExecutable, savedExists })
+	savedExecutable, savedLookup := executable, lookupApp
+	t.Cleanup(func() { executable, lookupApp = savedExecutable, savedLookup })
 	executable = func() (string, error) { return filepath.Join(fake, "fly"), nil }
-	appExists = func(context.Context, string) (bool, error) { return false, nil }
+	created := false
+	lookupApp = func(context.Context, string) (*appIdentity, error) {
+		if !created {
+			if args, _ := os.ReadFile(filepath.Join(root, "args")); strings.Contains(string(args), "apps create") {
+				created = true
+			}
+			if !created {
+				return nil, nil
+			}
+		}
+
+		return &appIdentity{ID: 42, Org: "acme"}, nil
+	}
 
 	require.NoError(t, os.Mkdir(filepath.Join(root, "tmp"), 0o700))
 	t.Setenv("TMPDIR", filepath.Join(root, "tmp"))
 	t.Setenv("LOG_LEVEL", "debug")
 
 	dir := writeTemplate(t, "example", map[string]string{
-		TemplateFile:      keySpec() + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n",
+		TemplateFile:      spec + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n",
 		"sprite/setup.sh": "#!/bin/sh\necho ready\n",
 	})
 	flags := pflag.NewFlagSet("launch", pflag.ContinueOnError)
@@ -262,10 +290,9 @@ exit 0
 		},
 	})
 
-	err = Launch(ctx, dir)
+	err = Launch(ctx, dir, checkBilling)
 
-	data, readErr := os.ReadFile(stdin)
-	require.NoError(t, readErr)
+	data, _ := os.ReadFile(stdin)
 
 	return out.String() + errOut.String() + fmt.Sprint(err), string(data), err
 }

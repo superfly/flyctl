@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/superfly/flyctl/internal/flag"
@@ -18,16 +17,26 @@ import (
 	"github.com/superfly/graphql"
 )
 
-var appExists = func(ctx context.Context, name string) (bool, error) {
-	_, err := flyutil.ClientFromContext(ctx).GetAppCompact(ctx, name)
+type appIdentity struct {
+	ID  int32
+	Org string
+}
+
+var lookupApp = func(ctx context.Context, name string) (*appIdentity, error) {
+	app, err := flyutil.ClientFromContext(ctx).GetAppCompact(ctx, name)
 	var gqlErr *graphql.GraphQLError
 	switch {
 	case err == nil:
-		return true, nil
+		id := &appIdentity{ID: app.InternalNumericID}
+		if app.Organization != nil {
+			id.Org = app.Organization.Slug
+		}
+
+		return id, nil
 	case errors.As(err, &gqlErr) && gqlErr.Extensions.Code == "NOT_FOUND":
-		return false, nil
+		return nil, nil
 	default:
-		return false, err
+		return nil, err
 	}
 }
 
@@ -35,6 +44,7 @@ var appExists = func(ctx context.Context, name string) (bool, error) {
 // destroy removes all of it.
 type Record struct {
 	App      string    `json:"app"`
+	AppID    int32     `json:"app_id,omitempty"`
 	Org      string    `json:"org"`
 	Region   string    `json:"region"`
 	Template string    `json:"template"`
@@ -53,6 +63,21 @@ func recordPath(ctx context.Context, app string) (string, error) {
 	}
 	return filepath.Join(state.ConfigDirectory(ctx), "template-launches", app+".json"), nil
 }
+
+func saveRecord(path string, rec *Record) error {
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+
+	return os.WriteFile(path, data, 0o600)
+}
+
+// ErrDeclined is what Destroy returns when the user says no.
+var ErrDeclined = errors.New("nothing was destroyed")
 
 // Destroy destroys an app that a template launch made on this computer, and
 // every service the launch made for it.
@@ -75,34 +100,41 @@ func Destroy(ctx context.Context, app string) error {
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	if rec.App != app {
+		return fmt.Errorf("%s is a record of %q, not %q. Destroy it by hand", path, rec.App, app)
+	}
 
 	type step struct {
-		what string
-		args []string
+		what  string
+		args  []string
+		clear func()
 	}
 	var steps []step
 	if rec.Sprite != "" {
-		steps = append(steps, step{"the Sprite " + rec.Sprite, []string{"sprites", "destroy", rec.Sprite, "-o", rec.Org, "--yes"}})
+		steps = append(steps, step{"the Sprite " + rec.Sprite, []string{"sprites", "destroy", rec.Sprite, "-o", rec.Org, "--yes"}, func() { rec.Sprite = "" }})
 	}
 	if rec.Storage != "" {
-		steps = append(steps, step{"the bucket " + rec.Storage, []string{"storage", "destroy", rec.Storage, "--yes"}})
+		steps = append(steps, step{"the bucket " + rec.Storage, []string{"storage", "destroy", rec.Storage, "--yes"}, func() { rec.Storage = "" }})
 	}
 	if rec.Redis != "" {
-		steps = append(steps, step{"the Redis database " + rec.Redis, []string{"redis", "destroy", rec.Redis, "--yes"}})
+		steps = append(steps, step{"the Redis database " + rec.Redis, []string{"redis", "destroy", rec.Redis, "--yes"}, func() { rec.Redis = "" }})
 	}
 	if rec.Postgres != "" {
-		steps = append(steps, step{"the Postgres cluster " + rec.Postgres, []string{"mpg", "destroy", rec.Postgres, "--yes"}})
+		steps = append(steps, step{"the Postgres cluster " + rec.Postgres, []string{"mpg", "destroy", rec.Postgres, "--yes"}, func() { rec.Postgres = "" }})
 	}
 	appGone := false
 	if rec.Target != "sprite" {
-		exists, err := appExists(ctx, rec.App)
+		found, err := lookupApp(ctx, rec.App)
 		if err != nil {
 			return err
 		}
-		if exists {
-			steps = append(steps, step{"the app " + rec.App, []string{"apps", "destroy", rec.App, "--yes"}})
-		} else {
+		switch {
+		case found == nil:
 			appGone = true
+		case found.Org != rec.Org || (rec.AppID != 0 && found.ID != rec.AppID):
+			return fmt.Errorf("the app %s in %s isn't the one the launch made, which was in %s. Destroy it by hand, and remove %s", rec.App, found.Org, rec.Org, path)
+		default:
+			steps = append(steps, step{"the app " + rec.App, []string{"apps", "destroy", rec.App, "--yes"}, func() {}})
 		}
 	}
 
@@ -117,7 +149,7 @@ func Destroy(ctx context.Context, app string) error {
 		switch confirmed, err := prompt.Confirm(ctx, "Destroy all of it?"); {
 		case err == nil:
 			if !confirmed {
-				return errors.New("nothing was destroyed")
+				return ErrDeclined
 			}
 		case prompt.IsNonInteractive(err):
 			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
@@ -134,14 +166,19 @@ func Destroy(ctx context.Context, app string) error {
 	for _, s := range steps {
 		if err := r.run(ctx, s.args...); err != nil {
 			failed = append(failed, s.what)
+			continue
+		}
+		s.clear()
+		if err := saveRecord(path, &rec); err != nil {
+			return err
 		}
 	}
 	if len(failed) > 0 {
 		return fmt.Errorf("couldn't destroy %v; the record stays in %s", failed, path)
 	}
 
-	if rec.Dir != "" && strings.HasPrefix(rec.Dir, filepath.Clean(os.TempDir())+string(os.PathSeparator)) {
-		_ = os.RemoveAll(rec.Dir)
+	if dir := filepath.Clean(rec.Dir); rec.Dir != "" && filepath.Dir(dir) == filepath.Clean(os.TempDir()) {
+		_ = os.RemoveAll(dir)
 	}
 	if err := os.Remove(path); err != nil {
 		return err

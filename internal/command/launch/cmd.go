@@ -373,8 +373,13 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 }
 
 func run(ctx context.Context) (err error) {
-	if ref := flag.GetString(ctx, "template"); ref != "" {
-		return apptemplate.Launch(ctx, ref)
+	if flag.IsSpecified(ctx, "template") {
+		ref := flag.GetString(ctx, "template")
+		if ref == "" {
+			return errors.New("--template needs a template's ID or a folder")
+		}
+
+		return apptemplate.Launch(ctx, ref, checkBillingStatus)
 	}
 	for _, name := range []string{"input", "target"} {
 		if flag.IsSpecified(ctx, name) {

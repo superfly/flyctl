@@ -50,6 +50,7 @@ type Template struct {
 	Targets     Targets
 
 	MachineConfig string
+	Warnings      []string
 }
 
 type Pair struct {
@@ -136,15 +137,24 @@ var PostgresPlans []string
 type checker struct {
 	file     string
 	problems Problems
+	warnings []string
+}
+
+func (c *checker) line(where, format string, args ...any) string {
+	reason := fmt.Sprintf(format, args...)
+	if where == "" {
+		return fmt.Sprintf("%s: %s", c.file, reason)
+	}
+
+	return fmt.Sprintf("%s: %s: %s", c.file, where, reason)
 }
 
 func (c *checker) add(where, format string, args ...any) {
-	reason := fmt.Sprintf(format, args...)
-	if where == "" {
-		c.problems = append(c.problems, fmt.Sprintf("%s: %s", c.file, reason))
-	} else {
-		c.problems = append(c.problems, fmt.Sprintf("%s: %s: %s", c.file, where, reason))
-	}
+	c.problems = append(c.problems, c.line(where, format, args...))
+}
+
+func (c *checker) warn(where, format string, args ...any) {
+	c.warnings = append(c.warnings, c.line(where, format, args...))
 }
 
 // Load reads the template in dir and checks it against FORMAT.md. It returns
@@ -184,6 +194,7 @@ func Load(dir string) (*Template, error) {
 	if len(c.problems) > 0 {
 		return nil, c.problems
 	}
+	t.Warnings = c.warnings
 
 	return t, nil
 }
@@ -291,29 +302,29 @@ func (t *Template) checkLogo(c *checker) {
 	path := filepath.Join(t.Dir, t.Logo)
 	ext := strings.ToLower(filepath.Ext(t.Logo))
 	if strings.Contains(t.Logo, "/") || (ext != ".svg" && ext != ".png") {
-		c.add("logo", "%q must be an SVG or PNG file in the folder", t.Logo)
+		c.warn("logo", "%q must be an SVG or PNG file in the folder", t.Logo)
 		return
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		c.add("logo", "%q isn't in the folder", t.Logo)
+		c.warn("logo", "%q isn't in the folder", t.Logo)
 		return
 	}
 
 	if ext == ".png" {
 		f, err := os.Open(path)
 		if err != nil {
-			c.add("logo", "%v", err)
+			c.warn("logo", "%v", err)
 			return
 		}
 		defer f.Close()
 		cfg, err := png.DecodeConfig(f)
 		switch {
 		case err != nil:
-			c.add("logo", "%q isn't a PNG: %v", t.Logo, err)
+			c.warn("logo", "%q isn't a PNG: %v", t.Logo, err)
 		case cfg.Width < 256 && cfg.Height < 256:
-			c.add("logo", "%q is %dx%d; a PNG must be at least 256 px", t.Logo, cfg.Width, cfg.Height)
+			c.warn("logo", "%q is %dx%d; a PNG must be at least 256 px", t.Logo, cfg.Width, cfg.Height)
 		}
 
 		return
@@ -322,12 +333,12 @@ func (t *Template) checkLogo(c *checker) {
 	svg := strings.ToLower(string(data))
 	switch {
 	case strings.Contains(svg, "<script"):
-		c.add("logo", "the SVG holds a <script>")
+		c.warn("logo", "the SVG holds a <script>")
 	case regexp.MustCompile(`\son[a-z]+\s*=`).MatchString(svg):
-		c.add("logo", "the SVG holds an on… attribute")
+		c.warn("logo", "the SVG holds an on… attribute")
 	case regexp.MustCompile(`href\s*=\s*["']\s*(https?:|//)`).MatchString(svg),
 		regexp.MustCompile(`url\(\s*["']?\s*(https?:|//)`).MatchString(svg):
-		c.add("logo", "the SVG links to an outside file")
+		c.warn("logo", "the SVG links to an outside file")
 	}
 }
 
@@ -640,8 +651,12 @@ func (t *Template) parseTargets(c *checker, spec map[string]any) {
 			case filepath.IsAbs(sprite.Setup) || strings.Contains(sprite.Setup, ".."):
 				c.add("targets.sprite", "setup must be a file in the folder")
 			default:
-				if info, err := os.Stat(filepath.Join(t.Dir, sprite.Setup)); err != nil || !info.Mode().IsRegular() {
+				data, err := os.ReadFile(filepath.Join(t.Dir, sprite.Setup))
+				switch {
+				case err != nil:
 					c.add("targets.sprite", "setup %q isn't a file in the folder", sprite.Setup)
+				case slices.Contains(strings.Split(string(data), "\n"), spriteSetupEnd):
+					c.add("targets.sprite", "setup %q can't hold a line %s", sprite.Setup, spriteSetupEnd)
 				}
 			}
 			t.Targets.Sprite = sprite
@@ -783,13 +798,17 @@ func (t *Template) checkFiles(parent *checker) {
 		if rel == "." {
 			return nil
 		}
-		if strings.HasPrefix(d.Name(), ".") {
+		if strings.HasPrefix(d.Name(), ".") && !allowed[filepath.ToSlash(rel)] {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if d.IsDir() {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			c.add("", "%s is a symbolic link; a template holds regular files only", filepath.ToSlash(rel))
 			return nil
 		}
 		if !allowed[filepath.ToSlash(rel)] {

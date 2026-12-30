@@ -18,6 +18,12 @@ const (
 	defaultRef  = "main"
 )
 
+var (
+	maxFileBytes  int64 = 64 << 20
+	maxTotalBytes int64 = 256 << 20
+	maxFiles            = 1000
+)
+
 // IsID reports whether ref names a template by its ID rather than a folder.
 func IsID(ref string) bool {
 	if info, err := os.Stat(ref); err == nil && info.IsDir() {
@@ -43,7 +49,20 @@ func Download(ctx context.Context, id, dir string) (string, error) {
 		return "", err
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{
+		Transport: http.DefaultClient.Transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return fmt.Errorf("GitHub redirected to %s, which isn't https", req.URL.Redacted())
+			}
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+
+			return nil
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("downloading %s@%s: %w", repo, ref, err)
 	}
@@ -58,6 +77,8 @@ func Download(ctx context.Context, id, dir string) (string, error) {
 	}
 	dest := filepath.Join(dir, id)
 	found := false
+	var total int64
+	files := 0
 	tr := tar.NewReader(gz)
 	for {
 		hdr, err := tr.Next()
@@ -85,6 +106,16 @@ func Download(ctx context.Context, id, dir string) (string, error) {
 				return "", err
 			}
 		case tar.TypeReg:
+			total += hdr.Size
+			files++
+			switch {
+			case hdr.Size > maxFileBytes:
+				return "", fmt.Errorf("%s in the archive is over %d MiB", hdr.Name, maxFileBytes>>20)
+			case total > maxTotalBytes:
+				return "", fmt.Errorf("the template %q is over %d MiB", id, maxTotalBytes>>20)
+			case files > maxFiles:
+				return "", fmt.Errorf("the template %q has over %d files", id, maxFiles)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return "", err
 			}
@@ -92,7 +123,7 @@ func Download(ctx context.Context, id, dir string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if _, err := io.Copy(f, io.LimitReader(tr, 64<<20)); err != nil {
+			if _, err := io.Copy(f, io.LimitReader(tr, maxFileBytes)); err != nil {
 				f.Close()
 				return "", err
 			}

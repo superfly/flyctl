@@ -34,8 +34,9 @@ app has a Tigris bucket for statics, the bucket is deleted too.
 You're asked to confirm each app, and declining stops the command. Pass
 --yes to skip the prompts; without a terminal, --yes is required.
 
---template-app destroys an app that fly launch --template made on this
-computer, with the database, Redis, bucket or Sprite made for it.`
+With --template-app, each app must be one that fly launch --template made
+on this computer, and the database, Redis, bucket or Sprite made for it is
+destroyed too.`
 
 		short = "Permanently destroy one or more apps"
 		usage = "destroy <app name(s)>"
@@ -48,9 +49,9 @@ computer, with the database, Redis, bucket or Sprite made for it.`
 
 	flag.Add(destroy,
 		flag.Yes(),
-		flag.String{
+		flag.Bool{
 			Name:        "template-app",
-			Description: "Destroy an app that fly launch --template made on this computer, and every service it made",
+			Description: "The apps were made by fly launch --template on this computer: destroy every service each launch made too",
 		},
 	)
 
@@ -62,15 +63,24 @@ computer, with the database, Redis, bucket or Sprite made for it.`
 }
 
 func runDestroy(ctx context.Context) error {
-	app := flag.GetString(ctx, "template-app")
-	if app == "" {
+	if !flag.GetBool(ctx, "template-app") {
 		return RunDestroy(ctx)
 	}
-	if len(flag.Args(ctx)) > 0 {
-		return errors.New("name the app with --template-app or as an argument, not both")
+	apps := flag.Args(ctx)
+	if len(apps) == 0 {
+		return fmt.Errorf("no app names provided")
+	}
+	for _, app := range apps {
+		err := apptemplate.Destroy(ctx, app)
+		if errors.Is(err, apptemplate.ErrDeclined) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 
-	return apptemplate.Destroy(ctx, app)
+	return nil
 }
 
 // TODO: make internal once the destroy package is removed

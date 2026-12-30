@@ -1,8 +1,12 @@
 package apptemplate
 
 import (
+	"bytes"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -109,6 +113,62 @@ func TestLoadGoodTemplate(t *testing.T) {
 	assert.Len(t, tmpl.Steps, 2)
 }
 
+func TestLoadWarnsAboutLogo(t *testing.T) {
+	var small bytes.Buffer
+	require.NoError(t, png.Encode(&small, image.NewGray(image.Rect(0, 0, 128, 128))))
+	cases := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"missing", map[string]string{"logo.svg": ""}, `"logo.svg" isn't in the folder`},
+		{"script", map[string]string{"logo.svg": `<svg><script>alert(1)</script></svg>`}, "the SVG holds a <script>"},
+		{"outside link", map[string]string{"logo.svg": `<svg><image href="https://x.example/a.png"/></svg>`}, "the SVG links to an outside file"},
+		{"small PNG", map[string]string{TemplateFile: strings.Replace(goodSpec, `"logo.svg"`, `"logo.png"`, 1), "logo.svg": "", "logo.png": small.String()}, `"logo.png" is 128x128; a PNG must be at least 256 px`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl, err := Load(writeTemplate(t, "example", tc.files))
+			require.NoError(t, err)
+			require.Len(t, tmpl.Warnings, 1)
+			assert.Contains(t, tmpl.Warnings[0], "fly-template.toml: logo: "+tc.want)
+		})
+	}
+}
+
+func TestLoadRefusesSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("making a symbolic link needs extra rights on Windows")
+	}
+	secret := filepath.Join(t.TempDir(), "id_ed25519")
+	require.NoError(t, os.WriteFile(secret, []byte("private key\n"), 0o600))
+	spec := goodSpec + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n"
+	config := "machine_config = \"containers.json\"\n" + goodConfig
+
+	for _, name := range []string{"sprite/setup.sh", "containers.json", ConfigFile} {
+		t.Run(name, func(t *testing.T) {
+			dir := writeTemplate(t, "example", map[string]string{
+				TemplateFile:      spec,
+				ConfigFile:        config,
+				"containers.json": `{"containers":[{"name":"app","image":"."}]}`,
+				"sprite/setup.sh": "#!/bin/sh\n",
+			})
+			path := filepath.Join(dir, filepath.FromSlash(name))
+			require.NoError(t, os.Remove(path))
+			require.NoError(t, os.Symlink(secret, path))
+
+			_, err := Load(dir)
+			assert.ErrorContains(t, err, "the folder: "+name+" is a symbolic link; a template holds regular files only")
+		})
+	}
+}
+
+func TestLoadRefusesSetupThatEndsTheHeredoc(t *testing.T) {
+	spec := goodSpec + "\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n"
+	_, err := Load(writeTemplate(t, "example", map[string]string{TemplateFile: spec, "sprite/setup.sh": "#!/bin/sh\nSETUP_SH\nrm -rf ~\n"}))
+	assert.ErrorContains(t, err, `setup "sprite/setup.sh" can't hold a line SETUP_SH`)
+}
+
 func TestLoadKeepsInputFileOrder(t *testing.T) {
 	spec := strings.Replace(goodSpec, "[inputs.ADMIN_EMAIL]", "[inputs.ZZZ_FIRST]\nlabel = \"First\"\ntype = \"text\"\n\n[inputs.ADMIN_EMAIL]", 1)
 	tmpl, err := Load(writeTemplate(t, "example", map[string]string{TemplateFile: spec}))
@@ -130,9 +190,6 @@ func TestLoadRefuses(t *testing.T) {
 		{"reserved ID", "deploy", nil, "isn't a template ID"},
 		{"long summary", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `"An example app"`, `"`+strings.Repeat("a", 81)+`"`, 1)}, "81 characters"},
 		{"unknown category", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `"self-hosted"`, `"games"`, 1)}, `"games" isn't one of`},
-		{"missing logo", "example", map[string]string{"logo.svg": ""}, `"logo.svg" isn't in the folder`},
-		{"logo script", "example", map[string]string{"logo.svg": `<svg><script>alert(1)</script></svg>`}, "<script>"},
-		{"logo outside link", "example", map[string]string{"logo.svg": `<svg><image href="https://x.example/a.png"/></svg>`}, "outside file"},
 		{"secret in env", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `URL = "${app.url}"`, `URL = "${random:8}"`, 1)}, "[env] URL: ${random:8} is a secret value"},
 		{"postgres password in env", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `DB_HOST = "${postgres.host}"`, `DB_HOST = "${postgres.password}"`, 1)}, "${postgres.password} is a secret value"},
 		{"unknown placeholder", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `"${random:32}"`, `"${uuid}"`, 1)}, "${uuid} isn't a placeholder"},

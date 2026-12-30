@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -69,7 +70,11 @@ func (r *runner) run(ctx context.Context, args ...string) error {
 	r.show("", args...)
 	cmd := exec.CommandContext(ctx, r.self, args...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = r.dir, r.errOut, r.errOut
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("fly %s: %w", strings.Join(args[:min(2, len(args))], " "), err)
+	}
+
+	return nil
 }
 
 func (r *runner) capture(ctx context.Context, note string, stdin string, args ...string) (string, error) {
@@ -82,7 +87,7 @@ func (r *runner) capture(ctx context.Context, note string, stdin string, args ..
 	}
 	err := cmd.Run()
 	if err != nil {
-		return stdout.String(), fmt.Errorf("fly %s: %w", args[0]+" "+args[1], err)
+		return stdout.String(), fmt.Errorf("fly %s: %w", strings.Join(args[:min(2, len(args))], " "), err)
 	}
 
 	return stdout.String(), nil
@@ -104,7 +109,7 @@ type launch struct {
 	public   bool
 }
 
-var launchFlags = []string{"template", "input", "target", "name", "org", "region", "yes", "access-token", "verbose", "debug"}
+var launchFlags = []string{"template", "input", "target", "name", "org", "region", "yes", "auto-confirm", "verbose", "debug"}
 
 func checkFlags(ctx context.Context) error {
 	var unused []string
@@ -113,15 +118,19 @@ func checkFlags(ctx context.Context) error {
 			unused = append(unused, "--"+f.Name)
 		}
 	})
-	if len(unused) > 0 {
-		return fmt.Errorf("%s can't be used with --template", strings.Join(unused, ", "))
+	if len(unused) == 0 {
+		return nil
+	}
+	err := fmt.Errorf("%s can't be used with --template", strings.Join(unused, ", "))
+	if slices.Contains(unused, "--access-token") {
+		err = fmt.Errorf("%w: the commands the launch runs use FLY_ACCESS_TOKEN or the saved login, so set FLY_ACCESS_TOKEN instead", err)
 	}
 
-	return nil
+	return err
 }
 
 // Launch launches the template in ref, a folder or an ID in the templates repo.
-func Launch(ctx context.Context, ref string) (err error) {
+func Launch(ctx context.Context, ref string, checkBilling func(context.Context, *uiex.Organization, bool) error) (err error) {
 	if err := checkFlags(ctx); err != nil {
 		return err
 	}
@@ -147,6 +156,9 @@ func Launch(ctx context.Context, ref string) (err error) {
 		return err
 	}
 	fmt.Fprintf(out, "%s follows FORMAT.md (format = 1)\n", t.ID)
+	for _, w := range t.Warnings {
+		fmt.Fprintf(out, "warning: %s\n", w)
+	}
 
 	l := &launch{t: t}
 	if l.target, err = chooseTarget(t, flag.GetString(ctx, "target")); err != nil {
@@ -154,6 +166,11 @@ func Launch(ctx context.Context, ref string) (err error) {
 	}
 	if l.target == "sprite" && (t.Postgres != nil || t.Redis != nil || t.Storage) {
 		return errors.New("--target sprite: the format has no services on a Sprite")
+	}
+	if l.target == "sprite" {
+		if err := checkSpriteSteps(t); err != nil {
+			return err
+		}
 	}
 
 	given, err := ParseInputFlags(t, flag.GetStringArray(ctx, "input"))
@@ -166,6 +183,9 @@ func Launch(ctx context.Context, ref string) (err error) {
 		return err
 	}
 	l.org = org.Slug
+	if err := checkBilling(ctx, org, ask); err != nil {
+		return err
+	}
 	if l.target == "machine" {
 		region, err := prompt.Region(ctx, false, prompt.RegionParams{Message: "Choose a region for the app and its services:"})
 		if err != nil {
@@ -180,6 +200,15 @@ func Launch(ctx context.Context, ref string) (err error) {
 		for strings.ContainsAny(l.app[len(l.app)-4:], "0123456789") {
 			l.app = t.ID + "-" + strings.ToLower(RandomString(4))
 		}
+	}
+	if l.recFile, err = recordPath(ctx, l.app); err != nil {
+		return err
+	}
+	if l.r, err = newRunner(os.TempDir(), out); err != nil {
+		return err
+	}
+	if err := l.checkName(ctx); err != nil {
+		return err
 	}
 	l.values = NewValues(l.app)
 	l.values.OrgSlug = l.org
@@ -212,13 +241,8 @@ func Launch(ctx context.Context, ref string) (err error) {
 	if err := CopyDir(t.Dir, work); err != nil {
 		return err
 	}
-	if l.r, err = newRunner(work, out); err != nil {
-		return err
-	}
+	l.r.dir = work
 	l.rec = &Record{App: l.app, Org: l.org, Region: l.region, Template: t.ID, Target: l.target, Dir: work, Created: time.Now().UTC()}
-	if l.recFile, err = recordPath(ctx, l.app); err != nil {
-		return err
-	}
 
 	start := time.Now()
 	launchTarget := l.machine
@@ -228,7 +252,7 @@ func Launch(ctx context.Context, ref string) (err error) {
 	if err := launchTarget(ctx); err != nil {
 		fmt.Fprintf(out, "\nThe launch stopped: %v\n", err)
 		if _, serr := os.Stat(l.recFile); serr == nil {
-			fmt.Fprintf(out, "To remove what it made: fly apps destroy --template-app %s\n", l.app)
+			fmt.Fprintf(out, "To remove what it made: fly apps destroy %s --template-app\n", l.app)
 		}
 		return err
 	}
@@ -335,15 +359,30 @@ func (l *launch) describe(out io.Writer) {
 }
 
 func (l *launch) save() error {
-	data, err := json.MarshalIndent(l.rec, "", "  ")
+	return saveRecord(l.recFile, l.rec)
+}
+
+func (l *launch) checkName(ctx context.Context) error {
+	if l.target == "sprite" {
+		out, err := l.r.capture(ctx, "", "", "sprites", "list", "-o", l.org, "--prefix", l.app, "--quiet")
+		if err != nil {
+			return err
+		}
+		if slices.Contains(strings.Fields(out), l.app) {
+			return fmt.Errorf("the Sprite %s exists already: choose another name with --name", l.app)
+		}
+
+		return nil
+	}
+	found, err := lookupApp(ctx, l.app)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(l.recFile), 0o700); err != nil {
-		return err
+	if found != nil {
+		return fmt.Errorf("the app %s exists already: choose another name with --name", l.app)
 	}
 
-	return os.WriteFile(l.recFile, data, 0o600)
+	return nil
 }
 
 func (l *launch) machine(ctx context.Context) error {
@@ -352,18 +391,21 @@ func (l *launch) machine(ctx context.Context) error {
 	if err := l.writeConfig(nil); err != nil {
 		return err
 	}
-	exists, err := appExists(ctx, l.app)
-	if err != nil {
-		return err
-	}
-	if exists {
-		return fmt.Errorf("the app %s exists already: choose another name with --name", l.app)
-	}
 	if err := l.save(); err != nil {
 		return err
 	}
 	if err := r.run(ctx, "apps", "create", l.app, "--org", l.org); err != nil {
 		return err
+	}
+	found, err := lookupApp(ctx, l.app)
+	if err != nil {
+		return err
+	}
+	if found != nil {
+		l.rec.AppID = found.ID
+		if err := l.save(); err != nil {
+			return err
+		}
 	}
 
 	setByServices := map[string]bool{}
@@ -536,12 +578,11 @@ func (l *launch) sprite(ctx context.Context) error {
 	if !t.Targets.Sprite.AutoIdle {
 		args = append(args, "--no-auto-idle")
 	}
-	err := r.run(ctx, args...)
-	l.rec.Sprite = l.app
-	if serr := l.save(); serr != nil {
-		return serr
+	if err := r.run(ctx, args...); err != nil {
+		return err
 	}
-	if err != nil {
+	l.rec.Sprite = l.app
+	if err := l.save(); err != nil {
 		return err
 	}
 
@@ -565,7 +606,7 @@ func (l *launch) sprite(ctx context.Context) error {
 	}
 	l.keepShown(given)
 
-	script, err := os.ReadFile(filepath.Join(t.Dir, t.Targets.Sprite.Setup))
+	script, err := os.ReadFile(filepath.Join(r.dir, t.Targets.Sprite.Setup))
 	if err != nil {
 		return err
 	}
@@ -582,6 +623,20 @@ func (l *launch) sprite(ctx context.Context) error {
 	return cmd.Run()
 }
 
+func checkSpriteSteps(t *Template) error {
+	for i, step := range t.Steps {
+		for _, name := range StepNames(step.Copy + " " + step.Text) {
+			if slices.ContainsFunc(t.Secrets, func(p Pair) bool { return p.Name == name }) || slices.ContainsFunc(t.SecretFiles, func(p Pair) bool { return p.Name == name }) {
+				return fmt.Errorf("--target sprite: step %d shows the secret %s, and a Sprite gets no [secrets]", i+1, name)
+			}
+		}
+	}
+
+	return nil
+}
+
+const spriteSetupEnd = "SETUP_SH"
+
 func spriteSetup(script, url string, inputs []InputValue) string {
 	var b strings.Builder
 	export := func(name, value string) {
@@ -591,9 +646,9 @@ func spriteSetup(script, url string, inputs []InputValue) string {
 	for _, in := range inputs {
 		export(in.Input.Name, in.Value)
 	}
-	b.WriteString("set -e\ncat > ~/setup.sh <<'SETUP_SH'\n")
+	fmt.Fprintf(&b, "set -e\ncat > ~/setup.sh <<'%s'\n", spriteSetupEnd)
 	b.WriteString(strings.TrimRight(script, "\n"))
-	b.WriteString("\nSETUP_SH\nbash ~/setup.sh\n")
+	fmt.Fprintf(&b, "\n%s\nbash ~/setup.sh\n", spriteSetupEnd)
 
 	return b.String()
 }
@@ -655,7 +710,7 @@ func (l *launch) writeConfig(env map[string]string) error {
 		cfg.SetEnvVariables(env)
 	}
 	if l.t.MachineConfig != "" {
-		data, err := os.ReadFile(filepath.Join(l.t.Dir, l.t.MachineConfig))
+		data, err := os.ReadFile(filepath.Join(l.r.dir, l.t.MachineConfig))
 		if err != nil {
 			return err
 		}
@@ -725,5 +780,5 @@ func (l *launch) finish(out io.Writer, took time.Duration) {
 	} else {
 		fmt.Fprintf(out, "\nThe work copy of the folder: %s (fly deploy there deploys again)\n", l.r.dir)
 	}
-	fmt.Fprintf(out, "Destroy the app and everything it made: fly apps destroy --template-app %s\n", l.app)
+	fmt.Fprintf(out, "Destroy the app and everything it made: fly apps destroy %s --template-app\n", l.app)
 }
