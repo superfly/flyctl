@@ -121,13 +121,22 @@ func TestConfigValidateMountDestination(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidApplicationConfig)
 	require.Contains(t, info, "mount 'data' has no destination")
 
-	// Restarts don't use the mounts, and must not change the original.
-	cfg.Mounts = append(cfg.Mounts, Mount{Source: "logs", Destination: "/logs"})
 	restart := cfg.WithoutLocalSources()
-	_, err = restart.validateMounts()
-	require.NoError(t, err)
-	require.Equal(t, []Mount{{Source: "logs", Destination: "/logs"}}, restart.Mounts)
-	require.Equal(t, []Mount{{Source: "data"}, {Source: "logs", Destination: "/logs"}}, cfg.Mounts)
+	err, info = restart.ValidateGroups(t.Context(), []string{"app"})
+	require.NoError(t, err, info)
+	require.Equal(t, []Mount{{Source: "data"}}, cfg.Mounts)
+	require.Equal(t, cfg.Mounts, restart.Mounts)
+}
+
+func TestStoredMountStillValidatesSizeAndRetention(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{{Source: "data", InitialSize: "bogus", SnapshotRetention: new(61)}}
+
+	err, info := cfg.WithoutLocalSources().Validate(t.Context())
+	require.Error(t, err)
+	require.Contains(t, info, "initial_size")
+	require.Contains(t, info, "snapshot_retention")
+	require.NotContains(t, info, "has no destination")
 }
 
 func TestConfigValidateServiceChecksWithoutPort(t *testing.T) {
