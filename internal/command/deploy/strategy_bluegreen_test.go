@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
@@ -984,6 +985,7 @@ func TestDeployDoesNotResumeCleanupFromStaleMetadata(t *testing.T) {
 	err := bg.Deploy(ctx)
 
 	require.ErrorIs(t, err, ErrMultipleImageVersions)
+	require.True(t, flyerr.IsExpected(err))
 	require.Empty(t, client.destroyCalls)
 	require.Empty(t, client.launchInputs)
 }
@@ -1475,6 +1477,7 @@ func TestDetectMultipleImageVersions_DifferentImages(t *testing.T) {
 
 	err := strategy.DetectMultipleImageVersions(ctx)
 	assert.ErrorIs(t, err, ErrMultipleImageVersions)
+	assert.True(t, flyerr.IsExpected(err))
 }
 
 // TestDetectMultipleImageVersions_EmptyImageRefRefreshSucceeds verifies that

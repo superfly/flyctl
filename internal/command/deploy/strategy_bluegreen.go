@@ -2034,7 +2034,7 @@ func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
 	fmt.Fprintf(bg.io.ErrOut, "    3. Retry the deployment with 'fly deploy'\n")
 	fmt.Fprintf(bg.io.ErrOut, "\n")
 
-	return ErrMultipleImageVersions
+	return flyerr.Expected(ErrMultipleImageVersions)
 }
 
 // warnUnreachableMachines prints a standout warning when some machines could
