@@ -96,13 +96,15 @@ func newRolesGrant() *cobra.Command {
 	const (
 		long = `Give a group role read or read_write access to a whole database, or to one
 schema with --schema, in a Managed Postgres cluster. Every member of the role
-gets it. The access covers tables created later. Running it again with
-another --level replaces the level. It replaces what the role had there
-before, grants made with SQL on the same tables included, and access to a
-whole database replaces any access to single schemas of it. Finer grants stay
-in SQL. Leave out a flag to pick the value from a list in a terminal, except
---schema: without it the access is to the whole database. Without a terminal,
-or with --json, --role, --database and --level are required.`
+gets it. The access covers the tables and sequences that schema_admin owns,
+including ones it creates later. Those owned by other roles are skipped.
+Running it again with another --level replaces the level. It replaces what
+the role had there before, grants made with SQL on the same tables included,
+and access to a whole database replaces any access to single schemas of it.
+Finer grants stay in SQL. Leave out a flag to pick the value from a list in a
+terminal, except --schema: without it the access is to the whole database.
+Without a terminal, or with --json, --role, --database and --level are
+required.`
 		short   = "Give a group role access to a database in a Managed Postgres cluster"
 		example = `  fly mpg roles grant <CLUSTER_ID> --role analytics --database app --level read
   fly mpg roles grant <CLUSTER_ID> --role analytics --database app --schema reports --level read_write`
@@ -114,9 +116,10 @@ or with --json, --role, --database and --level are required.`
 func newRolesRevoke() *cobra.Command {
 	const (
 		long = `Remove a group role's access to a whole database, or to one schema with
---schema, in a Managed Postgres cluster. Without --schema the role loses all
-its access in that database. What was granted to it with SQL on the same
-tables and sequences goes too. Access it gets from other group roles stays.
+--schema, in a Managed Postgres cluster. Without --schema, its access to single
+schemas of the database goes too. So does what was granted to it with SQL on
+the tables and sequences that schema_admin owns. What it has on those owned by
+other roles isn't removed. Access it gets from other group roles stays.
 You're asked to confirm unless you pass --yes. Leave out --role or --database
 to pick from lists in a terminal. Without a terminal, or with --json, --role,
 --database and --yes are required.`
@@ -132,13 +135,14 @@ func newUsersGrant() *cobra.Command {
 		long = `Give a custom user read or read_write access to a whole database, or to one
 schema with --schema, in a Managed Postgres cluster. Only custom users can get
 access this way: the other roles already come with theirs. The access covers
-tables created later. Running it again with another --level replaces the
-level. It replaces what the user had there before, grants made with SQL on the
-same tables included, and access to a whole database replaces any access to
-single schemas of it. Finer grants stay in SQL. Leave out a flag to pick the
-value from a list in a terminal, except --schema: without it the access is to
-the whole database. Without a terminal, or with --json, --username, --database
-and --level are required.`
+the tables and sequences that schema_admin owns, including ones it creates
+later. Those owned by other roles are skipped. Running it again with another
+--level replaces the level. It replaces what the user had there before, grants
+made with SQL on the same tables included, and access to a whole database
+replaces any access to single schemas of it. Finer grants stay in SQL. Leave
+out a flag to pick the value from a list in a terminal, except --schema:
+without it the access is to the whole database. Without a terminal, or with
+--json, --username, --database and --level are required.`
 		short   = "Give a custom user access to a database in a Managed Postgres cluster"
 		example = `  fly mpg users grant <CLUSTER_ID> --username analyst --database app --level read
   fly mpg users grant <CLUSTER_ID> --username analyst --database app --schema reports --level read_write`
@@ -150,9 +154,10 @@ and --level are required.`
 func newUsersRevoke() *cobra.Command {
 	const (
 		long = `Remove a custom user's access to a whole database, or to one schema with
---schema, in a Managed Postgres cluster. Without --schema the user loses all
-its access in that database. What was granted to it with SQL on the same
-tables and sequences goes too. Access it gets from its group roles stays.
+--schema, in a Managed Postgres cluster. Without --schema, its access to single
+schemas of the database goes too. So does what was granted to it with SQL on
+the tables and sequences that schema_admin owns. What it has on those owned by
+other roles isn't removed. Access it gets from its group roles stays.
 You're asked to confirm unless you pass --yes. Leave out --username or
 --database to pick from lists in a terminal. Without a terminal, or with
 --json, --username, --database and --yes are required.`

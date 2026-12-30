@@ -13,6 +13,11 @@ import (
 	"github.com/superfly/flyctl/internal/mock"
 )
 
+const (
+	grantCovers = "This covers the tables and sequences that schema_admin owns, including ones it creates later. Those owned by other roles are skipped.\n"
+	revokeKeeps = "What it has from group roles, or on tables and sequences that schema_admin doesn't own, isn't removed.\n"
+)
+
 const accessNotAvailable = "Access management is not available on this cluster yet"
 
 // accessGrantees are the two kinds of grantee, with the name each test uses.
@@ -28,7 +33,7 @@ func TestRunAccessGrant(t *testing.T) {
 	for _, grantee := range accessGrantees {
 		name := grantee.name
 		what := "failed to give " + name + " access to database app in cluster mpg-123: "
-		granted := name + " now has read access to database app in cluster mpg-123\n"
+		granted := name + " now has read access to database app in cluster mpg-123\n" + grantCovers
 
 		for _, tt := range []struct {
 			name       string
@@ -49,7 +54,7 @@ func TestRunAccessGrant(t *testing.T) {
 				flags:      map[string]string{"schema": "reports", "level": "read_write"},
 				wantSchema: fly.Pointer("reports"),
 				wantLevel:  flaps.ManagedPostgresAccessLevelReadWrite,
-				wantOut:    name + " now has read_write access to schema reports of database app in cluster mpg-123\n",
+				wantOut:    name + " now has read_write access to schema reports of database app in cluster mpg-123\n" + grantCovers,
 			},
 			{name: "json", jsonOutput: true, wantJSON: `{"grantee":"` + name + `","database":"app","schema":null,"level":"read"}`},
 			{name: "schema not owned by schema_admin", answers: []error{apiAnswer(400, `{"error":"schema \"s\" is not owned by schema_admin"}`)}, wantErr: what + `schema "s" is not owned by schema_admin`},
@@ -251,7 +256,7 @@ func TestRunAccessRevoke(t *testing.T) {
 	for _, grantee := range accessGrantees {
 		name := grantee.name
 		what := "failed to remove " + name + "'s access to database app in cluster mpg-123: "
-		removed := name + " no longer has access to database app in cluster mpg-123\n"
+		removed := "Removed " + name + "'s access to database app in cluster mpg-123\n" + revokeKeeps
 
 		for _, tt := range []struct {
 			name       string
@@ -266,7 +271,7 @@ func TestRunAccessRevoke(t *testing.T) {
 			wantTyped  string
 		}{
 			{name: "whole database with --yes", wantCalls: 1, wantOut: removed},
-			{name: "one schema with --yes", schema: "reports", wantCalls: 1, wantOut: name + " no longer has access to schema reports of database app in cluster mpg-123\n"},
+			{name: "one schema with --yes", schema: "reports", wantCalls: 1, wantOut: "Removed " + name + "'s access to schema reports of database app in cluster mpg-123\n" + revokeKeeps},
 			{name: "json", jsonOutput: true, wantCalls: 1, wantJSON: `{"grantee":"` + name + `","database":"app","schema":null}`},
 			{name: "refuses without --yes", noYes: true, wantTyped: "--yes flag must be specified when not running interactively"},
 			{name: "json refuses without --yes", jsonOutput: true, noYes: true, wantTyped: "--yes flag must be specified when using --json"},

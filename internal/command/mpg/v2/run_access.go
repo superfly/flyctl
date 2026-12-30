@@ -358,6 +358,7 @@ func RunAccessGrant(ctx context.Context, clusterID string, kind GranteeKind) err
 	}
 
 	fmt.Fprintf(out, "%s now has %s access to %s in cluster %s\n", grantee, level, accessTarget(database, schema), clusterID)
+	fmt.Fprintln(out, "This covers the tables and sequences that schema_admin owns, including ones it creates later. Those owned by other roles are skipped.")
 
 	return nil
 }
@@ -422,7 +423,8 @@ func RunAccessRevoke(ctx context.Context, clusterID string, kind GranteeKind) er
 		return render.JSON(out, accessTargetJSON{Grantee: grantee, Database: database, Schema: schemaPointer(schema)})
 	}
 
-	fmt.Fprintf(out, "%s no longer has access to %s in cluster %s\n", grantee, accessTarget(database, schema), clusterID)
+	fmt.Fprintf(out, "Removed %s's access to %s in cluster %s\n", grantee, accessTarget(database, schema), clusterID)
+	fmt.Fprintln(out, "What it has from group roles, or on tables and sequences that schema_admin doesn't own, isn't removed.")
 
 	return nil
 }
