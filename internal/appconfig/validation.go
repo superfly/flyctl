@@ -84,6 +84,9 @@ func (c Config) WithoutLocalSources() *Config {
 		build.Compose = nil
 		c.Build = &build
 	}
+	// Machines keep their existing mount paths. Still validate the other
+	// settings even if a failed deploy stored a mount without a destination.
+	c.skipMountDestinationCheck = true
 
 	return &c
 }
@@ -352,6 +355,13 @@ func (c *Config) validateMounts() (extraInfo string, err error) {
 	}
 
 	for _, m := range c.Mounts {
+		// The Machines API rejects this too, but only once a deploy creates or
+		// updates a Machine, and it calls the field "path".
+		if m.Destination == "" && !c.skipMountDestinationCheck {
+			extraInfo += fmt.Sprintf("mount '%s' has no destination; set it to the path to mount the volume at, such as destination = \"/data\"\n", m.Source)
+			err = ErrInvalidApplicationConfig
+		}
+
 		if m.InitialSize != "" {
 			v, vErr := helpers.ParseSize(m.InitialSize, units.FromHumanSize, units.GB)
 			switch {

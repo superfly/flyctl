@@ -110,6 +110,7 @@ func (c *Config) Flatten(groupName string) (*Config, error) {
 	dst := helpers.Clone(c)
 	dst.configFilePath = c.configFilePath
 	dst.flattened = true
+	dst.skipMountDestinationCheck = c.skipMountDestinationCheck
 	dst.fileOverrides = c.fileOverrides
 	dst.projectDir = c.projectDir
 	dst.defaultGroupName = groupName

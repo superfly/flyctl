@@ -109,6 +109,36 @@ func TestConfig_ValidateMounts(t *testing.T) {
 	require.Contains(t, x, "group 'app' has more than one [[mounts]] section defined")
 }
 
+func TestConfigValidateMountDestination(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{{Source: "data", Destination: "/data"}}
+	info, err := cfg.validateMounts()
+	require.NoError(t, err)
+	require.Empty(t, info)
+
+	cfg.Mounts = []Mount{{Source: "data"}}
+	info, err = cfg.validateMounts()
+	require.ErrorIs(t, err, ErrInvalidApplicationConfig)
+	require.Contains(t, info, "mount 'data' has no destination")
+
+	restart := cfg.WithoutLocalSources()
+	err, info = restart.ValidateGroups(t.Context(), []string{"app"})
+	require.NoError(t, err, info)
+	require.Equal(t, []Mount{{Source: "data"}}, cfg.Mounts)
+	require.Equal(t, cfg.Mounts, restart.Mounts)
+}
+
+func TestStoredMountStillValidatesSizeAndRetention(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{{Source: "data", InitialSize: "bogus", SnapshotRetention: new(61)}}
+
+	err, info := cfg.WithoutLocalSources().Validate(t.Context())
+	require.Error(t, err)
+	require.Contains(t, info, "initial_size")
+	require.Contains(t, info, "snapshot_retention")
+	require.NotContains(t, info, "has no destination")
+}
+
 func TestConfigValidateServiceChecksWithoutPort(t *testing.T) {
 	const (
 		warning   = "defines health checks but has no internal_port"

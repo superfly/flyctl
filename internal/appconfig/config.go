@@ -100,6 +100,8 @@ type Config struct {
 	configFilePath string
 	flattened      bool
 
+	skipMountDestinationCheck bool
+
 	// Pin the file selected for this deploy without changing fly.toml or the
 	// stored release. A deploy manifest carries this path separately.
 	DetectedComposeFile string `toml:"-" json:"-"`
