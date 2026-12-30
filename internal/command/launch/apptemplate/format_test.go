@@ -117,8 +117,8 @@ func TestLoadLeavesGalleryRulesToTheRepo(t *testing.T) {
 	}
 	dir := writeTemplate(t, "deploy", map[string]string{
 		TemplateFile:      spec,
-		ConfigFile:        "machine_config = \"containers.json\"\n[build]\n  image = \"example/app:1.0\"\n",
-		"containers.json": `{"containers":[{"name":"db","image":"mysql:8"}]}`,
+		ConfigFile:        "machine_config = \"containers.json\"\n" + goodConfig,
+		"containers.json": `{"containers":[{"name":"app","image":"."},{"name":"db","image":"mysql:8@sha256:1111111111111111111111111111111111111111111111111111111111111111"}]}`,
 		"README.md":       "",
 		"logo.svg":        "",
 		"Dockerfile":      "FROM scratch\n",
@@ -223,6 +223,8 @@ func TestLoadRefuses(t *testing.T) {
 		{"unknown ipv4", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nipv4 = \"static\"", 1)}, `ipv4: must be "shared" or "dedicated"`},
 		{"app in fly.toml", "example", map[string]string{ConfigFile: "app = \"x\"\n" + goodConfig}, "fly.toml: app: leave it out"},
 		{"primary_region in fly.toml", "example", map[string]string{ConfigFile: "primary_region = \"iad\"\n" + goodConfig}, "primary_region: leave it out"},
+		{"image not pinned", "example", map[string]string{ConfigFile: "[build]\n  image = \"example/app:1.0\"\n"}, `[build] image: "example/app:1.0" must be pinned by digest`},
+		{"container image not pinned", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig, "containers.json": `{"containers":[{"name":"app"},{"name":"db","image":"mysql:8"}]}`}, `containers.json: container db: image "mysql:8" must be pinned by digest`},
 		{"no image", "example", map[string]string{ConfigFile: "[http_service]\n  internal_port = 8080\n"}, "[build] image: required"},
 		{"machine_config not JSON", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig, "containers.json": "{"}, `"containers.json" isn't valid JSON`},
 		{"machine_config missing", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig}, `"containers.json" isn't in the folder`},

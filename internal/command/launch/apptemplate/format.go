@@ -632,8 +632,11 @@ func (t *Template) checkConfig(c *checker) {
 
 	build, _ := cfg["build"].(map[string]any)
 	image, _ := build["image"].(string)
-	if image == "" {
-		fc.add("[build] image", "required: a public image")
+	switch {
+	case image == "":
+		fc.add("[build] image", "required: a public image, pinned by digest")
+	case !strings.Contains(image, "@sha256:"):
+		fc.add("[build] image", "%q must be pinned by digest (@sha256:…)", image)
 	}
 
 	for _, name := range configLocalFiles(filepath.Join(t.Dir, ConfigFile)) {
@@ -667,9 +670,20 @@ func (t *Template) checkConfig(c *checker) {
 		return
 	}
 
-	if !json.Valid(data) {
+	var config struct {
+		Containers []struct {
+			Name  string `json:"name"`
+			Image string `json:"image"`
+		} `json:"containers"`
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
 		fc.add("machine_config", "%q isn't valid JSON", name)
 		return
+	}
+	for _, ctr := range config.Containers {
+		if ctr.Image != "" && ctr.Image != "." && !strings.Contains(ctr.Image, "@sha256:") {
+			fc.add("machine_config", "%s: container %s: image %q must be pinned by digest (@sha256:…)", name, ctr.Name, ctr.Image)
+		}
 	}
 	t.MachineConfig = name
 }
