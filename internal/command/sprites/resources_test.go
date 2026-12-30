@@ -276,6 +276,7 @@ func TestCreateRequireSprites2(t *testing.T) {
 			if tc.block {
 				assert.Empty(t, api.requests)
 				require.EqualError(t, err, "creating a sprite with these settings requires Sprites 2, but organization acme creates Sprites 1 sprites")
+				assert.Equal(t, "An admin can turn on Sprites 2 at https://fly.io/dashboard/acme/settings.", flyerr.GetErrorSuggestion(err))
 				return
 			}
 			require.NoError(t, err)
@@ -290,11 +291,13 @@ func TestCreateRequireSprites2StopsWhenItCantTell(t *testing.T) {
 		settings map[string]any
 		status   int
 		want     string
+		next     string
 	}{
-		{"scoped token", nil, http.StatusForbidden, "couldn't read the Sprites settings of organization acme"},
-		{"unavailable", nil, http.StatusServiceUnavailable, "couldn't read the Sprites settings of organization acme"},
-		{"missing backend", map[string]any{"macaroon_tokens": false}, 0, "don't say it creates Sprites 2 sprites"},
-		{"unknown backend", map[string]any{"new_sprite_backend": "other"}, 0, "don't say it creates Sprites 2 sprites"},
+		{"scoped token", nil, http.StatusForbidden, "couldn't read the Sprites settings of organization acme", "This token can't read the organization's settings. Use a token that can, such as your own login."},
+		{"unauthorized", nil, http.StatusUnauthorized, "couldn't read the Sprites settings of organization acme", "This token can't read the organization's settings. Use a token that can, such as your own login."},
+		{"unavailable", nil, http.StatusServiceUnavailable, "couldn't read the Sprites settings of organization acme", "Try again."},
+		{"missing backend", map[string]any{"macaroon_tokens": false}, 0, "don't say it creates Sprites 2 sprites", "Try again."},
+		{"unknown backend", map[string]any{"new_sprite_backend": "other"}, 0, "don't say it creates Sprites 2 sprites", "Try again."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
@@ -307,7 +310,7 @@ func TestCreateRequireSprites2StopsWhenItCantTell(t *testing.T) {
 			assert.Equal(t, 1, api.settingsReads)
 			assert.Empty(t, api.requests)
 			require.ErrorContains(t, err, tc.want)
-			assert.Equal(t, "Try again.", flyerr.GetErrorSuggestion(err))
+			assert.Equal(t, tc.next, flyerr.GetErrorSuggestion(err))
 		})
 	}
 }

@@ -62,7 +62,7 @@ options, --init, --service, --no-start, --required-label and
 --external-group-id. You can use --label on either version.
 
 --require-sprites-2 stops before anything is created when the organization
-creates new sprites on Sprites 1.
+creates new sprites on Sprites 1, or when its settings can't be read.
 
 After creating the sprite, this command opens a console in it unless
 --skip-console or --json is passed or flyctl isn't running interactively: no

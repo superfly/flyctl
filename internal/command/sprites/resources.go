@@ -194,9 +194,15 @@ func (s *session) createBackend(ctx context.Context, required bool) error {
 	defer cancel()
 	if err := s.getJSON(lookup, "/v1/organization/settings", &reply); err != nil {
 		if required && ctx.Err() == nil {
+			next := "Try again."
+			var apiErr *sprites.APIError
+			if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
+				next = "This token can't read the organization's settings. Use a token that can, such as your own login."
+			}
+
 			return flyerr.WithSuggestion(
 				fmt.Errorf("--require-sprites-2: couldn't read the Sprites settings of organization %s, so nothing was created: %w", s.orgDisplay(), err),
-				"Try again.",
+				next,
 			)
 		}
 
@@ -204,7 +210,12 @@ func (s *session) createBackend(ctx context.Context, required bool) error {
 	}
 
 	if reply.Settings.NewSpriteBackend == "fly_machine" {
-		return fmt.Errorf("creating a sprite with these settings requires Sprites 2, but organization %s creates Sprites 1 sprites", s.orgDisplay())
+		err := fmt.Errorf("creating a sprite with these settings requires Sprites 2, but organization %s creates Sprites 1 sprites", s.orgDisplay())
+		if required && s.Org != "" {
+			return flyerr.WithSuggestion(err, fmt.Sprintf("An admin can turn on Sprites 2 at https://fly.io/dashboard/%s/settings.", s.Org))
+		}
+
+		return err
 	}
 
 	if required && reply.Settings.NewSpriteBackend != "compute_provider" {
