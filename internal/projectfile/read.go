@@ -25,6 +25,9 @@ var (
 	errOutsideProject = errors.New("must be inside the project")
 )
 
+// IsOutsideProject reports a path rejected by the project boundary check.
+func IsOutsideProject(err error) bool { return errors.Is(err, errOutsideProject) }
+
 // Directory holds the two spellings of the selected project. Only dir is
 // opened. The zero value always opens the current working directory.
 type Directory struct {

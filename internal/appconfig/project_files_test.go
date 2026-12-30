@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 func TestMachineFilesMonorepo(t *testing.T) {
@@ -61,7 +62,19 @@ func TestMachineFilesRejectExternalSources(t *testing.T) {
 	cfg := NewConfig()
 	cfg.SetConfigFilePath(filepath.Join(dir, "fly.toml"))
 	cfg.Files = []File{{GuestPath: "/config", LocalPath: target}}
-	require.Error(t, cfg.MergeFiles(nil))
+	err := cfg.MergeFiles(nil)
+	require.ErrorContains(t, err, "must be inside the project")
+	require.True(t, flyerr.IsExpected(err))
+
+	cfg.Files[0].LocalPath = "../other"
+	err = cfg.MergeFiles(nil)
+	require.ErrorContains(t, err, "must be inside the project")
+	require.True(t, flyerr.IsExpected(err))
+
+	cfg.Files[0].LocalPath = "missing"
+	err = cfg.MergeFiles(nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.False(t, flyerr.IsExpected(err))
 
 	for _, conf := range []string{
 		`machine_config = '{"files":[{"guest_path":"/config","local_path":"../other"}]}'`,
