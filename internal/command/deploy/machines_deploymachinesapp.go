@@ -2057,7 +2057,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 		// this host can send UDP to the public resolver.
 		proxies := httpproxy.FromEnvironment()
 		probe := proxies.HTTPProxy != "" || proxies.HTTPSProxy != ""
-		skipped := false
+		skipReason := ""
 		_, err = backoff.Retry(ctx, func() (any, error) {
 			m := new(dns.Msg)
 
@@ -2090,7 +2090,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 			if probe && err != nil && ctx.Err() == nil {
 				var networkError *net.OpError
 				if errors.As(err, &networkError) || errors.Is(err, context.DeadlineExceeded) {
-					skipped = true
+					skipReason = "could not be reached directly"
 					return nil, nil
 				}
 			}
@@ -2099,6 +2099,14 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 				tracing.RecordError(ctx, span, err, "failed to exchange v4")
 
 				return nil, err
+			} else if answerv4.Rcode == dns.RcodeRefused {
+				// Some networks answer for public resolvers and refuse every
+				// query. That says nothing about the app's records, and asking
+				// again almost never helps, so don't hold up the deploy.
+				span.SetAttributes(attribute.String("v4_answer", answerv4.String()))
+				skipReason = "refused the query"
+
+				return nil, nil
 			} else if len(answerv4.Answer) != numIPv4 {
 				span.SetAttributes(attribute.String("v4_answer", answerv4.String()))
 				tracing.RecordError(ctx, span, errors.New("v4 response count mismatch"), "v4 response count mismatch")
@@ -2113,6 +2121,11 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 				tracing.RecordError(ctx, span, err, "failed to exchange v4")
 
 				return nil, err
+			} else if answerv6.Rcode == dns.RcodeRefused {
+				span.SetAttributes(attribute.String("v6_answer", answerv6.String()))
+				skipReason = "refused the query"
+
+				return nil, nil
 			} else if len(answerv6.Answer) != numIPv6 {
 				span.SetAttributes(attribute.String("v6_answer", answerv6.String()))
 				tracing.RecordError(ctx, span, errors.New("v6 response count mismatch"), "v6 response count mismatch")
@@ -2123,8 +2136,8 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 			return nil, nil
 		}, backoff.WithBackOff(b), backoff.WithMaxElapsedTime(60*time.Second))
 
-		if skipped {
-			fmt.Fprintln(iostreams.ErrOut, "Skipping DNS verification because the public resolver could not be reached directly.")
+		if skipReason != "" {
+			fmt.Fprintf(iostreams.ErrOut, "Skipping DNS verification because the public resolver %s.\n", skipReason)
 		} else if err != nil {
 			fmt.Fprintf(iostreams.ErrOut, "%s DNS verification failed: %v\n", md.colorize.Yellow("WARNING:"), err)
 			fmt.Fprintf(iostreams.ErrOut, "Your app is deployed but DNS may take a few minutes to propagate globally\n")

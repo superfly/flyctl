@@ -577,11 +577,13 @@ func TestPostDeployDNSProxy(t *testing.T) {
 	for _, tc := range []struct {
 		name, proxy, bypass string
 		drop, mismatch      bool
+		refuse              uint16
 	}{
 		{name: "direct"}, {name: "proxied", proxy: "http://proxy.invalid"},
 		{name: "mismatch retries", proxy: "http://proxy.invalid", mismatch: true},
 		{name: "direct unreachable resolver", drop: true},
 		{name: "unreachable resolver", proxy: "http://proxy.invalid", bypass: ".fly.dev", drop: true},
+		{name: "refused A query", refuse: dns.TypeA}, {name: "refused AAAA query", refuse: dns.TypeAAAA},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, key := range []string{"HTTP_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
@@ -606,6 +608,9 @@ func TestPostDeployDNSProxy(t *testing.T) {
 				} else {
 					aaaa.Add(1)
 				}
+				if q.Question[0].Qtype == tc.refuse {
+					reply = new(dns.Msg).SetRcode(q, dns.RcodeRefused)
+				}
 				assert.NoError(t, w.WriteMsg(reply))
 			})}
 			go func() { assert.NoError(t, server.ActivateAndServe()) }()
@@ -614,7 +619,12 @@ func TestPostDeployDNSProxy(t *testing.T) {
 			ios, _, _, stderr := iostreams.Test()
 			md := machineDeployment{app: &flaps.App{}, appConfig: &appconfig.Config{AppName: "dns-test", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}, colorize: ios.ColorScheme()}
 			ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), &mock.FlapsClient{GetIPAssignmentsFunc: func(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
-				return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "192.0.2.1", Shared: true}}}, nil
+				ips := []flaps.IPAssignment{{IP: "192.0.2.1", Shared: true}}
+				if tc.refuse != 0 {
+					ips = append(ips, flaps.IPAssignment{IP: "2001:db8::1", Region: "global"})
+				}
+
+				return &flaps.ListIPAssignmentsResponse{IPs: ips}, nil
 			}})
 			if tc.drop && tc.proxy == "" {
 				ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -630,7 +640,15 @@ func TestPostDeployDNSProxy(t *testing.T) {
 			if tc.drop {
 				require.EqualValues(t, 1, a.Load())
 				require.Zero(t, aaaa.Load())
-				require.Contains(t, stderr.String(), "Skipping DNS verification")
+				require.Contains(t, stderr.String(), "Skipping DNS verification because the public resolver could not be reached directly.")
+			} else if tc.refuse != 0 {
+				require.EqualValues(t, 1, a.Load())
+				if tc.refuse == dns.TypeA {
+					require.Zero(t, aaaa.Load())
+				} else {
+					require.EqualValues(t, 1, aaaa.Load())
+				}
+				require.Contains(t, stderr.String(), "Skipping DNS verification because the public resolver refused the query.")
 			} else {
 				require.EqualValues(t, 1, aaaa.Load())
 				if tc.mismatch {
