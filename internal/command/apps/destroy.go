@@ -109,7 +109,7 @@ func RunDestroy(ctx context.Context) error {
 		// Bound the response wait to Flaps' server write timeout. A timeout
 		// leaves the outcome unknown until the app can be checked again.
 		deleteCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		err = flapsClient.DeleteApp(deleteCtx, appName)
+		err = flapsutil.DeleteApp(deleteCtx, appName)
 		deleteCtxErr := deleteCtx.Err()
 		cancel()
 		if err != nil {

@@ -1,13 +1,44 @@
 package flapsutil
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 // PostgresAppRole is the app role Flaps reports for Fly Postgres clusters.
 const PostgresAppRole = "postgres_cluster"
+
+type appDeleteKey struct{}
+
+// DeleteApp makes one attempt. A lost response can hide a successful delete
+// and the name may belong to a different app by the time we retry.
+func DeleteApp(ctx context.Context, name string) error {
+	// FlapsError doesn't carry Retry-After. Capture it for this request only.
+	var delay string
+	ctx = context.WithValue(fly.WithoutHTTPRetries(ctx), appDeleteKey{}, &delay)
+	err := ClientFromContext(ctx).DeleteApp(ctx, name)
+	// This limit has no status code in the response body. Other 429s can
+	// also carry Retry-After, without sharing the organization's quota.
+	apiErr, ok := errors.AsType[*flaps.FlapsError](err)
+	if !ok || ctx.Err() != nil || apiErr.ResponseStatusCode != http.StatusTooManyRequests ||
+		apiErr.Error() != "app deletions limited to 100/minute" {
+		return err
+	}
+	seconds, parseErr := strconv.ParseUint(delay, 10, 8)
+	if parseErr != nil || seconds == 0 || seconds > 60 {
+		return err
+	}
+
+	return flyerr.WithSuggestion(err, fmt.Sprintf("Pause app deletions across this organization for %ds. Check that %q is still the intended app before trying again.", seconds, name))
+}
 
 // IsPostgresApp reports whether app is a Fly Postgres cluster.
 func IsPostgresApp(app *flaps.App) bool {
