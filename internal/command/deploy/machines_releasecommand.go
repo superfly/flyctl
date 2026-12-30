@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/format"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/statuslogger"
@@ -149,10 +150,10 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		err = recoveredStart(ctx)
 		releaseCmdMachine = md.releaseCommandMachine.GetMachines()[0]
 	}
-	exitCode := 0
+	var exit *releaseExitReceipt
 	var verifiedExit *verifiedReleaseExitError
 	if errors.As(err, &verifiedExit) {
-		exitCode = verifiedExit.exitCode
+		exit = verifiedExit.exit
 		if err = md.waitForReleaseCommandDestroyed(ctx, releaseCmdMachine); err != nil {
 			return err
 		}
@@ -179,9 +180,9 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			return fmt.Errorf("error finding the %s_command machine %s exit event: %w", commandType, releaseCmdMachine.Machine().ID, err)
 		}
 		if startTimedOut {
-			exitCode, err = md.explicitReleaseExitCode(ctx, releaseCmdMachine.Machine(), lastExitEvent.ID)
+			exit, err = md.explicitReleaseExit(ctx, releaseCmdMachine.Machine(), lastExitEvent.ID)
 		} else {
-			exitCode, err = lastExitEvent.Request.GetExitCode()
+			exit, err = releaseExitFromRequest(lastExitEvent.Request)
 		}
 		if err != nil {
 			return fmt.Errorf("error get %s_command machine %s exit code: %w", commandType, releaseCmdMachine.Machine().ID, err)
@@ -192,21 +193,33 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		waitForLogs()
 	}
 
-	if exitCode != 0 {
+	exitCode, reason := *exit.ExitCode, exit.abnormalReason()
+	if exitCode != 0 || reason != "" {
 		statuslogger.LogStatus(ctx, statuslogger.StatusFailure, commandType+"_command failed")
 
 		// Preemptive cleanup of the logger so that the logs have a clean place to write to
 		loggerCleanup(false)
 
-		fmt.Fprintf(md.io.ErrOut, "Error release_command failed running on machine %s with exit code %s.\n",
-			md.colorize.Bold(releaseCmdMachine.Machine().ID), md.colorize.Red(strconv.Itoa(exitCode)))
+		id := releaseCmdMachine.Machine().ID
+		if exitCode == 0 {
+			err = fmt.Errorf("machine %s stopped abnormally: %s", id, reason)
+			fmt.Fprintf(md.io.ErrOut, "Error %s_command failed: %v.\n", commandType, err)
+		} else {
+			fmt.Fprintf(md.io.ErrOut, "Error release_command failed running on machine %s with exit code %s.\n",
+				md.colorize.Bold(id), md.colorize.Red(strconv.Itoa(exitCode)))
+			err = fmt.Errorf("machine %s exited with non-zero status of %d", id, exitCode)
+			// A signal can arrive as 128 + signal with no separate signal field.
+			if exitCode > 0 && exitCode <= 128 && reason == "" {
+				err = flyerr.Expected(err)
+			}
+		}
 
 		if !verbose {
 			fmt.Fprintf(md.io.ErrOut, "Checking logs: fetching the last 100 lines below:\n")
 			waitForLogs()
 		}
 
-		return fmt.Errorf("machine %s exited with non-zero status of %d", releaseCmdMachine.Machine().ID, exitCode)
+		return err
 	}
 	statuslogger.LogfStatus(ctx,
 		statuslogger.StatusSuccess,
