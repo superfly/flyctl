@@ -59,7 +59,27 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 			}
 		}
 
-		return StartDaemon(ctx)
+		if Isolated() {
+			return StartDaemon(ctx)
+		}
+		started, startErr := startDaemon(ctx)
+		if _, busy := startErr.(alreadyStartingError); !busy {
+			return started, startErr
+		}
+
+		// Another command can still hold the lock after its agent is ready.
+		// Check once, then use the usual peer and version checks below.
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		res, err = c.Ping(probe)
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || res.Version != buildinfo.Version().String() {
+			sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
+
+			return nil, startErr
+		}
 	}
 
 	// A running agent keeps its own copy of the saved peers, so pruning the

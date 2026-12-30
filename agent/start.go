@@ -67,6 +67,16 @@ func agentCommand(ctx context.Context, executable, logFile string) *exec.Cmd {
 }
 
 func StartDaemon(ctx context.Context) (*Client, error) {
+	c, err := startDaemon(ctx)
+	if _, busy := err.(alreadyStartingError); busy {
+		sentry.CaptureException(err, sentry.WithTraceID(ctx))
+	}
+
+	return c, err
+}
+
+// The caller reports lock contention only if it can't reuse the other agent.
+func startDaemon(ctx context.Context) (*Client, error) {
 	unlock, err := lock(ctx)
 	if err != nil {
 		return nil, err
@@ -218,11 +228,9 @@ func lock(ctx context.Context) (unlock filemu.UnlockFunc, err error) {
 		err = ctx.Err() // parent canceled or deadlined
 	default:
 		if errors.Is(err, context.DeadlineExceeded) {
-			err = alreadyStartingError{err}
-		} else {
-			err = startLockError{err}
+			return nil, alreadyStartingError{err}
 		}
-
+		err = startLockError{err}
 		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 	}
 
