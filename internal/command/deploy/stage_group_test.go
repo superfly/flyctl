@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/ctrlc"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
@@ -16,8 +18,8 @@ import (
 )
 
 func TestStageGroup(t *testing.T) {
-	for _, kind := range []string{"allowed", "replacement clock behind", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed", "changed after start"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, kind := range []string{"allowed", "replacement clock behind", "renewal retry", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed", "changed after start"} {
+		run := func(t *testing.T) {
 			old := testFlyLaunchMachine("old")
 			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "worker"
 			old.Region, old.Version = "xyz", "v1"
@@ -52,6 +54,10 @@ func TestStageGroup(t *testing.T) {
 					return nil, refusal
 				}
 				staged = &fly.Machine{ID: "new", Version: "v2", State: "stopped", Cordoned: true, Region: in.Region, Config: in.Config, LeaseNonce: "new-lease"}
+				if kind == "renewal retry" {
+					time.Sleep(5 * time.Second)
+					staged.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+				}
 				if kind == "replacement clock behind" {
 					staged.CreatedAt = time.Now().Add(-26 * time.Second).UTC().Format(time.RFC3339)
 				}
@@ -81,8 +87,9 @@ func TestStageGroup(t *testing.T) {
 
 				return g, nil
 			}
-			started := false
-			client.RefreshLeaseFunc = func(_ context.Context, _, id string, _ *int, nonce string) (*fly.MachineLease, error) {
+			deleted, started := false, false
+			renewals := 0
+			client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
 				require.Equal(t, "new-lease", nonce)
 				if kind == "cancel before deletion" {
 					cancel()
@@ -91,6 +98,12 @@ func TestStageGroup(t *testing.T) {
 					return grant(id, "other"), nil
 				}
 
+				// The background refresher requests a minute. Only delay the
+				// launch renewal and the reply after deleting the original.
+				if kind == "renewal retry" && *ttl == 13 {
+					renewals++
+					return delayedLaunchRenewal(renewals, nonce, "v2", deleted && !started)
+				}
 				g := grant(id, "v2")
 				if kind == "replacement clock behind" {
 					g.Data.ExpiresAt = time.Now().Unix() - 26 + 13
@@ -107,6 +120,7 @@ func TestStageGroup(t *testing.T) {
 			client.DestroyFunc = func(c context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
 				deadline, ok := c.Deadline()
 				require.True(t, ok && time.Until(deadline) > 65*time.Second)
+				deleted = true
 				calls = append(calls, "delete:"+in.ID)
 				require.Equal(t, "old-lease", nonce)
 				if kind == "cancel during deletion" {
@@ -149,6 +163,10 @@ func TestStageGroup(t *testing.T) {
 			require.NoError(t, md.setMachinesForDeployment(ctx))
 			require.NoError(t, md.checkPrimaryRegion(ctx))
 			err := md.deployMachinesApp(ctx)
+			if kind == "renewal retry" {
+				require.NoError(t, err)
+				require.Equal(t, 5, renewals)
+			}
 			switch kind {
 			case "refusal":
 				require.ErrorIs(t, err, refusal)
@@ -183,6 +201,15 @@ func TestStageGroup(t *testing.T) {
 			retryErr := retry.checkPrimaryRegion(t.Context())
 			require.ErrorContains(t, retryErr, "staged to replace old")
 			require.Contains(t, flyerr.GetErrorSuggestion(retryErr), "Another replacement may already be running")
+		}
+		t.Run(kind, func(t *testing.T) {
+			if kind == "renewal retry" {
+				// Initialize the state waiter's process signal listener outside synctest.
+				defer ctrlc.Hook(func() {}).Done()
+				synctest.Test(t, run)
+				return
+			}
+			run(t)
 		})
 	}
 }

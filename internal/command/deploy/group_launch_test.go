@@ -106,6 +106,7 @@ func TestSlowLaunchRenewal(t *testing.T) {
 		wantErr                string
 	}{
 		{"fast client", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
+		{"retry", 26 * time.Second, 5 * time.Second, time.Second, 13, 201, ""},
 		{"slow client, expired", -26 * time.Second, 0, 0, 0, 201, "lease expired"},
 		{"short grant", 26 * time.Second, 0, 0, 1, 201, "lease expired"},
 		{"late placement", 26 * time.Second, 14 * time.Second, time.Second, 13, 201, ""},
@@ -154,7 +155,14 @@ func TestSlowLaunchRenewal(t *testing.T) {
 							return machineResponse(req, string(b)), err
 						}
 						renewals++
-						renewing = time.Now()
+						if renewals == 1 {
+							renewing = time.Now()
+							if tc.name == "retry" {
+								time.Sleep(4 * time.Second)
+
+								return nil, io.ErrUnexpectedEOF
+							}
+						}
 						require.Equal(t, "13", req.URL.Query().Get("ttl"))
 						require.Equal(t, []string{"owned"}, req.Header[flaps.NonceHeader])
 						granted = fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "owned", Version: "v", ExpiresAt: hostNow().Unix() + tc.ttl}}
@@ -175,7 +183,11 @@ func TestSlowLaunchRenewal(t *testing.T) {
 					Name: "new", SkipLaunch: tc.name == "stopped", LeaseTTL: 13, Config: &fly.MachineConfig{Metadata: map[string]string{}},
 				})
 				require.Equal(t, 1, creates)
-				require.Equal(t, 1, renewals)
+				if tc.name == "retry" {
+					require.Equal(t, 2, renewals)
+				} else {
+					require.Equal(t, 1, renewals)
+				}
 				require.False(t, recovered)
 				require.Equal(t, "owned", m.LeaseNonce)
 				if tc.wantErr != "" {
@@ -188,6 +200,25 @@ func TestSlowLaunchRenewal(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A slow failed renewal and backoff precede the successful request.
+// The next delayed response still has 9.5s left on its own grant.
+func delayedLaunchRenewal(attempt int, nonce, version string, delayReply bool) (*fly.MachineLease, error) {
+	switch attempt {
+	case 1:
+		time.Sleep(4 * time.Second)
+
+		return nil, io.ErrUnexpectedEOF
+	case 2:
+		time.Sleep(3500 * time.Millisecond)
+	}
+	expiry := time.Now().Unix() + 13
+	if delayReply {
+		time.Sleep(3500 * time.Millisecond)
+	}
+
+	return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: version, ExpiresAt: expiry}}, nil
 }
 
 func TestGroupLaunchOutcome(t *testing.T) {
@@ -206,7 +237,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 		"canary removal changed", "canary removal other attempt", "canary removal unreachable", "canary removal hook", "canary removal stalled read",
 		"canary removal clone", "canary removal missing marker", "canary removal conflicting version", "canary removal stopped",
 		"canary removal legacy", "canary removal legacy changed", "canary removal missing instance",
-		"canary skew", "canary skew expired", "canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
+		"canary skew", "canary skew expired", "canary launch retry", "canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			run := func(t *testing.T) {
@@ -219,6 +250,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				canary := strings.HasPrefix(tc, "canary ")
 				slowRemoval := strings.HasPrefix(tc, "canary removal ")
 				var removing time.Time
+				var deleteBudget time.Duration
 				var confirmations int
 				var heldUntil, launchedAt time.Time
 				nonce := "owned"
@@ -255,7 +287,22 @@ func TestGroupLaunchOutcome(t *testing.T) {
 							return reply(live)
 						case "POST":
 							if values := req.Header[flaps.NonceHeader]; len(values) == 1 && values[0] == nonce {
+								if tc == "canary launch retry" && req.URL.Query().Get("ttl") == "60" {
+									// A background refresh can overlap cleanup.
+									background := lease()
+									background.Data.ExpiresAt = time.Now().Unix() + 60
+
+									return reply(background)
+								}
 								renewals++
+								if tc == "canary launch retry" {
+									grant, err := delayedLaunchRenewal(renewals, nonce, "v", renewals == 3)
+									if err != nil {
+										return nil, err
+									}
+
+									return reply(grant)
+								}
 								if tc == "canary renewal transient" && renewals == 2 {
 									return fail(503)
 								}
@@ -357,6 +404,10 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						require.NoError(t, req.Context().Err())
 						require.Equal(t, []string{nonce}, req.Header[flaps.NonceHeader])
 						require.Equal(t, "true", req.URL.Query().Get("kill"))
+						if tc == "canary launch retry" {
+							deadline, _ := req.Context().Deadline()
+							deleteBudget = time.Until(deadline)
+						}
 						if tc == "canary cleanup error" {
 							return fail(403)
 						}
@@ -403,6 +454,12 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						if tc == "canary canceled" {
 							cancel(nil)
 							return nil, context.Canceled
+						}
+						if tc == "canary launch retry" {
+							time.Sleep(5 * time.Second)
+							m.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+							m.LeaseNonce = nonce
+							return reply(m)
 						}
 						if tc == "slow create" {
 							time.Sleep(3 * time.Second)
@@ -618,6 +675,9 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				})})
 				require.NoError(t, err)
 				md := &machineDeployment{app: &flaps.App{Name: "acme"}, appConfig: &appconfig.Config{AppName: "acme"}, img: "example.invalid/app:fixture", io: ios, colorize: ios.ColorScheme(), strategy: "immediate", releaseId: "release", flapsClient: client, waitTimeout: 5 * time.Second}
+				if tc == "canary launch retry" {
+					md.leaseTimeout, md.waitTimeout = time.Minute, time.Minute
+				}
 				if slowRemoval || strings.HasPrefix(tc, "canary skew") || tc == "canary slow start" || tc == "slow start" || strings.HasSuffix(tc, " confirmation") {
 					md.waitTimeout = DefaultWaitTimeout
 				}
@@ -732,6 +792,13 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					} else {
 						require.Equal(t, 1, releases)
 					}
+				case "canary launch retry":
+					require.NoError(t, err)
+					// Allow for both 3.5s delays, rounding and the safety margin.
+					require.Equal(t, 4*time.Second, deleteBudget)
+					require.Equal(t, 3, renewals)
+					require.Equal(t, 1, destroys)
+					require.Zero(t, releases)
 				case "canary skew":
 					require.NoError(t, err)
 					require.Equal(t, 2, renewals)
