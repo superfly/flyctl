@@ -847,11 +847,12 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				if mms := mConfig.Mounts; len(mms) > 0 && mntSrc != "" && mms[0].Name != "" && mntSrc != mms[0].Name {
 					// TODO: Changed the attached volume to an existing machine is not possible, but it could replace the machine
 					// by another running on the same zone than the new volume.
-					return fmt.Errorf(
+					// This is for the user to resolve in fly.toml, so it's not sent to Sentry.
+					return flyerr.Expected(fmt.Errorf(
 						"machine %s [%s] has volume %s named %q attached, but fly.toml specifies mount source %q; "+
 							"deploy cannot switch volumes on an existing Machine. To keep using this volume, set the mount source to %q",
 						m.ID, groupName, mms[0].Volume, mms[0].Name, mntSrc, mms[0].Name,
-					)
+					))
 				}
 			}
 
@@ -873,6 +874,7 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				}
 				if len(missing) > 0 {
 					// TODO: May change this by a prompt to create new volumes right away (?)
+					// A matching volume may be on an unreachable host.
 					return fmt.Errorf(
 						"Process group '%s' needs volumes with name '%s' to fulfill mounts defined in fly.toml; "+
 							"Run `fly volume create %s -r REGION -n COUNT` for the following regions and counts: %s",

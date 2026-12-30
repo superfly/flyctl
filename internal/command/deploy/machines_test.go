@@ -812,6 +812,7 @@ func TestValidateVolumeConfigChangedMountSource(t *testing.T) {
 	err = md.validateVolumeConfig(context.Background())
 	require.ErrorContains(t, err, `volume vol_old named "original" attached, but fly.toml specifies mount source "small"`)
 	require.ErrorContains(t, err, `set the mount source to "original"`)
+	require.True(t, flyerr.IsExpected(err))
 }
 
 func TestValidateVolumeConfigNewGroupRequiresVolumeInPrimaryRegion(t *testing.T) {
@@ -973,6 +974,7 @@ func TestValidateVolumeConfigReplacementChecksCountByRegion(t *testing.T) {
 	err = md.validateVolumeConfig(context.Background())
 	require.ErrorContains(t, err, "Process group 'worker' needs volumes with name 'data'")
 	require.ErrorContains(t, err, "qmx=1")
+	require.False(t, flyerr.IsExpected(err))
 
 	md.availableVolumeCounts["data"]["qmx"] = 2
 	require.NoError(t, md.validateVolumeConfig(context.Background()))
