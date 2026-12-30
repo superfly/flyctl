@@ -864,6 +864,20 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		return err
 	}
 
+	// Bluegreen stops the original Machines. Keep their shutdown settings
+	// intact instead of applying the replacement configs to them below.
+	if md.strategy == "bluegreen" {
+		if err := md.acquireExistingMachineLeases(ctx); err != nil {
+			tracing.RecordError(ctx, span, err, "failed to acquire lease")
+
+			return err
+		}
+		defer md.machineSet.ReleaseLeases(ctx) // skipcq: GO-S2307
+		md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
+
+		return md.updateUsingBlueGreenStrategy(ctx, updateEntries)
+	}
+
 	newAppState := *oldAppState
 	newAppState.Machines = lo.Map(updateEntries, func(e *machineUpdateEntry, _ int) *fly.Machine {
 		newMach := e.leasableMachine.Machine()
@@ -887,17 +901,6 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 	})
 
 	switch md.strategy {
-	case "bluegreen":
-		if err := md.acquireExistingMachineLeases(ctx); err != nil {
-			tracing.RecordError(ctx, span, err, "failed to acquire lease")
-
-			return err
-		}
-		defer md.machineSet.ReleaseLeases(ctx) // skipcq: GO-S2307
-		md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
-
-		// TODO(billy) do machine checks here
-		return md.updateUsingBlueGreenStrategy(ctx, updateEntries)
 	case "immediate":
 		return md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, &newAppState, nil, updateMachineSettings{
 			pushForward:      true,

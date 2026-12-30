@@ -60,6 +60,13 @@ func TestBlueGreenLostStop(t *testing.T) {
 			c := &lostStopClient{mockFlapsClient: &mockFlapsClient{nextMachineID: 2, leases: map[string]struct{}{"3": {}, "4": {}}}}
 			bg := newBlueGreenStrategy(c, 2)
 			bg.timeout = 5 * time.Minute
+			if scenario == "stopping" {
+				// A sibling's long shutdown must not extend lost-stop cleanup.
+				bg.defaultWait = true
+				bg.blueMachines[1].leasableMachine.Machine().Config = &fly.MachineConfig{
+					StopConfig: &fly.StopConfig{Timeout: fly.MustParseDuration("5m")},
+				}
+			}
 			// A network substring in the URL must not trigger another POST.
 			if scenario == "stopped" {
 				bg.app.Name = "geofly"
@@ -232,6 +239,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 					require.ElementsMatch(t, []string{"1", "2"}, ids)
 					if scenario == "stopping" {
 						require.GreaterOrEqual(t, time.Since(start), 71*time.Second)
+						require.Equal(t, bg.timeout, bg.stopDeadline.Sub(start))
 					}
 				default:
 					switch scenario {

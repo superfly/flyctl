@@ -185,6 +185,7 @@ type machineDeployment struct {
 	restartOnly           bool
 	ignoreYesFlag         bool
 	waitTimeout           time.Duration
+	defaultWait           bool
 	stopSignal            string
 	leaseTimeout          time.Duration
 	leaseDelayBetween     time.Duration
@@ -289,6 +290,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	}
 
 	var waitTimeout time.Duration
+	var defaultWait bool
 	switch {
 	case args.WaitTimeout != nil:
 		waitTimeout = *args.WaitTimeout
@@ -296,6 +298,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		waitTimeout = appConfig.Deploy.WaitTimeout.Duration
 	default:
 		waitTimeout = DefaultWaitTimeout
+		defaultWait = true
 	}
 
 	var releaseCmdTimeout time.Duration
@@ -343,6 +346,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
+		defaultWait:           defaultWait,
 		stopSignal:            args.StopSignal,
 		leaseTimeout:          leaseTimeout,
 		leaseDelayBetween:     leaseDelayBetween,
