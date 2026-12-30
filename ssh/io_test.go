@@ -215,6 +215,9 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 		if !errors.Is(err, io.EOF) || tracing.WorkflowErrorCodeFor(err) != tracing.WorkflowErrorSSHExecStart {
 			t.Fatalf("want an exec start failure wrapping EOF, got %v", err)
 		}
+		if !strings.Contains(err.Error(), "may still have run") {
+			t.Fatalf("want a warning that the command may still have run, got %v", err)
+		}
 	})
 
 	for _, tc := range []struct {
