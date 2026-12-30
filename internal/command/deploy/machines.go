@@ -70,6 +70,8 @@ type MachineDeploymentArgs struct {
 	SkipReleaseCommand bool
 	MaxUnavailable     *float64
 	RestartOnly        bool
+	// SawLaunchMachine records a Launch Machine seen before planning a restart.
+	SawLaunchMachine bool
 	// IgnoreYesFlag stops a --yes on the running command from answering the
 	// deployment's prompts, for commands that take --yes for other reasons.
 	IgnoreYesFlag         bool
@@ -166,6 +168,7 @@ type machineDeployment struct {
 	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
+	sawLaunchEarlier      bool
 	noLaunchMachines      bool
 	releaseCommandMachine machine.MachineSet
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
@@ -344,6 +347,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		skipDNSChecks:         args.SkipDNSChecks,
 		skipReleaseCommand:    args.SkipReleaseCommand,
 		restartOnly:           args.RestartOnly,
+		sawLaunchEarlier:      args.SawLaunchMachine,
 		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
@@ -445,7 +449,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		return err
 	}
 
-	initiallyEmpty := len(machines) == 0
+	initiallyEmpty := !md.sawLaunchEarlier && len(machines) == 0
 	missingGroups := md.missingProcessGroups(machines)
 	if md.strategy == "bluegreen" && len(missingGroups) > 0 && (md.app.Deployed() || md.app.MachineCount > 0 || len(machines) > 0) {
 		terminal.Debugf("Machine list omitted configured process groups %s; refreshing before deploy\n", strings.Join(missingGroups, ", "))
@@ -916,7 +920,7 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 	return nil
 }
 
-// NoCurrentReleaseError records whether the planner also found no Launch Machines.
+// NoCurrentReleaseError records whether all lookups agreed there were no Launch Machines.
 type NoCurrentReleaseError struct {
 	NoLaunchMachines bool
 }

@@ -306,21 +306,32 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 	// An unreachable Launch Machine may have no image to fall back to.
 	launch := &fly.Machine{ID: "launch", State: fly.MachineStateStarted, HostStatus: fly.HostStatusUnreachable,
 		Config: &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2}}}
+	incomplete := &fly.Machine{ID: "unreachable", State: fly.MachineStateStarted, HostStatus: fly.HostStatusUnreachable, IncompleteConfig: launch.Config}
 	for _, tc := range []struct {
 		name                     string
 		initial, planned, active []*fly.Machine
+		reconstruction           []*fly.Machine
+		stagedDeploy             bool
 		releaseErr               error
 		explain                  bool
 	}{
 		{name: "manual Machines only", active: []*fly.Machine{manual}, explain: true},
+		{name: "config reconstructed from manual Machines", reconstruction: []*fly.Machine{manual}, active: []*fly.Machine{manual}, explain: true},
+		{name: "only config reconstruction finds a Launch Machine", reconstruction: []*fly.Machine{launch}},
+		{name: "config lookup finds an incomplete Launch Machine", reconstruction: []*fly.Machine{manual, incomplete}, active: []*fly.Machine{manual}},
+		{name: "only secrets deploy saw a Launch Machine", stagedDeploy: true, initial: []*fly.Machine{launch}, active: []*fly.Machine{manual}},
 		{name: "Launch Machine present", initial: []*fly.Machine{launch}, planned: []*fly.Machine{launch}},
 		{name: "Launch Machine appears during planning", planned: []*fly.Machine{launch}},
 		{name: "active list finds a Launch Machine", active: []*fly.Machine{launch}},
-		{name: "Launch Machine disappears during planning", initial: []*fly.Machine{launch}},
+		{name: "Launch Machine disappears during planning", initial: []*fly.Machine{launch}, active: []*fly.Machine{manual}},
 		{name: "release lookup failed", releaseErr: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, _, errOut := mutationContext(t, newSet())
+			cmd := newSet()
+			if tc.stagedDeploy {
+				cmd = newDeploy()
+			}
+			ctx, _, errOut := mutationContext(t, cmd)
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
 					return nil, tc.releaseErr
@@ -328,6 +339,9 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 			})
 			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
 				return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
+					if tc.reconstruction != nil {
+						return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":null}}}`), resp.Data)
+					}
 					return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"processes":{"app":"server"}}}}}`), resp.Data)
 				})
 			}})
@@ -335,6 +349,9 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
 					return &flaps.App{Name: name, Status: "deployed"}, nil
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					return tc.reconstruction, nil
 				},
 				ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
 					reads++
@@ -348,7 +365,12 @@ func TestDeploySecretsWithoutReleaseOrLaunchMachines(t *testing.T) {
 				},
 			})
 
-			err := DeploySecrets(ctx, "selected-app", DeploymentArgs{})
+			var err error
+			if tc.stagedDeploy {
+				err = runDeploy(ctx)
+			} else {
+				err = DeploySecrets(ctx, "selected-app", DeploymentArgs{})
+			}
 			require.Error(t, err)
 			// Expected errors stay out of Sentry. The others must still be reported.
 			require.Equal(t, tc.explain, flyerr.IsExpected(err))

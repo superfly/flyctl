@@ -3,39 +3,54 @@ package machine
 import (
 	"context"
 
-	"github.com/samber/lo"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/flapsutil"
 )
 
 func ListActive(ctx context.Context, appName string) ([]*fly.Machine, error) {
-	machines, _, err := ListActiveWithMissingConfigs(ctx, appName)
+	inventory, err := ListActiveInventory(ctx, appName)
 
-	return machines, err
+	return inventory.WithConfig, err
 }
 
 // ListActiveWithMissingConfigs also reports active Machine IDs omitted from
 // ListActive because their full config was unavailable.
 func ListActiveWithMissingConfigs(ctx context.Context, appName string) ([]*fly.Machine, []string, error) {
+	inventory, err := ListActiveInventory(ctx, appName)
+
+	return inventory.WithConfig, inventory.MissingConfigIDs, err
+}
+
+type ActiveInventory struct {
+	WithConfig        []*fly.Machine
+	MissingConfigIDs  []string
+	HasLaunchMachines bool
+}
+
+// ListActiveInventory recognizes Launch Machines by their metadata even when
+// an unreachable host can't supply the full config.
+func ListActiveInventory(ctx context.Context, appName string) (ActiveInventory, error) {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	machines, err := flapsClient.List(ctx, appName, "")
 	if err != nil {
-		return nil, nil, err
+		return ActiveInventory{}, err
 	}
 
-	var missing []string
-	machines = lo.Filter(machines, func(m *fly.Machine, _ int) bool {
+	inventory := ActiveInventory{WithConfig: make([]*fly.Machine, 0, len(machines))}
+	for _, m := range machines {
 		if !m.IsActive() || m.IsReleaseCommandMachine() || m.IsFlyAppsConsole() {
-			return false
+			continue
+		}
+		if m.IsFlyAppsPlatform() {
+			inventory.HasLaunchMachines = true
 		}
 		if m.Config == nil {
-			missing = append(missing, m.ID)
-			return false
+			inventory.MissingConfigIDs = append(inventory.MissingConfigIDs, m.ID)
+			continue
 		}
+		inventory.WithConfig = append(inventory.WithConfig, m)
+	}
 
-		return true
-	})
-
-	return machines, missing, nil
+	return inventory, nil
 }

@@ -72,6 +72,8 @@ type DeploymentArgs struct {
 	// IgnoreYes keeps the running command's --yes from answering the
 	// deployment's prompts, such as detaching a volume.
 	IgnoreYes bool
+	// fly secrets deploy checks for Launch Machines before calling DeploySecrets.
+	sawLaunchMachine bool
 }
 
 // newMachineDeployment is deploy.NewMachineDeployment, swapped in tests to
@@ -122,15 +124,14 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 	md, err := newMachineDeployment(ctx, deploy.MachineDeploymentArgs{
 		App:              app,
 		RestartOnly:      true,
+		SawLaunchMachine: args.sawLaunchMachine || len(machines) > 0 || cfg.SawLaunchMachine,
 		SkipHealthChecks: args.Detach,
 		SkipDNSChecks:    args.Detach || !args.CheckDNS,
 		IgnoreYesFlag:    args.IgnoreYes,
 	})
 	if err != nil {
-		// Planning lists Machines again. An unreachable Launch Machine can
-		// lack an image even when it was missing from the first list.
 		var noRelease *deploy.NoCurrentReleaseError
-		if len(machines) == 0 && errors.As(err, &noRelease) && noRelease.NoLaunchMachines {
+		if errors.As(err, &noRelease) && noRelease.NoLaunchMachines {
 			err = noLaunchMachinesError(app.Name)
 		}
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)
