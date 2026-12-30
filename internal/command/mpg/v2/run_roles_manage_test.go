@@ -116,7 +116,7 @@ Add a member:   fly mpg roles add-member mpg-123 --role analytics --member <user
 		{name: "json", jsonOutput: true, wantJSON: `{"name":"analytics","member_count":0}`},
 		{name: "name taken", answers: []error{apiAnswer(409, `{"error":"A user or role named \"analytics\" already exists"}`)}, wantErr: what + `A user or role named "analytics" already exists`},
 		{name: "bad name", answers: []error{apiAnswer(400, `{"error":"`+badName+`"}`)}, wantErr: what + `role name "Team B" contains invalid characters: must match [a-z0-9]([-_a-z0-9]*[a-z0-9])?`},
-		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: what + "Customer roles are not available on this cluster yet", wantHint: "Nothing was changed."},
+		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: what + "Roles are not available on this cluster yet", wantHint: "Nothing was changed."},
 		{name: "waking cluster", answers: []error{apiAnswer(409, wakingBody)}, wantCalls: 2, wantOut: created},
 		{name: "token without write access", answers: []error{apiAnswer(404, `{"error":"Cluster not found"}`)}, wantErr: what + "the cluster was not found, or your token doesn't have access to do this"},
 	} {
@@ -256,7 +256,7 @@ func TestRunRolesAddMember(t *testing.T) {
 		{name: "no such member", answers: []error{apiAnswer(404, `{"error":"member \"alice\" does not exist"}`)}, wantErr: what + `member "alice" does not exist`},
 		{name: "loop", answers: []error{apiAnswer(400, `{"error":"adding \"a\" to \"b\" would make a loop of roles"}`)}, wantErr: what + `adding "a" to "b" would make a loop of roles`},
 		{name: "not managed by the admins", answers: []error{apiAnswer(400, `{"error":"role \"analytics\" is not managed by this cluster's admins"}`)}, wantErr: what + `role "analytics" is not managed by this cluster's admins`},
-		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: what + "Customer roles are not available on this cluster yet", wantHint: "Nothing was changed."},
+		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: what + "Roles are not available on this cluster yet", wantHint: "Nothing was changed."},
 		{name: "waking cluster", answers: []error{apiAnswer(409, wakingBody)}, wantCalls: 2, wantOut: added},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

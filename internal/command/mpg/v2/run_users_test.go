@@ -1017,7 +1017,7 @@ func TestRunUsersDeleteRoutingAndYes(t *testing.T) {
 		{name: "missing user is the API's answer", publicErr: apiAnswer(404, `{"error":"User not found"}`), wantExactErr: "failed to delete user: User not found"},
 		{name: "token without write access", publicErr: apiAnswer(404, clusterNotFoundBody), legacyErr: errors.New("legacy boom"), wantLegacy: true, wantExactErr: "failed to delete user: legacy boom", wantSuggestion: "Your token may not have write access to this cluster."},
 		{name: "waking cluster", wakingFirst: true},
-		{name: "deleted but sessions left", publicErr: apiAnswer(500, `{"error":"user \"analyst\" deleted, but ending its sessions failed; retry to end them: boom"}`), wantErr: "deleted, but ending its sessions failed"},
+		{name: "change did not finish", publicErr: apiAnswer(500, `{"error":"The change did not finish. Try again to finish it."}`), wantErr: "The change did not finish. Try again to finish it."},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, false)

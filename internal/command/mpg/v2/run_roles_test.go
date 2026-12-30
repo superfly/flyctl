@@ -20,7 +20,7 @@ import (
 )
 
 func rolesNotAvailable() error {
-	return notUpdatedYetError("Customer roles are not available on this cluster yet")
+	return notUpdatedYetError("Roles are not available on this cluster yet")
 }
 
 func TestRunRolesList(t *testing.T) {
@@ -71,7 +71,7 @@ func TestRunRolesList(t *testing.T) {
 		{name: "none, creation available", roles: []flaps.ManagedPostgresRole{}, wantOut: "No group roles in cluster mpg-123\nCreate one with fly mpg roles create.\n"},
 		{name: "none, creation not available", roles: []flaps.ManagedPostgresRole{}, creationDisabled: true, wantOut: "No group roles in cluster mpg-123\n", wantErrOut: creationNote},
 		{name: "empty json", jsonOutput: true, roles: []flaps.ManagedPostgresRole{}, creationDisabled: true, wantJSON: `[]`},
-		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: "failed to list roles for cluster mpg-123: Customer roles are not available on this cluster yet"},
+		{name: "cluster not updated yet", answers: []error{rolesNotAvailable()}, wantErr: "failed to list roles for cluster mpg-123: Roles are not available on this cluster yet"},
 		{name: "token of another org", answers: []error{apiAnswer(404, `{"error":"Cluster not found"}`)}, wantErr: "failed to list roles for cluster mpg-123: the cluster was not found, or your token doesn't have access to do this"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -350,7 +350,7 @@ func TestRunRolesMembers(t *testing.T) {
 			wantRows:  [][]string{{"NAME"}, {"analyst"}},
 		},
 		{name: "no such role", role: "analytics", answers: []error{apiAnswer(404, `{"error":"Role not found"}`)}, wantErr: "failed to list members of role analytics in cluster mpg-123: Role not found"},
-		{name: "cluster not updated yet", role: "analytics", answers: []error{rolesNotAvailable()}, wantErr: "failed to list members of role analytics in cluster mpg-123: Customer roles are not available on this cluster yet"},
+		{name: "cluster not updated yet", role: "analytics", answers: []error{rolesNotAvailable()}, wantErr: "failed to list members of role analytics in cluster mpg-123: Roles are not available on this cluster yet"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, _ := usersTestContext(t, tt.jsonOutput)

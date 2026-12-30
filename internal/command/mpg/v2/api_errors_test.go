@@ -115,7 +115,7 @@ func TestWhileWakingGivesUp(t *testing.T) {
 
 func TestAPICallError(t *testing.T) {
 	const what = "failed to create role analytics in cluster mpg-123"
-	const unavailable = `{"error":"Customer roles are not available on this cluster yet","status":"maintenance_required"}`
+	const unavailable = `{"error":"Roles are not available on this cluster yet","status":"maintenance_required"}`
 
 	for _, tt := range []struct {
 		name     string
@@ -127,8 +127,8 @@ func TestAPICallError(t *testing.T) {
 		{name: "nil"},
 		{name: "not an API answer", err: errors.New("connection reset"), write: true, want: what + ": connection reset"},
 		{name: "no route", err: apiAnswer(404, "404 page not found"), write: true, want: what + ": the Machines API doesn't offer this yet"},
-		{name: "not updated yet, write", err: apiAnswer(422, unavailable), write: true, want: what + ": Customer roles are not available on this cluster yet", wantHint: "Nothing was changed."},
-		{name: "not updated yet, read", err: apiAnswer(422, unavailable), want: what + ": Customer roles are not available on this cluster yet"},
+		{name: "not updated yet, write", err: apiAnswer(422, unavailable), write: true, want: what + ": Roles are not available on this cluster yet", wantHint: "Nothing was changed."},
+		{name: "not updated yet, read", err: apiAnswer(422, unavailable), want: what + ": Roles are not available on this cluster yet"},
 		{name: "cluster not found", err: apiAnswer(404, `{"error":"Cluster not found"}`), write: true, want: what + ": the cluster was not found, or your token doesn't have access to do this"},
 		{name: "cluster deleted", err: apiAnswer(410, `{"error":"This cluster has been deleted"}`), write: true, want: "cluster mpg-123 has been deleted"},
 		{name: "another 404", err: apiAnswer(404, `{"error":"role \"x\" does not exist"}`), write: true, want: what + `: role "x" does not exist`},
