@@ -380,6 +380,11 @@ func (c *Config) validateMounts() (extraInfo string, err error) {
 	}
 
 	for _, m := range c.Mounts {
+		if !c.reuseMachineMounts && strings.TrimSpace(m.Source) == "" {
+			extraInfo += fmt.Sprintf("mount at %q has no source. Set source to the volume name in fly.toml\n", m.Destination)
+			err = ErrInvalidApplicationConfig
+		}
+
 		// The Machines API rejects this too, but only once a deploy creates or
 		// updates a Machine, and it calls the field "path".
 		if m.Destination == "" && !c.reuseMachineMounts {
