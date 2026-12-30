@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image/png"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -29,13 +28,8 @@ type Template struct {
 	ID  string
 	Dir string
 
-	Name     string
-	Summary  string
-	Category string
-	Logo     string
-	Website  string
-	Source   string
-	HA       bool
+	Name string
+	HA   bool
 
 	Postgres *Postgres
 	Redis    *Redis
@@ -50,7 +44,6 @@ type Template struct {
 	Targets     Targets
 
 	MachineConfig string
-	Warnings      []string
 }
 
 type Pair struct {
@@ -125,7 +118,6 @@ var (
 	topFields    = []string{"format", "name", "summary", "category", "logo", "website", "source", "ha", "postgres", "redis", "storage", "ipv4", "secrets", "secret_files", "env", "inputs", "steps", "targets"}
 	inputFields  = []string{"label", "type", "required", "default", "options", "max_bytes", "help", "link", "link_text"}
 	stepFields   = []string{"title", "text", "copy", "link", "link_text"}
-	categories   = []string{"agents", "ai", "self-hosted", "data"}
 	inputTypes   = []string{"text", "email", "password", "select"}
 	targetFields = []string{"recommended", "machine", "sprite"}
 )
@@ -137,24 +129,15 @@ var PostgresPlans []string
 type checker struct {
 	file     string
 	problems Problems
-	warnings []string
-}
-
-func (c *checker) line(where, format string, args ...any) string {
-	reason := fmt.Sprintf(format, args...)
-	if where == "" {
-		return fmt.Sprintf("%s: %s", c.file, reason)
-	}
-
-	return fmt.Sprintf("%s: %s: %s", c.file, where, reason)
 }
 
 func (c *checker) add(where, format string, args ...any) {
-	c.problems = append(c.problems, c.line(where, format, args...))
-}
-
-func (c *checker) warn(where, format string, args ...any) {
-	c.warnings = append(c.warnings, c.line(where, format, args...))
+	reason := fmt.Sprintf(format, args...)
+	if where == "" {
+		c.problems = append(c.problems, fmt.Sprintf("%s: %s", c.file, reason))
+	} else {
+		c.problems = append(c.problems, fmt.Sprintf("%s: %s: %s", c.file, where, reason))
+	}
 }
 
 // Load reads the template in dir and checks it against FORMAT.md. It returns
@@ -162,6 +145,9 @@ func (c *checker) warn(where, format string, args ...any) {
 func Load(dir string) (*Template, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
+		return nil, err
+	}
+	if abs, err = filepath.EvalSymlinks(abs); err != nil {
 		return nil, err
 	}
 
@@ -172,8 +158,8 @@ func Load(dir string) (*Template, error) {
 	}
 
 	c := &checker{file: TemplateFile}
-	if !idPattern.MatchString(t.ID) || t.ID == "deploy" {
-		c.add("", "the folder's name %q isn't a template ID: lowercase letters, digits and hyphens, and not \"deploy\"", t.ID)
+	if !idPattern.MatchString(t.ID) {
+		c.add("", "the folder's name %q isn't a template ID: lowercase letters, digits and hyphens", t.ID)
 	}
 
 	spec := map[string]any{}
@@ -194,7 +180,6 @@ func Load(dir string) (*Template, error) {
 	if len(c.problems) > 0 {
 		return nil, c.problems
 	}
-	t.Warnings = c.warnings
 
 	return t, nil
 }
@@ -216,26 +201,6 @@ func (t *Template) parseSpec(c *checker, spec map[string]any, text string) {
 	}
 
 	t.Name = requiredString(c, spec, "name")
-	t.Summary = requiredString(c, spec, "summary")
-	t.Category = requiredString(c, spec, "category")
-	t.Logo = requiredString(c, spec, "logo")
-	t.Website = requiredString(c, spec, "website")
-	t.Source = requiredString(c, spec, "source")
-
-	if n := len([]rune(t.Summary)); n > 80 {
-		c.add("summary", "%d characters; at most 80", n)
-	}
-	if t.Category != "" && !slices.Contains(categories, t.Category) {
-		c.add("category", "%q isn't one of %s", t.Category, strings.Join(categories, ", "))
-	}
-	for _, key := range []string{"website", "source"} {
-		if v, _ := spec[key].(string); v != "" && !strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "http://") {
-			c.add(key, "must be a URL")
-		}
-	}
-	if t.Logo != "" {
-		t.checkLogo(c)
-	}
 
 	if v, ok := spec["ha"]; ok {
 		ha, isBool := v.(bool)
@@ -295,50 +260,6 @@ func (t *Template) parseSpec(c *checker, spec map[string]any, text string) {
 	}
 	for i, step := range t.Steps {
 		t.checkStep(c, i+1, step)
-	}
-}
-
-func (t *Template) checkLogo(c *checker) {
-	path := filepath.Join(t.Dir, t.Logo)
-	ext := strings.ToLower(filepath.Ext(t.Logo))
-	if strings.Contains(t.Logo, "/") || (ext != ".svg" && ext != ".png") {
-		c.warn("logo", "%q must be an SVG or PNG file in the folder", t.Logo)
-		return
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		c.warn("logo", "%q isn't in the folder", t.Logo)
-		return
-	}
-
-	if ext == ".png" {
-		f, err := os.Open(path)
-		if err != nil {
-			c.warn("logo", "%v", err)
-			return
-		}
-		defer f.Close()
-		cfg, err := png.DecodeConfig(f)
-		switch {
-		case err != nil:
-			c.warn("logo", "%q isn't a PNG: %v", t.Logo, err)
-		case cfg.Width < 256 && cfg.Height < 256:
-			c.warn("logo", "%q is %dx%d; a PNG must be at least 256 px", t.Logo, cfg.Width, cfg.Height)
-		}
-
-		return
-	}
-
-	svg := strings.ToLower(string(data))
-	switch {
-	case strings.Contains(svg, "<script"):
-		c.warn("logo", "the SVG holds a <script>")
-	case regexp.MustCompile(`\son[a-z]+\s*=`).MatchString(svg):
-		c.warn("logo", "the SVG holds an on… attribute")
-	case regexp.MustCompile(`href\s*=\s*["']\s*(https?:|//)`).MatchString(svg),
-		regexp.MustCompile(`url\(\s*["']?\s*(https?:|//)`).MatchString(svg):
-		c.warn("logo", "the SVG links to an outside file")
 	}
 }
 
@@ -711,11 +632,8 @@ func (t *Template) checkConfig(c *checker) {
 
 	build, _ := cfg["build"].(map[string]any)
 	image, _ := build["image"].(string)
-	switch {
-	case image == "":
-		fc.add("[build] image", "required: a public image, pinned by digest")
-	case !strings.Contains(image, "@sha256:"):
-		fc.add("[build] image", "%q must be pinned by digest (@sha256:…)", image)
+	if image == "" {
+		fc.add("[build] image", "required: a public image")
 	}
 
 	for _, name := range configLocalFiles(filepath.Join(t.Dir, ConfigFile)) {
@@ -749,22 +667,9 @@ func (t *Template) checkConfig(c *checker) {
 		return
 	}
 
-	jc := &checker{file: name}
-	defer func() { fc.problems = append(fc.problems, jc.problems...) }()
-	var config struct {
-		Containers []struct {
-			Name  string `json:"name"`
-			Image string `json:"image"`
-		} `json:"containers"`
-	}
-	if err := json.Unmarshal(data, &config); err != nil {
-		jc.add("", "%v", err)
+	if !json.Valid(data) {
+		fc.add("machine_config", "%q isn't valid JSON", name)
 		return
-	}
-	for _, ctr := range config.Containers {
-		if ctr.Image != "" && ctr.Image != "." && !strings.Contains(ctr.Image, "@sha256:") {
-			jc.add("container "+ctr.Name, "image %q must be pinned by digest (@sha256:…)", ctr.Image)
-		}
 	}
 	t.MachineConfig = name
 }
@@ -772,23 +677,6 @@ func (t *Template) checkConfig(c *checker) {
 func (t *Template) checkFiles(parent *checker) {
 	c := &checker{file: "the folder"}
 	defer func() { parent.problems = append(parent.problems, c.problems...) }()
-	allowed := map[string]bool{ConfigFile: true, TemplateFile: true, "README.md": true, "about.md": true}
-	if t.Logo != "" {
-		allowed[t.Logo] = true
-	}
-	if t.MachineConfig != "" {
-		allowed[t.MachineConfig] = true
-	}
-	if t.Targets.Sprite != nil {
-		allowed[filepath.ToSlash(filepath.Clean(t.Targets.Sprite.Setup))] = true
-	}
-	for _, f := range configLocalFiles(filepath.Join(t.Dir, ConfigFile)) {
-		allowed[filepath.ToSlash(filepath.Clean(f))] = true
-	}
-
-	if _, err := os.Stat(filepath.Join(t.Dir, "README.md")); err != nil {
-		c.add("", "the folder has no README.md")
-	}
 
 	_ = filepath.WalkDir(t.Dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -798,21 +686,14 @@ func (t *Template) checkFiles(parent *checker) {
 		if rel == "." {
 			return nil
 		}
-		if strings.HasPrefix(d.Name(), ".") && !allowed[filepath.ToSlash(rel)] {
+		if strings.HasPrefix(d.Name(), ".") {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.IsDir() {
-			return nil
-		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			c.add("", "%s is a symbolic link; a template holds regular files only", filepath.ToSlash(rel))
-			return nil
-		}
-		if !allowed[filepath.ToSlash(rel)] {
-			c.add("", "%s isn't a file the template needs (FORMAT.md, rule 8)", filepath.ToSlash(rel))
 		}
 
 		return nil

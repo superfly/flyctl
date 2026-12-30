@@ -155,10 +155,7 @@ func Launch(ctx context.Context, ref string, checkBilling func(context.Context, 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "%s follows FORMAT.md (format = 1)\n", t.ID)
-	for _, w := range t.Warnings {
-		fmt.Fprintf(out, "warning: %s\n", w)
-	}
+	fmt.Fprintf(out, "%s: format 1, ready to launch\n", t.ID)
 
 	l := &launch{t: t}
 	if l.target, err = chooseTarget(t, flag.GetString(ctx, "target")); err != nil {

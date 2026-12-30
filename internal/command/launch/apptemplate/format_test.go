@@ -1,9 +1,6 @@
 package apptemplate
 
 import (
-	"bytes"
-	"image"
-	"image/png"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -113,27 +110,27 @@ func TestLoadGoodTemplate(t *testing.T) {
 	assert.Len(t, tmpl.Steps, 2)
 }
 
-func TestLoadWarnsAboutLogo(t *testing.T) {
-	var small bytes.Buffer
-	require.NoError(t, png.Encode(&small, image.NewGray(image.Rect(0, 0, 128, 128))))
-	cases := []struct {
-		name  string
-		files map[string]string
-		want  string
-	}{
-		{"missing", map[string]string{"logo.svg": ""}, `"logo.svg" isn't in the folder`},
-		{"script", map[string]string{"logo.svg": `<svg><script>alert(1)</script></svg>`}, "the SVG holds a <script>"},
-		{"outside link", map[string]string{"logo.svg": `<svg><image href="https://x.example/a.png"/></svg>`}, "the SVG links to an outside file"},
-		{"small PNG", map[string]string{TemplateFile: strings.Replace(goodSpec, `"logo.svg"`, `"logo.png"`, 1), "logo.svg": "", "logo.png": small.String()}, `"logo.png" is 128x128; a PNG must be at least 256 px`},
+func TestLoadLeavesGalleryRulesToTheRepo(t *testing.T) {
+	spec := goodSpec
+	for _, line := range []string{"summary = \"An example app\"\n", "category = \"self-hosted\"\n", "logo = \"logo.svg\"\n", "website = \"https://example.com\"\n", "source = \"https://github.com/example/example\"\n"} {
+		spec = strings.Replace(spec, line, "", 1)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tmpl, err := Load(writeTemplate(t, "example", tc.files))
-			require.NoError(t, err)
-			require.Len(t, tmpl.Warnings, 1)
-			assert.Contains(t, tmpl.Warnings[0], "fly-template.toml: logo: "+tc.want)
-		})
-	}
+	dir := writeTemplate(t, "deploy", map[string]string{
+		TemplateFile:      spec,
+		ConfigFile:        "machine_config = \"containers.json\"\n[build]\n  image = \"example/app:1.0\"\n",
+		"containers.json": `{"containers":[{"name":"db","image":"mysql:8"}]}`,
+		"README.md":       "",
+		"logo.svg":        "",
+		"Dockerfile":      "FROM scratch\n",
+	})
+
+	tmpl, err := Load(dir)
+	require.NoError(t, err)
+	assert.Equal(t, "deploy", tmpl.ID)
+
+	odd := strings.NewReplacer(`"An example app"`, `"`+strings.Repeat("a", 81)+`"`, `"self-hosted"`, `"games"`, `"https://example.com"`, `"example.com"`).Replace(goodSpec)
+	_, err = Load(writeTemplate(t, "example", map[string]string{TemplateFile: odd}))
+	assert.NoError(t, err)
 }
 
 func TestLoadRefusesSymlinks(t *testing.T) {
@@ -159,8 +156,18 @@ func TestLoadRefusesSymlinks(t *testing.T) {
 
 			_, err := Load(dir)
 			assert.ErrorContains(t, err, "the folder: "+name+" is a symbolic link; a template holds regular files only")
+
+			link := filepath.Join(t.TempDir(), "example")
+			require.NoError(t, os.Symlink(dir, link))
+			_, err = Load(link)
+			assert.ErrorContains(t, err, "the folder: "+name+" is a symbolic link; a template holds regular files only")
 		})
 	}
+
+	link := filepath.Join(t.TempDir(), "example")
+	require.NoError(t, os.Symlink(writeTemplate(t, "example", nil), link))
+	_, err := Load(link)
+	assert.NoError(t, err)
 }
 
 func TestLoadRefusesSetupThatEndsTheHeredoc(t *testing.T) {
@@ -187,9 +194,6 @@ func TestLoadRefuses(t *testing.T) {
 		{"newer format", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, "format = 1", "format = 2", 1)}, "format = 2 is newer"},
 		{"unknown field", "example", map[string]string{TemplateFile: "colour = \"red\"\n" + goodSpec}, "colour: unknown field"},
 		{"bad ID", "Example_App", nil, "isn't a template ID"},
-		{"reserved ID", "deploy", nil, "isn't a template ID"},
-		{"long summary", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `"An example app"`, `"`+strings.Repeat("a", 81)+`"`, 1)}, "81 characters"},
-		{"unknown category", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `"self-hosted"`, `"games"`, 1)}, `"games" isn't one of`},
 		{"secret in env", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `URL = "${app.url}"`, `URL = "${random:8}"`, 1)}, "[env] URL: ${random:8} is a secret value"},
 		{"postgres password in env", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `DB_HOST = "${postgres.host}"`, `DB_HOST = "${postgres.password}"`, 1)}, "${postgres.password} is a secret value"},
 		{"unknown placeholder", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `"${random:32}"`, `"${uuid}"`, 1)}, "${uuid} isn't a placeholder"},
@@ -219,14 +223,12 @@ func TestLoadRefuses(t *testing.T) {
 		{"unknown ipv4", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nipv4 = \"static\"", 1)}, `ipv4: must be "shared" or "dedicated"`},
 		{"app in fly.toml", "example", map[string]string{ConfigFile: "app = \"x\"\n" + goodConfig}, "fly.toml: app: leave it out"},
 		{"primary_region in fly.toml", "example", map[string]string{ConfigFile: "primary_region = \"iad\"\n" + goodConfig}, "primary_region: leave it out"},
-		{"image not pinned", "example", map[string]string{ConfigFile: "[build]\n  image = \"example/app:1.0\"\n"}, "must be pinned by digest"},
-		{"container image not pinned", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig, "containers.json": `{"containers":[{"name":"app"},{"name":"db","image":"mysql:8"}]}`}, `containers.json: container db: image "mysql:8" must be pinned`},
+		{"no image", "example", map[string]string{ConfigFile: "[http_service]\n  internal_port = 8080\n"}, "[build] image: required"},
+		{"machine_config not JSON", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig, "containers.json": "{"}, `"containers.json" isn't valid JSON`},
 		{"machine_config missing", "example", map[string]string{ConfigFile: "machine_config = \"containers.json\"\n" + goodConfig}, `"containers.json" isn't in the folder`},
 		{"local_path missing", "example", map[string]string{ConfigFile: goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"app.conf\"\n"}, `[[files]]: local_path "app.conf" isn't in the folder`},
 		{"local_path outside", "example", map[string]string{ConfigFile: goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"../app.conf\"\n"}, `local_path "../app.conf" must be a file in the folder itself`},
 		{"local_path not text", "example", map[string]string{ConfigFile: goodConfig + "\n[[files]]\n  guest_path = \"/etc/app.conf\"\n  local_path = \"app.conf\"\n", "app.conf": "\xff\x00"}, `local_path "app.conf" must be a text file`},
-		{"extra file", "example", map[string]string{"Dockerfile": "FROM scratch\n"}, "Dockerfile isn't a file the template needs"},
-		{"no README", "example", map[string]string{"README.md": ""}, "no README.md"},
 	}
 
 	for _, tc := range cases {
@@ -299,7 +301,7 @@ func TestLoadIPv4(t *testing.T) {
 }
 
 func TestLoadListsEveryProblem(t *testing.T) {
-	spec := strings.Replace(strings.Replace(goodSpec, `"self-hosted"`, `"games"`, 1), "max_bytes = 72\n", "", 1)
+	spec := strings.Replace(strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nipv4 = \"static\"", 1), "max_bytes = 72\n", "", 1)
 	_, err := Load(writeTemplate(t, "example", map[string]string{TemplateFile: spec, ConfigFile: "app = \"x\"\n" + goodConfig}))
 	require.Error(t, err)
 	var problems Problems
