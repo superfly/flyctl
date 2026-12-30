@@ -1315,6 +1315,9 @@ func TestRollingLeaseOrder(t *testing.T) {
 		{"unreachable first", []string{a, b}, "replacement denied"},
 		{"stale plan", []string{a}, "changed"},
 		{"changed first", []string{a}, "changed"},
+		{"changed first with failed release", []string{a}, "changed"},
+		{"missing grant version", []string{a}, "missing lease version"},
+		{"missing lookup version", []string{a, b}, "missing lease version"},
 		{"changed second", []string{a, b}, "changed"},
 		{"changed before grant", []string{a, b}, "changed"},
 		{"lost lease", []string{a, b}, "lost lease"},
@@ -1359,8 +1362,11 @@ func TestRollingLeaseOrder(t *testing.T) {
 					}
 					acquired = append(acquired, id)
 					version := "old"
-					if tt.name == "changed first" && id == a || tt.name == "changed second" && id == b {
+					if (tt.name == "changed first" || tt.name == "changed first with failed release") && id == a || tt.name == "changed second" && id == b {
 						version = "new"
+					}
+					if tt.name == "missing grant version" {
+						version = ""
 					}
 
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id, Version: version}}, nil
@@ -1378,6 +1384,8 @@ func TestRollingLeaseOrder(t *testing.T) {
 						return nil, ctx.Err()
 					case "lost lease":
 						data.Nonce = "other"
+					case "missing lookup version":
+						data.Version = ""
 					case "lease lookup 404":
 						return nil, missing
 					case "changed before grant", "changed after 404":
@@ -1398,6 +1406,9 @@ func TestRollingLeaseOrder(t *testing.T) {
 					defer mu.Unlock()
 					assert.Equal(t, id, nonce)
 					released = append(released, id)
+					if tt.name == "changed first with failed release" {
+						return errors.New("release failed")
+					}
 
 					return nil
 				},
@@ -1429,12 +1440,18 @@ func TestRollingLeaseOrder(t *testing.T) {
 				require.Equal(t, []string{b, a}, writes)
 			} else {
 				require.ErrorContains(t, err, tt.wantErr)
+				require.Equal(t, tt.name == "changed first", flyerr.IsExpected(err))
 				require.Empty(t, writes)
 			}
 			if tt.name == "unreachable first" {
 				require.ElementsMatch(t, []string{a, b}, verified)
 			}
 			require.Equal(t, tt.want, acquired)
+			if tt.name == "changed first with failed release" {
+				require.Equal(t, []string{a, a, a, a, a, a}, released)
+
+				return
+			}
 			require.ElementsMatch(t, acquired, released)
 		})
 	}
