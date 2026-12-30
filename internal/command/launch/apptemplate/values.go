@@ -24,7 +24,7 @@ const (
 
 type placeholder struct {
 	raw     string
-	kind    string // random, hex, rsa_pem, rsa_jwks, vapid, app, org, postgres, redis, storage, secrets, inputs
+	kind    string
 	arg     string
 	secret  bool
 	unknown bool
@@ -279,8 +279,6 @@ func (v *Values) SetPostgres(raw string) error {
 	return nil
 }
 
-// storageSecretNames are the secrets that fly storage create sets on the app,
-// and the values they hold.
 var storageSecretNames = map[string]string{
 	"AWS_ACCESS_KEY_ID":     "storage.access_key_id",
 	"AWS_SECRET_ACCESS_KEY": "storage.secret_access_key",

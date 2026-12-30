@@ -669,7 +669,6 @@ func (t *Template) parseTargets(c *checker, spec map[string]any) {
 	}
 }
 
-// checkConfig checks fly.toml by the rules for a template.
 func (t *Template) checkConfig(c *checker) {
 	fc := &checker{file: ConfigFile}
 	defer func() { c.problems = append(c.problems, fc.problems...) }()
@@ -755,7 +754,6 @@ func (t *Template) checkConfig(c *checker) {
 	t.MachineConfig = name
 }
 
-// checkFiles applies rule 8: the folder holds only what the template needs.
 func (t *Template) checkFiles(parent *checker) {
 	c := &checker{file: "the folder"}
 	defer func() { parent.problems = append(parent.problems, c.problems...) }()
@@ -802,7 +800,6 @@ func (t *Template) checkFiles(parent *checker) {
 	})
 }
 
-// configLocalFiles lists the local_path of each [[files]] entry in fly.toml.
 func configLocalFiles(path string) []string {
 	text, err := os.ReadFile(path)
 	if err != nil {

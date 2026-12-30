@@ -33,8 +33,6 @@ func init() {
 	sort.Strings(PostgresPlans)
 }
 
-// runner runs this flyctl binary's own commands, the same ones a person runs
-// by hand, and prints each one first.
 type runner struct {
 	self   string
 	dir    string
@@ -67,7 +65,6 @@ func (r *runner) show(note string, args ...string) {
 	fmt.Fprintf(r.errOut, "\n%s\n", line)
 }
 
-// run runs a command with its output on the terminal.
 func (r *runner) run(ctx context.Context, args ...string) error {
 	r.show("", args...)
 	cmd := exec.CommandContext(ctx, r.self, args...)
@@ -75,8 +72,6 @@ func (r *runner) run(ctx context.Context, args ...string) error {
 	return cmd.Run()
 }
 
-// capture runs a command and returns its standard output, which holds a
-// password, so it isn't shown. Its errors still reach the terminal.
 func (r *runner) capture(ctx context.Context, note string, stdin string, args ...string) (string, error) {
 	r.show(note, args...)
 	var stdout bytes.Buffer
@@ -109,7 +104,6 @@ type launch struct {
 	public   bool
 }
 
-// launchFlags are the fly launch flags that a template launch uses.
 var launchFlags = []string{"template", "input", "target", "name", "org", "region", "yes", "access-token", "verbose", "debug"}
 
 func checkFlags(ctx context.Context) error {
@@ -276,8 +270,6 @@ func chooseTarget(t *Template, target string) (string, error) {
 	return target, nil
 }
 
-// redisPlanName finds the plan's name for fly redis create, such as "Fixed
-// 250MB" for fixed-250mb, from the plans that fly redis plans lists.
 func redisPlanName(ctx context.Context, key string) (string, error) {
 	client := flyutil.ClientFromContext(ctx).GenqClient()
 	result, err := gql.ListAddOnPlans(ctx, client, gql.AddOnTypeUpstashRedis)
@@ -537,8 +529,6 @@ func (l *launch) machine(ctx context.Context) error {
 	return r.run(ctx, "deploy", "-a", l.app, "-c", ConfigFile, "--ha="+strconv.FormatBool(t.HA))
 }
 
-// sprite runs the template's setup script on a new Sprite, with each input
-// and PUBLIC_URL as environment variables, all sent on standard input.
 func (l *launch) sprite(ctx context.Context) error {
 	t, r := l.t, l.r
 
@@ -608,8 +598,6 @@ func spriteSetup(script, url string, inputs []InputValue) string {
 	return b.String()
 }
 
-// secrets fills [secrets] and [secret_files] and adds the inputs: the app's
-// secrets, by name.
 func (l *launch) secrets() (map[string]string, error) {
 	out := map[string]string{}
 	var made keys
@@ -649,9 +637,6 @@ func (l *launch) keepShown(values map[string]string) {
 	}
 }
 
-// writeConfig writes the work copy's fly.toml: the template's, with app,
-// primary_region, the filled-in [env], and containers.json and each [[files]]
-// local_path inline.
 func (l *launch) writeConfig(env map[string]string) error {
 	path := filepath.Join(l.r.dir, ConfigFile)
 	cfg, err := appconfig.LoadConfig(filepath.Join(l.t.Dir, ConfigFile))
