@@ -27,6 +27,11 @@ import (
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func TestSelectCanary(t *testing.T) {
@@ -552,6 +557,81 @@ func TestRestartUsesScopedLatestReleaseImage(t *testing.T) {
 	}
 	require.NoError(t, md.setImg(t.Context()))
 	require.Equal(t, "latest-image", md.img)
+}
+
+func TestCheckDNSTracesOnlyTheFinalFailure(t *testing.T) {
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
+		t.Setenv(key, "")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		appears  bool
+		status   codes.Code
+		failures int
+	}{
+		{name: "record appears on a retry", appears: true, status: codes.Unset},
+		{name: "record never appears", status: codes.Error, failures: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			previous := otel.GetTracerProvider()
+			otel.SetTracerProvider(provider)
+			t.Cleanup(func() {
+				otel.SetTracerProvider(previous)
+				_ = provider.Shutdown(context.Background())
+			})
+
+			sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var queries atomic.Int32
+			ready := make(chan struct{})
+			server := dns.Server{PacketConn: sock, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				reply := new(dns.Msg).SetReply(q)
+				if q.Question[0].Qtype == dns.TypeA && queries.Add(1) > 1 {
+					if tc.appears {
+						reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(192, 0, 2, 1)}}
+					} else {
+						// Give up here instead of retrying for a minute. The
+						// client still reads the reply to this query.
+						cancel()
+					}
+				}
+				assert.NoError(t, w.WriteMsg(reply))
+			})}
+			go func() { assert.NoError(t, server.ActivateAndServe()) }()
+			<-ready
+			defer server.Shutdown()
+
+			ios, _, _, _ := iostreams.Test()
+			md := machineDeployment{app: &flaps.App{}, appConfig: &appconfig.Config{AppName: "dns-test", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}, colorize: ios.ColorScheme()}
+			ctx = flapsutil.NewContextWithClient(iostreams.NewContext(ctx, ios), &mock.FlapsClient{GetIPAssignmentsFunc: func(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
+				return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "192.0.2.1", Shared: true}}}, nil
+			}})
+
+			err = md.checkDNS(ctx, sock.LocalAddr().String())
+			if tc.appears {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.EqualValues(t, 2, queries.Load())
+
+			spans := recorder.Ended()
+			require.Len(t, spans, 1)
+			require.Equal(t, "check_dns", spans[0].Name())
+			require.Equal(t, tc.status, spans[0].Status().Code)
+			require.Len(t, spans[0].Events(), tc.failures)
+			require.Contains(t, spans[0].Attributes(), attribute.Int("attempts", 2))
+			if tc.failures > 0 {
+				require.Equal(t, "v4 response count mismatch", spans[0].Status().Description)
+				require.Contains(t, spans[0].Events()[0].Attributes, attribute.String("exception.message", "v4 response count mismatch"))
+			}
+		})
+	}
 }
 
 func TestSingleMachineHint(t *testing.T) {
