@@ -89,6 +89,7 @@ type blueGreen struct {
 	colorize            *iostreams.ColorScheme
 	clearLinesAbove     func(count int)
 	timeout             time.Duration
+	defaultWait         bool
 	stopSignal          string
 	aborted             chan struct{}
 	healthLock          sync.RWMutex
@@ -178,6 +179,7 @@ func BlueGreenStrategy(md *machineDeployment, blueMachines []*machineUpdateEntry
 		flaps:               md.flapsClient,
 		appConfig:           md.appConfig,
 		timeout:             md.waitTimeout,
+		defaultWait:         md.defaultWait,
 		stopSignal:          md.stopSignal,
 		io:                  md.io,
 		colorize:            md.colorize,
@@ -1136,6 +1138,26 @@ func (bg *blueGreen) observeBlueStop(ctx context.Context, m *fly.Machine) error 
 	}
 }
 
+// A Machine can spend the entire default wait shutting down. Leave room
+// to observe its exit, but keep the original deadline for unconfirmed stops.
+func (bg *blueGreen) stopWaitTimeout(waitable machineUpdateEntries) time.Duration {
+	timeout := bg.timeout
+	if !bg.defaultWait || len(bg.stopErrors) != 0 {
+		return timeout
+	}
+	for _, entry := range waitable {
+		cfg := entry.leasableMachine.Machine().Config
+		if cfg == nil || cfg.StopConfig == nil || cfg.StopConfig.Timeout == nil {
+			continue
+		}
+		if grace := cfg.StopConfig.Timeout.Duration; grace > 0 && grace <= 5*time.Minute {
+			timeout = max(timeout, grace+15*time.Second)
+		}
+	}
+
+	return timeout
+}
+
 func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "blue_machines_stop_wait")
 	defer span.End()
@@ -1149,7 +1171,9 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr
 		}
 	}
 
-	deadline := time.Now().Add(bg.timeout)
+	timeout := bg.stopWaitTimeout(waitable)
+	start := time.Now()
+	deadline := start.Add(timeout)
 	bg.stopDeadline = deadline
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -1170,7 +1194,7 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr
 			if bg.stopErrors[m.ID] != nil {
 				err = bg.observeBlueStop(waitCtx, m)
 			} else {
-				err = machine.WaitForStartOrStop(waitCtx, bg.app.Name, m, "stop", bg.timeout)
+				err = machine.WaitForStartOrStop(waitCtx, bg.app.Name, m, "stop", timeout)
 			}
 			results <- stopResult{m.ID, id, err}
 		}()
@@ -1186,7 +1210,7 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr
 		if len(pending) != 0 {
 			retErr = errors.Join(withUnconfirmedStops(retErr, pending), ErrStopBlueMachines)
 		}
-		recordBlueGreenWait(span, bg.timeout, len(bg.blueMachines)-len(waitable), remaining+interrupted, failed, blueGreenWaitOutcome(retErr))
+		recordBlueGreenWait(span, timeout, len(bg.blueMachines)-len(waitable), remaining+interrupted, failed, blueGreenWaitOutcome(retErr))
 	}()
 	for {
 		// Cancellation and the shared deadline must never become nonfatal
@@ -1197,9 +1221,14 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Workers with the same deadline can time out before the shared
-		// context's timer runs. Check the deadline before accepting results.
-		if time.Until(deadline) <= 0 {
+		// A result can arrive at either deadline before its timer runs.
+		now := time.Now()
+		if parent, ok := ctx.Deadline(); ok && !now.Before(parent) {
+			return context.DeadlineExceeded
+		}
+		// Ordinary wait failures allow forced cleanup. Once the original
+		// wait expires, proceed only if every stop was confirmed.
+		if !now.Before(deadline) || (merr != nil && now.Sub(start) >= bg.timeout) {
 			return ErrWaitTimeout
 		}
 		if remaining == 0 {
