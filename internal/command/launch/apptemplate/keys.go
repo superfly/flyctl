@@ -44,6 +44,7 @@ func (k *keys) fill(value string) (string, error) {
 		if p.kind == "rsa_jwks" {
 			return rsaJWKS(key)
 		}
+
 		return rsaPEM(key)
 	case p.kind == "vapid":
 		if k.vapid == nil {
@@ -56,8 +57,10 @@ func (k *keys) fill(value string) (string, error) {
 		if p.arg == "public_key" {
 			return base64.RawURLEncoding.EncodeToString(k.vapid.PublicKey().Bytes()), nil
 		}
+
 		return base64.RawURLEncoding.EncodeToString(k.vapid.Bytes()), nil
 	}
+
 	return "", fmt.Errorf("%s isn't a key", value)
 }
 
@@ -104,6 +107,7 @@ func rsaJWKS(key *rsa.PrivateKey) (string, error) {
 		Dq:  enc(key.Precomputed.Dq),
 		Qi:  enc(key.Precomputed.Qinv),
 	}}})
+
 	return string(out), err
 }
 

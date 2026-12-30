@@ -76,6 +76,7 @@ func parsePlaceholder(raw string) placeholder {
 	}
 	secret, known := serviceParts[kind][arg]
 	p.secret, p.unknown = secret, !known
+
 	return p
 }
 
@@ -210,8 +211,10 @@ func (v *Values) Fill(value string) (string, error) {
 			err = fmt.Errorf("%s has no value: the launch didn't create %s", raw, p.kind)
 			return raw
 		}
+
 		return filled
 	})
+
 	return out, err
 }
 
@@ -231,6 +234,7 @@ func RandomString(n int) string {
 			}
 		}
 	}
+
 	return string(out)
 }
 
@@ -271,6 +275,7 @@ func (v *Values) SetPostgres(raw string) error {
 	v.Service["postgres.user"] = u.User.Username()
 	v.Service["postgres.password"] = password
 	v.Service["postgres.database"] = strings.TrimPrefix(u.Path, "/")
+
 	return nil
 }
 
@@ -301,6 +306,7 @@ func (v *Values) SetStorage(output string) error {
 			return fmt.Errorf("fly storage create printed no %s", name)
 		}
 	}
+
 	return nil
 }
 
@@ -313,6 +319,7 @@ func (v *Values) SetRedis(output string) error {
 		return fmt.Errorf("fly redis create printed no redis:// URL")
 	}
 	v.Service["redis.url"] = strings.TrimRight(m, ".,")
+
 	return nil
 }
 
@@ -351,6 +358,7 @@ func (v *Values) FillStep(value string, shown map[string]string, command bool) s
 		if !ok || (command && !plainInShell.MatchString(got)) {
 			return "<" + name + ">"
 		}
+
 		return got
 	})
 }

@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -209,6 +210,9 @@ func TestLoadRefusesKeys(t *testing.T) {
 
 func fakeLaunch(t *testing.T, root, target, failOn string) (printed, input string, err error) {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake fly is a shell script")
+	}
 	fake := t.TempDir()
 	stdin := filepath.Join(fake, "stdin")
 	script := fmt.Sprintf(`#!/bin/sh
@@ -236,7 +240,7 @@ exit 0
 		"sprite/setup.sh": "#!/bin/sh\necho ready\n",
 	})
 	flags := pflag.NewFlagSet("launch", pflag.ContinueOnError)
-	flags.String("name", "example-test-abcd", "")
+	flags.String("name", "example-abcd", "")
 	flags.String("target", target, "")
 	flags.String("region", "iad", "")
 	flags.Bool("yes", true, "")
@@ -262,6 +266,7 @@ exit 0
 
 	data, readErr := os.ReadFile(stdin)
 	require.NoError(t, readErr)
+
 	return out.String() + errOut.String() + fmt.Sprint(err), string(data), err
 }
 
@@ -272,6 +277,7 @@ func launchKeys(t *testing.T, root, failOn string) (printed string, secrets map[
 	for _, m := range regexp.MustCompile(`(?ms)^([A-Z_]+)="""(.*?)"""$`).FindAllStringSubmatch(input, -1) {
 		secrets[m[1]] = m[2]
 	}
+
 	return printed, secrets, err
 }
 
@@ -289,6 +295,7 @@ func keyParts(t *testing.T, secrets map[string]string) []string {
 	for _, p := range parts {
 		require.Greater(t, len(p), 8)
 	}
+
 	return parts
 }
 
@@ -312,9 +319,10 @@ func assertNoKey(t *testing.T, root, printed string, secrets map[string]string) 
 			assert.NotContains(t, string(data), p, path)
 		}
 		assert.NotContains(t, string(data), secrets["TOKEN"], path)
+
 		return nil
 	}))
-	assert.Subset(t, seen, []string{"args", ConfigFile, "example-test-abcd.json"})
+	assert.Subset(t, seen, []string{"args", ConfigFile, "example-abcd.json"})
 }
 
 func TestLaunchNeverShowsAKey(t *testing.T) {
@@ -332,7 +340,7 @@ func TestLaunchNeverShowsAKey(t *testing.T) {
 	assert.Regexp(t, `^apiv3_[A-Za-z0-9]{64}$`, secrets["TOKEN"])
 
 	assert.Equal(t, 1, strings.Count(printed, secrets["TOKEN"]))
-	assert.Contains(t, printed, `$ fly ssh console -a example-test-abcd -C "printenv PEM"`)
+	assert.Contains(t, printed, `$ fly ssh console -a example-abcd -C "printenv PEM"`)
 	assertNoKey(t, root, printed, secrets)
 }
 
@@ -361,7 +369,7 @@ func TestSpriteInputsStayOffTheCommandLine(t *testing.T) {
 
 	args, err := os.ReadFile(filepath.Join(root, "args"))
 	require.NoError(t, err)
-	assert.Contains(t, string(args), "sprites exec -o acme -s example-test-abcd -- bash\n")
+	assert.Contains(t, string(args), "sprites exec -o acme -s example-abcd -- bash\n")
 	for _, value := range []string{"brien@example.com", password[1], "https://one.example"} {
 		assert.NotContains(t, string(args), value)
 	}
@@ -370,6 +378,9 @@ func TestSpriteInputsStayOffTheCommandLine(t *testing.T) {
 }
 
 func TestSpriteSetupRuns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a Sprite's setup runs in bash on Linux")
+	}
 	home := t.TempDir()
 	value := `it's "$(id)" \ $HOME`
 	inputs := []InputValue{{Input: Input{Name: "NOTE"}, Value: value}}

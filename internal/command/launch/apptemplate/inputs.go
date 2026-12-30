@@ -26,10 +26,12 @@ func ParseInputFlags(t *Template, flags []string) (map[string]string, error) {
 			if len(names) == 0 {
 				return nil, fmt.Errorf("--input %s: the template has no inputs", name)
 			}
+
 			return nil, fmt.Errorf("--input %s: the template's inputs are %s", name, strings.Join(names, ", "))
 		}
 		given[name] = value
 	}
+
 	return given, nil
 }
 
@@ -76,9 +78,11 @@ func CollectInputs(ctx context.Context, t *Template, given map[string]string, as
 			if value != "" {
 				values = append(values, InputValue{Input: in, Value: value, Generated: generated})
 			}
+
 			break
 		}
 	}
+
 	return values, nil
 }
 
@@ -101,6 +105,7 @@ func checkInput(in Input, value string) error {
 	case strings.ContainsAny(value, "\r\n") || strings.Contains(value, `"""`):
 		return fmt.Errorf("a value can't hold a line break or \"\"\"")
 	}
+
 	return nil
 }
 
@@ -156,5 +161,6 @@ func askInput(ctx context.Context, in Input, out io.Writer) (string, error) {
 			return "", err
 		}
 	}
+
 	return strings.TrimSpace(value), nil
 }
