@@ -2058,7 +2058,14 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 		proxies := httpproxy.FromEnvironment()
 		probe := proxies.HTTPProxy != "" || proxies.HTTPSProxy != ""
 		skipReason := ""
+
+		// New records take a while to appear, so expect failed attempts. Trace
+		// only the last failure, and only if the check gives up on it.
+		attempts := 0
+		var lastFailure error
+		var lastFailureDescription string
 		_, err = backoff.Retry(ctx, func() (any, error) {
+			attempts++
 			m := new(dns.Msg)
 
 			_, ulaBlock, _ := net.ParseCIDR("fc00::/7")
@@ -2096,7 +2103,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 			}
 			probe = false
 			if err != nil {
-				tracing.RecordError(ctx, span, err, "failed to exchange v4")
+				lastFailure, lastFailureDescription = err, "failed to exchange v4"
 
 				return nil, err
 			} else if answerv4.Rcode == dns.RcodeRefused {
@@ -2109,7 +2116,8 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 				return nil, nil
 			} else if len(answerv4.Answer) != numIPv4 {
 				span.SetAttributes(attribute.String("v4_answer", answerv4.String()))
-				tracing.RecordError(ctx, span, errors.New("v4 response count mismatch"), "v4 response count mismatch")
+				lastFailureDescription = "v4 response count mismatch"
+				lastFailure = errors.New(lastFailureDescription)
 
 				return nil, fmt.Errorf("expected %d A records for %s, got %d", numIPv4, fqdn, len(answerv4.Answer))
 			}
@@ -2118,7 +2126,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 			span.SetAttributes(attribute.String("v6_question", m.String()))
 			answerv6, _, err := c.ExchangeContext(ctx, m, resolver)
 			if err != nil {
-				tracing.RecordError(ctx, span, err, "failed to exchange v4")
+				lastFailure, lastFailureDescription = err, "failed to exchange v6"
 
 				return nil, err
 			} else if answerv6.Rcode == dns.RcodeRefused {
@@ -2128,13 +2136,18 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 				return nil, nil
 			} else if len(answerv6.Answer) != numIPv6 {
 				span.SetAttributes(attribute.String("v6_answer", answerv6.String()))
-				tracing.RecordError(ctx, span, errors.New("v6 response count mismatch"), "v6 response count mismatch")
+				lastFailureDescription = "v6 response count mismatch"
+				lastFailure = errors.New(lastFailureDescription)
 
 				return nil, fmt.Errorf("expected %d AAAA records for %s, got %d", numIPv6, fqdn, len(answerv6.Answer))
 			}
 
 			return nil, nil
 		}, backoff.WithBackOff(b), backoff.WithMaxElapsedTime(60*time.Second))
+		span.SetAttributes(attribute.Int("attempts", attempts))
+		if err != nil {
+			tracing.RecordError(ctx, span, lastFailure, lastFailureDescription)
+		}
 
 		if skipReason != "" {
 			fmt.Fprintf(iostreams.ErrOut, "Skipping DNS verification because the public resolver %s.\n", skipReason)
