@@ -156,6 +156,7 @@ case "$1" in
 launch)
   case "$3" in
     invalid) exit 1 ;;
+    lost) echo "create response lost" >&2; exit 1 ;;
     foreign) echo "Created app 'foreign' in organization 'another-org'"; exit 1 ;;
     original) echo "Created app 'original-suffix' in organization 'test-org'"; exit 1 ;;
     *) echo "Created app '$3' in organization 'test-org'" ;;
@@ -171,6 +172,7 @@ esac
 		f.Setenv("LOG", log)
 		f.WriteFlyToml("app = %q", f.RandomAppName())
 		require.NotZero(t, f.LaunchApp("--name invalid").ExitCode())
+		require.NotZero(t, f.LaunchApp("--name lost").ExitCode())
 		require.NotZero(t, f.LaunchApp("--name foreign").ExitCode())
 		require.NotZero(t, f.LaunchApp("--name original").ExitCode())
 		f.LaunchApp("--name created").AssertSuccessfulExit()

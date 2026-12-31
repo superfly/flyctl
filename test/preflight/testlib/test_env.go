@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -453,8 +454,17 @@ func (f *FlyctlTestEnv) LaunchApp(args string, vals ...any) *FlyctlResult {
 	match := launchedApp.FindStringSubmatch(res.StdOutString())
 	if match != nil && match[2] == f.OrgSlug() {
 		f.cleanupAppIfPresent(match[1])
-	} else if res.ExitCode() == 0 {
-		f.Fatalf("launch did not confirm app creation in %s", f.OrgSlug())
+	} else {
+		// A lost response and a name collision can look alike. Leave
+		// unconfirmed creates to the test org's age-based sweeper.
+		name := "(generated)"
+		if i := slices.Index(res.args, "--name"); i >= 0 && i+1 < len(res.args) {
+			name = res.args[i+1]
+		}
+		f.Logf("launch did not confirm creation for %s in %s, leaving any leftovers to the preflight sweeper", name, f.OrgSlug())
+		if res.ExitCode() == 0 {
+			f.Fatalf("successful launch did not confirm app creation in %s", f.OrgSlug())
+		}
 	}
 	return res
 }
