@@ -318,6 +318,68 @@ func TestBlueGreenHealthFirstPass(t *testing.T) {
 	}
 }
 
+// A deploy script can uncordon a green to test it through Fly Proxy, and only
+// then let its checks pass. A pass must still belong to the current run.
+func TestBlueGreenHealthUncordonedGreen(t *testing.T) {
+	const second = time.Second
+	for _, tc := range []struct {
+		name    string
+		check   time.Duration // when the passing result was recorded
+		version string
+		wantErr error
+	}{
+		{"pass after uncordon", 21 * second, "v1", nil},
+		{"stale pass", -second, "v1", ErrWaitTimeout},
+		{"wrong version", 21 * second, "v0", ErrWaitTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{}
+			bg := newBlueGreenStrategy(client, 1)
+			t.Cleanup(bg.ctrlcHook.Done)
+			bg.greenMachines = bg.blueMachines
+			bg.timeout = 40 * second
+			entry := bg.greenMachines[0]
+			cfg := entry.launchInput.Config
+			cfg.Checks = nil
+			cfg.Services = []fly.MachineService{{InternalPort: 8080, Checks: []fly.MachineServiceCheck{{Interval: fly.MustParseDuration("5s")}}}}
+			m := entry.leasableMachine.Machine()
+			m.Config, m.Version, m.Cordoned = cfg, "v1", true
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				event := func(kind, status string, at time.Duration) *fly.MachineEvent {
+					return &fly.MachineEvent{Type: kind, Status: status, Timestamp: start.Add(at).UnixMilli()}
+				}
+				client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+					elapsed := time.Since(start)
+					got := passingGreen(id, start, "servicecheck-00-tcp-8080")
+					got.Version = tc.version
+					got.Events = append(got.Events, event("launch", fly.MachineStateCreated, -300*time.Millisecond))
+					if elapsed >= 3*second {
+						got.Cordoned = false
+						got.Events = append([]*fly.MachineEvent{event("uncordon", "started", 3*second)}, got.Events...)
+					}
+					if elapsed < 21*second {
+						got.Checks[0].Status = fly.Critical
+
+						return got, nil
+					}
+					got.Events = append([]*fly.MachineEvent{event("metadata_update", "started", 20*second)}, got.Events...)
+					stamp := start.Add(tc.check)
+					got.Checks[0].UpdatedAt = &stamp
+
+					return got, nil
+				}
+				err := bg.WaitForGreenMachinesToBeHealthy(t.Context())
+				synctest.Wait()
+				require.ErrorIs(t, err, tc.wantErr)
+				if tc.wantErr == nil {
+					require.Less(t, time.Since(start), 27*second)
+				}
+			})
+		})
+	}
+}
+
 func TestBlueGreenHealthTruncatedHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
