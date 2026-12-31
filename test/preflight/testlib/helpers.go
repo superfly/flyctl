@@ -4,6 +4,7 @@
 package testlib
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base32"
@@ -53,10 +54,15 @@ type platformRegion struct {
 // rotated by offset so concurrent preflight shards do not all target the same
 // Machines capacity. Usable regions are not deprecated or paid-only and have
 // a gateway.
-func getUsableRegions(count, offset int) ([]string, error) {
+func getUsableRegions(t testing.TB, count, offset int) ([]string, error) {
 	flyctlBin := currentRepoFlyctl()
 
-	cmd := exec.Command(flyctlBin, "platform", "regions", "--json")
+	ctx, cancel := commandContext(t.Context(), t)
+	defer cancel()
+	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
+	defer stop()
+	cmd := exec.CommandContext(ctx, flyctlBin, "platform", "regions", "--json")
+	cmd.WaitDelay = time.Second
 	cmd.Env = os.Environ() // Inherit environment for auth tokens
 
 	// If using preflight test token, map it to FLY_API_TOKEN for the command
@@ -109,17 +115,7 @@ func regionCodesAtOffset(regions []platformRegion, count, offset int) []string {
 	return result
 }
 
-func primaryRegionFromEnv() string {
-	regions := selectRegionsFromEnv()
-	return regions.primary
-}
-
-func otherRegionsFromEnv() []string {
-	regions := selectRegionsFromEnv()
-	return append([]string(nil), regions.other...)
-}
-
-func selectRegionsFromEnv() selectedRegions {
+func selectRegionsFromEnv(t testing.TB) selectedRegions {
 	regionSelectionOnce.Do(func() {
 		regions := strings.Fields(os.Getenv("FLY_PREFLIGHT_TEST_FLY_REGIONS"))
 		if len(regions) > 0 {
@@ -140,7 +136,7 @@ func selectRegionsFromEnv() selectedRegions {
 			}
 		}
 
-		usable, err := getUsableRegions(2, offset)
+		usable, err := getUsableRegions(t, 2, offset)
 		if err == nil && len(usable) > 0 {
 			regionSelection.primary = usable[0]
 			if len(usable) > 1 {
@@ -209,9 +205,14 @@ func socketSafeTempDir(t testing.TB) string {
 	return shorterTempDir
 }
 
-func tryToStopAgentsInOriginalHomeDir(flyctlBin string) {
+func tryToStopAgentsInOriginalHomeDir(t testing.TB, flyctlBin string) {
+	ctx, cancel := commandContext(t.Context(), t)
+	defer cancel()
+	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
 	testIostreams, _, _, _ := iostreams.Test()
-	cmd := exec.Command(flyctlBin, "agent", "stop")
+	cmd := exec.CommandContext(ctx, flyctlBin, "agent", "stop")
+	cmd.WaitDelay = time.Second
 	cmd.Stdin = testIostreams.In
 	cmd.Stdout = testIostreams.Out
 	cmd.Stderr = testIostreams.ErrOut
