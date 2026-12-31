@@ -22,6 +22,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -50,6 +51,9 @@ func TestCriticalCommandsCLI(t *testing.T) {
 		"\nFork a copy with `flyctl volumes fork VOLUME_ID -a example`." +
 		"\nA snapshot may be missing the latest writes."
 	cases := []criticalCommandCase{
+		{Name: "config save creates a new file", Args: []string{"config", "save", "-a", "example", "--config", "myconf.toml"}, Mode: "config-save", App: "example", EnvApp: "env-app", ConfigApp: "cfg-app", Output: "myconf.toml"},
+		{Name: "config save uses FLY_APP for a new extensionless file", Args: []string{"config", "save", "-c", "myconf"}, Mode: "config-save", App: "env-app", EnvApp: "env-app", Output: "myconf"},
+		{Name: "config show still requires its input", Args: []string{"config", "show", "-a", "example", "-c", "myconf.toml"}, Code: 1, Error: "config file not found at specified path: myconf.toml"},
 		{Name: "start preserves volume recovery advice", Args: []string{"machine", "start", "one", "-a", "example"}, Mode: "start-volume", Code: 1, Error: recovery},
 		{Name: "start without volume recovery advice", Args: []string{"machine", "start", "one", "-a", "example"}, Mode: "start-volume", Code: 1, Error: memory},
 		{Name: "start with a volume succeeds", Args: []string{"machine", "start", "one", "-a", "example"}, Mode: "start-volume", Output: "one has been started"},
@@ -262,6 +266,11 @@ func TestCriticalCommandProcess(t *testing.T) {
 		},
 		GenqClientFunc: func() graphql.Client {
 			return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+				if tc.Mode == "config-save" {
+					require.Equal(t, "FlyctlConfigCurrentRelease", req.OpName)
+
+					return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"primary_region":"ord"}}}}`), resp.Data)
+				}
 				mutations++
 				require.Equal(t, "CreateLimitedAccessToken", req.OpName)
 				vars, err := json.Marshal(req.Variables)
@@ -519,6 +528,12 @@ func TestCriticalCommandProcess(t *testing.T) {
 		server.Close()
 	}
 	switch tc.Mode {
+	case "config-save":
+		require.Zero(t, code, stderr)
+		cfg, err := appconfig.LoadConfig(tc.Output)
+		require.NoError(t, err)
+		require.Equal(t, tc.App, cfg.AppName)
+		require.Equal(t, "ord", cfg.PrimaryRegion)
 	case "start-volume":
 		require.Equal(t, []string{
 			"GET " + machinePath, "POST " + machinePath + "/lease",
