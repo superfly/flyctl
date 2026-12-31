@@ -60,31 +60,33 @@ func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error
 		return nil, err
 	}
 	w.proxy = proxy
-	ctx = buildkitTracingContext(ctx)
-	var c *client.Client
-	if proxy == nil {
-		c, err = w.machine.Client(ctx)
-	} else {
-		opts := []client.ClientOpt{client.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			return dialDepotProxy(ctx, strings.TrimPrefix(addr, "tcp://"), proxy)
-		})}
-		if w.machine.Cert != "" {
-			cert, err := tls.X509KeyPair([]byte(w.machine.Cert), []byte(w.machine.Key))
-			if err != nil {
-				return nil, fmt.Errorf("could not read certificate/key: %w", err)
-			}
-			roots := x509.NewCertPool()
-			if !roots.AppendCertsFromPEM([]byte(w.machine.CACert)) {
-				return nil, errors.New("failed to append ca certs for Depot worker")
-			}
-			cfg := &tls.Config{ServerName: w.machine.ServerName, RootCAs: roots, Certificates: []tls.Certificate{cert}}
-			opts = append(opts, client.WithGRPCDialOption(grpc.WithTransportCredentials(credentials.NewTLS(cfg))))
-			if w.machine.ServerName != "" {
-				opts = append(opts, client.WithGRPCDialOption(grpc.WithAuthority(w.machine.ServerName)))
-			}
+
+	opts := []client.ClientOpt{client.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+		addr = strings.TrimPrefix(addr, "tcp://")
+		if proxy != nil {
+			return dialDepotProxy(ctx, addr, proxy)
 		}
-		c, err = client.New(ctx, w.machine.Addr, opts...)
+
+		return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	})}
+	// Machine.Client writes the credentials to temporary files. Keep them
+	// in memory for both direct and proxied connections.
+	if w.machine.Cert != "" {
+		cert, err := tls.X509KeyPair([]byte(w.machine.Cert), []byte(w.machine.Key))
+		if err != nil {
+			return nil, fmt.Errorf("could not read certificate/key: %w", err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM([]byte(w.machine.CACert)) {
+			return nil, errors.New("failed to append ca certs for Depot worker")
+		}
+		cfg := &tls.Config{ServerName: w.machine.ServerName, RootCAs: roots, Certificates: []tls.Certificate{cert}}
+		opts = append(opts, client.WithGRPCDialOption(grpc.WithTransportCredentials(credentials.NewTLS(cfg))))
+		if w.machine.ServerName != "" {
+			opts = append(opts, client.WithGRPCDialOption(grpc.WithAuthority(w.machine.ServerName)))
+		}
 	}
+	c, err := client.New(buildkitTracingContext(ctx), w.machine.Addr, opts...)
 	if err == nil {
 		w.client = c
 	}
@@ -103,8 +105,7 @@ func (w *depotWorker) release() error {
 }
 
 // The SDK's Acquire can return from a canceled pending wait without stopping
-// its health reporter. Own that lifecycle while reusing the SDK's RPC and
-// BuildKit clients.
+// its health reporter. Own that lifecycle while reusing the SDK's RPC client.
 func acquireDepotWorker(ctx context.Context, buildID, token string) (*depotWorker, error) {
 	rpc := depotapi.NewBuildClient()
 	// A successful worker can outlive its provisioning deadline.

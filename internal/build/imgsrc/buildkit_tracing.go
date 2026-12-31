@@ -9,8 +9,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// BuildKit gets the gRPC tracer provider from the active span at client
-// construction, including when the Depot SDK constructs the client.
+// BuildKit gets the gRPC tracer provider from the active span at client construction.
 func buildkitTracingContext(ctx context.Context) context.Context {
 	span := trace.SpanFromContext(ctx)
 	if !span.SpanContext().IsValid() {
