@@ -66,10 +66,14 @@ func TestAppCleanupAfterCommandDeadline(t *testing.T) {
 	if bin := os.Getenv(helper); bin != "" {
 		f := newLocalEnv(t, bin)
 		f.Setenv("LOG", bin+".log")
-		f.CleanupApp("owned")
-		res := f.Collect(new(assert.CollectT)).FlyBestEffort(time.Minute, "deploy")
+		retry := f.Collect(new(assert.CollectT))
+		retry.CleanupApp("owned")
+		res := retry.FlyBestEffort(time.Minute, "deploy")
 		require.Equal(t, -1, res.ExitCode())
 		require.Contains(t, res.StdErrString(), "reserving time for cleanup")
+		// A failed Postgres create can require an immediate cleanup before
+		// the test body exits. It may also use the remaining time.
+		require.NoError(t, f.destroyApp("failed-create", 3*time.Second))
 		// Starting another command after the cutoff must fail immediately.
 		f.Fly("orgs list --json")
 
@@ -94,7 +98,7 @@ if [ "$1" = deploy ]; then exec /bin/sleep 12; fi
 	require.Contains(t, string(output), "orgs list --json")
 	log, err := os.ReadFile(bin + ".log")
 	require.NoError(t, err)
-	require.Equal(t, "deploy\napps destroy --yes owned\n", string(log))
+	require.Equal(t, "deploy\napps destroy --yes failed-create\napps destroy --yes owned\n", string(log))
 }
 
 func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {

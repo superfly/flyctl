@@ -57,7 +57,7 @@ type platformRegion struct {
 func getUsableRegions(t testing.TB, count, offset int) ([]string, error) {
 	flyctlBin := currentRepoFlyctl()
 
-	ctx, cancel := commandContext(t.Context(), t)
+	ctx, cancel := commandContext(t.Context(), t, false)
 	defer cancel()
 	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
@@ -206,7 +206,7 @@ func socketSafeTempDir(t testing.TB) string {
 }
 
 func tryToStopAgentsInOriginalHomeDir(t testing.TB, flyctlBin string) {
-	ctx, cancel := commandContext(t.Context(), t)
+	ctx, cancel := commandContext(t.Context(), t, false)
 	defer cancel()
 	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()

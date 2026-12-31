@@ -40,6 +40,7 @@ type FlyctlTestEnv struct {
 	env                 map[string]string
 	history             *cmdHistory // shared with Collect views
 	retrying            bool        // set on Collect views: log each command as a retry attempt
+	cleaningUp          bool
 	noHistoryOnFail     bool
 	id                  string
 	VMSize              string
@@ -89,15 +90,12 @@ func testDeadline(t testing.TB) (time.Time, bool) {
 
 // Reserve the final minute for cleanup, or half of a short local run. Use a
 // fixed cutoff so starting a new command cannot eat into the reserve.
-func commandContext(ctx context.Context, t testing.TB) (context.Context, context.CancelFunc) {
+func commandContext(ctx context.Context, t testing.TB, cleaningUp bool) (context.Context, context.CancelFunc) {
 	deadline, ok := testDeadline(t)
 	if !ok {
 		return context.WithCancel(ctx)
 	}
-	// Go cancels the test context immediately before running Cleanup callbacks.
-	// A late retry still belongs to the test body, even if cleanup has started.
-	_, retry := t.(*collectTB)
-	if t.Context().Err() != nil && !retry {
+	if cleaningUp {
 		return context.WithDeadline(ctx, deadline.Add(-cleanupExitMargin))
 	}
 	reserve := min(time.Minute, deadline.Sub(packageStart)/2)
@@ -331,7 +329,10 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 		stdOut:        stdOut,
 		stdErr:        stdErr,
 	}
-	ctx, cancel := commandContext(ctx, f.t)
+	// Go cancels the test context just before running Cleanup callbacks.
+	// A late retry is still foreground work and must stop at that point.
+	cleaningUp := f.cleaningUp || (!f.retrying && f.t.Context().Err() != nil)
+	ctx, cancel := commandContext(ctx, f.t, cleaningUp)
 	defer cancel()
 	if f.retrying {
 		// EventuallyWithT can leave a tick running after the test has returned.
@@ -471,8 +472,25 @@ func (f *FlyctlTestEnv) CreateRandomAppName() string {
 	return appName
 }
 
+// Cleanup runs on behalf of the original test, even when a retry created the
+// app. A failed Postgres create also needs to delete before the test returns.
+func (f *FlyctlTestEnv) cleanupView() *FlyctlTestEnv {
+	if f.cleaningUp {
+		return f
+	}
+	view := *f
+	if t, ok := f.t.(*collectTB); ok {
+		view.t = t.TB
+	}
+	view.retrying = false
+	view.cleaningUp = true
+
+	return &view
+}
+
 func (f *FlyctlTestEnv) cleanupAppIfPresent(appName string) {
 	f.Cleanup(func() {
+		f := f.cleanupView()
 		// Allow the two-minute delete plus setup. Leave time for a
 		// read if the CLI fails without confirming deletion.
 		budget := f.commandBudget(defaultFlyctlCommandTimeout, cleanupExitMargin)
@@ -525,6 +543,7 @@ func (f *FlyctlTestEnv) LaunchApp(args string, vals ...any) *FlyctlResult {
 // CleanupApp registers strict cleanup of a known created app.
 func (f *FlyctlTestEnv) CleanupApp(app string) {
 	f.Cleanup(func() {
+		f := f.cleanupView()
 		if err := f.destroyApp(app, defaultFlyctlCommandTimeout); err != nil {
 			f.t.Error(err)
 		}
@@ -532,7 +551,7 @@ func (f *FlyctlTestEnv) CleanupApp(app string) {
 }
 
 func (f *FlyctlTestEnv) destroyApp(app string, limit time.Duration) error {
-	res := f.FlyBestEffort(f.commandBudget(limit, cleanupExitMargin), "apps destroy --yes %s", app)
+	res := f.cleanupView().FlyBestEffort(f.commandBudget(limit, cleanupExitMargin), "apps destroy --yes %s", app)
 	f.Logf("cleanup of %s exited %d after %s", app, res.ExitCode(), res.duration.Round(time.Millisecond))
 	if res.ExitCode() == 0 {
 		return nil
@@ -603,7 +622,7 @@ func (f *FlyctlTestEnv) CreateRandomSpriteName() string {
 
 	name := randomName(f, prefix)
 	f.Cleanup(func() {
-		f.FlyAllowExitFailure("sprites destroy --yes %s -o %s", name, f.orgSlug)
+		f.cleanupView().FlyAllowExitFailure("sprites destroy --yes %s -o %s", name, f.orgSlug)
 	})
 	return name
 }
