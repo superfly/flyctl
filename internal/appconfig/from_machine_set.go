@@ -2,12 +2,14 @@ package appconfig
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/samber/lo"
@@ -64,7 +66,21 @@ func FromAppAndMachineSet(ctx context.Context, appName string, machines machine.
 }
 
 func prettyDiff(original, new string, colorize *iostreams.ColorScheme) string {
-	diff := cmp.Diff(original, new)
+	diff := colorizeDiff(cmp.Diff(original, new), colorize)
+	delim := "\"\"\""
+	rx := regexp.MustCompile(`(?s)` + regexp.QuoteMeta(delim) + `(.*?)` + regexp.QuoteMeta(delim))
+	if match := rx.FindStringSubmatch(diff); len(match) > 0 {
+		if block := strings.Trim(match[1], "\n"); block != "" {
+			return block
+		}
+	}
+
+	// cmp only prints a """ block for some texts, such as those without very
+	// long lines. Comparing the lines themselves always shows what changed.
+	return colorizeDiff(cmp.Diff(strings.Split(original, "\n"), strings.Split(new, "\n")), colorize)
+}
+
+func colorizeDiff(diff string, colorize *iostreams.ColorScheme) string {
 	diffSlice := strings.Split(diff, "\n")
 	var str strings.Builder
 	additionReg := regexp.MustCompile(`^\+.*`)
@@ -80,14 +96,8 @@ func prettyDiff(original, new string, colorize *iostreams.ColorScheme) string {
 			str.WriteString(val + "\n")
 		}
 	}
-	delim := "\"\"\""
-	rx := regexp.MustCompile(`(?s)` + regexp.QuoteMeta(delim) + `(.*?)` + regexp.QuoteMeta(delim))
-	match := rx.FindStringSubmatch(str.String())
-	if len(match) > 0 {
-		return strings.Trim(match[1], "\n")
-	}
 
-	return ""
+	return str.String()
 }
 
 func fromAppAndOneMachine(ctx context.Context, appName string, m machine.LeasableMachine, processGroups *processGroupInfo) (*Config, string) {
@@ -115,7 +125,20 @@ func fromAppAndOneMachine(ctx context.Context, appName string, m machine.Leasabl
 	}
 	if len(m.Machine().Config.Mounts) > 0 {
 		mount := m.Machine().Config.Mounts[0]
-		mounts = append(mounts, Mount{Source: mount.Name, Destination: mount.Path})
+		saved := Mount{
+			Source:                  mount.Name,
+			Destination:             mount.Path,
+			AutoExtendSizeThreshold: mount.ExtendThresholdPercent,
+			AutoExtendSizeIncrement: sizeInGB(mount.AddSizeGb),
+			AutoExtendSizeLimit:     sizeInGB(mount.SizeGbLimit),
+		}
+		// The API accepts auto-extend settings that fly.toml does not.
+		_, err := (&Config{Mounts: []Mount{saved}, reuseMachineMounts: true}).validateMounts()
+		if err != nil || mount.AddSizePercent != 0 {
+			saved = Mount{Source: mount.Name, Destination: mount.Path}
+			warningMsg += warning("mounts", "Machine %s has volume auto-extend settings that cannot be represented in fly.toml. Deploying the saved configuration will remove them.\n", m.Machine().ID)
+		}
+		mounts = append(mounts, saved)
 	}
 
 	if len(m.Machine().Config.Mounts) > 1 {
@@ -154,7 +177,83 @@ fly.toml only supports one mount per machine at this time. These mounts will be 
 	cfg.Checks = topLevelChecks
 	cfg.Services = processGroups.services
 
+	init := m.Machine().Config.Init
+	cfg.SwapSizeMB = init.SwapSizeMB
+	if len(init.Entrypoint) > 0 || len(init.Exec) > 0 {
+		cfg.Experimental = &Experimental{Entrypoint: init.Entrypoint, Exec: init.Exec}
+	}
+	if stop := m.Machine().Config.StopConfig; stop != nil {
+		cfg.KillSignal = stop.Signal
+		cfg.KillTimeout = stop.Timeout
+	}
+	if restart := m.Machine().Config.Restart; restart != nil {
+		var ok bool
+		if cfg.Restart, ok = restartFromMachineRestart(restart); !ok {
+			warningMsg += warning("restart", "Machine %s has a restart policy %q that cannot be represented in fly.toml. Deploying the saved configuration will remove it.\n", m.Machine().ID, restart.Policy)
+		}
+	}
+	for _, f := range m.Machine().Config.Files {
+		if f == nil {
+			continue
+		}
+		file, ok := fileFromMachineFile(f)
+		if !ok {
+			warningMsg += warning("files", "Machine %s has a file at %s that cannot be represented in fly.toml. Deploying the saved configuration will remove it.\n", m.Machine().ID, f.GuestPath)
+
+			continue
+		}
+		cfg.Files = append(cfg.Files, file)
+	}
+
 	return cfg, warningMsg
+}
+
+func sizeInGB(size int) string {
+	if size == 0 {
+		return ""
+	}
+
+	return strconv.Itoa(size) + "GB"
+}
+
+// restartFromMachineRestart reports false for a policy that fly.toml has no way to describe.
+func restartFromMachineRestart(restart *fly.MachineRestart) ([]Restart, bool) {
+	var policy RestartPolicy
+	switch restart.Policy {
+	case fly.MachineRestartPolicyAlways:
+		policy = RestartPolicyAlways
+	case fly.MachineRestartPolicyOnFailure:
+		policy = RestartPolicyOnFailure
+	case fly.MachineRestartPolicyNo:
+		policy = RestartPolicyNever
+	default:
+		return nil, *restart == (fly.MachineRestart{})
+	}
+
+	return []Restart{{Policy: policy, MaxRetries: restart.MaxRetries}}, true
+}
+
+// fileFromMachineFile reports false for a file that fly.toml has no way to
+// describe, such as one with binary contents or its own mode.
+func fileFromMachineFile(f *fly.File) (File, bool) {
+	file := File{GuestPath: f.GuestPath}
+	if f.Mode != 0 || f.ImageConfig != nil {
+		return file, false
+	}
+	switch {
+	case f.SecretName != nil && *f.SecretName != "":
+		file.SecretName = *f.SecretName
+	case f.RawValue != nil:
+		content, err := base64.StdEncoding.DecodeString(*f.RawValue)
+		if err != nil || len(content) == 0 || !utf8.Valid(content) {
+			return file, false
+		}
+		file.RawValue = string(content)
+	default:
+		return file, false
+	}
+
+	return file, true
 }
 
 const specialCharsToQuote = "!\"#$&'()*,;<=>?[]\\^`{}|~"

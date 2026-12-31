@@ -192,7 +192,7 @@ func tcpCheckFromMachineCheck(mc fly.MachineServiceCheck) *ServiceTCPCheck {
 	return &ServiceTCPCheck{
 		Interval:    mc.Interval,
 		Timeout:     mc.Timeout,
-		GracePeriod: nil,
+		GracePeriod: mc.GracePeriod,
 	}
 }
 
@@ -210,7 +210,7 @@ func httpCheckFromMachineCheck(ctx context.Context, mc fly.MachineServiceCheck) 
 	return &ServiceHTTPCheck{
 		Interval:          mc.Interval,
 		Timeout:           mc.Timeout,
-		GracePeriod:       nil,
+		GracePeriod:       mc.GracePeriod,
 		HTTPMethod:        mc.HTTPMethod,
 		HTTPPath:          mc.HTTPPath,
 		HTTPProtocol:      mc.HTTPProtocol,
