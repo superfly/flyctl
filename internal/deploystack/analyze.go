@@ -1,0 +1,154 @@
+// Package deploystack infers application and tool evidence from selected build
+// inputs. It does not execute commands, enumerate the project or emit telemetry.
+package deploystack
+
+import (
+	"cmp"
+	"encoding/json"
+	"io/fs"
+	"slices"
+	"strconv"
+)
+
+// Input describes one Dockerfile build. Supply an os.Root.FS() confined to
+// the build context and its effective ignore patterns. Leave Context nil if
+// eligibility is unknown. Commands are effective argv after any overrides.
+type Input struct {
+	Dockerfile []byte
+	Target     string
+	Context    fs.FS
+	Excludes   []string
+	Processes  [][]string
+	Release    []string
+}
+
+// Only this closed vocabulary crosses the analysis boundary. No command,
+// path, image name, package string or diagnostic belongs in the result.
+type summary struct {
+	Schema     int      `json:"schema"`
+	Rules      int      `json:"rules"`
+	Source     string   `json:"source"`
+	Analysis   string   `json:"analysis"`
+	Language   string   `json:"language"`
+	Confidence string   `json:"confidence"`
+	Runtime    string   `json:"runtime"`
+	Major      uint8    `json:"runtime_major,omitempty"`
+	Base       string   `json:"base,omitempty"`
+	Workload   string   `json:"workload,omitempty"`
+	Frameworks []string `json:"frameworks,omitempty"`
+	Evidence   []string `json:"evidence,omitempty"`
+	Tools      []tool   `json:"tools,omitempty"`
+	Flags      []string `json:"flags,omitempty"`
+	Reasons    []string `json:"reasons,omitempty"`
+}
+
+type tool struct {
+	ID          string `json:"id"`
+	Phase       string `json:"phase"`
+	Action      string `json:"action"`
+	Conditional bool   `json:"conditional,omitempty"`
+}
+
+type analysis struct {
+	summary
+	files    files
+	steps    int
+	strength int
+}
+
+const maxSummary = 2048
+
+// Analyze returns one compact versioned JSON summary, including on incomplete
+// inputs. The caller decides whether analysis is appropriate for this build.
+func Analyze(in Input) string {
+	a := &analysis{steps: 2048, summary: summary{Schema: 1, Rules: 1, Source: "dockerfile", Analysis: "complete", Language: "unknown", Runtime: "unknown", Confidence: "unknown"}}
+	a.files.init(a, in)
+	dockerfile(a, in)
+	return a.encode()
+}
+
+func add(values *[]string, value string) {
+	if !slices.Contains(*values, value) {
+		*values = append(*values, value)
+	}
+}
+
+func (a *analysis) partial(reason string) {
+	if a.Analysis == "complete" {
+		a.Analysis = "partial"
+	}
+	add(&a.Reasons, reason)
+}
+
+func (a *analysis) step() bool {
+	if a.steps <= 0 {
+		a.partial("limit")
+		return false
+	}
+	a.steps--
+
+	return true
+}
+
+func (a *analysis) observe(t tool) {
+	if slices.Contains(a.Tools, t) {
+		return
+	}
+	if len(a.Tools) >= 16 {
+		a.partial("truncated")
+		return
+	}
+	a.Tools = append(a.Tools, t)
+}
+
+func (a *analysis) infer(lang, runtime string, strength int) {
+	if strength < a.strength {
+		return
+	}
+	if strength == a.strength {
+		if a.Language != lang {
+			a.Language = "mixed"
+			a.Confidence = "low"
+		}
+		if a.Runtime != runtime {
+			a.Runtime = "unknown"
+			a.Major = 0
+		}
+
+		return
+	}
+	if a.Runtime != runtime {
+		a.Major = 0
+	}
+	a.Language, a.Runtime, a.strength = lang, runtime, strength
+	a.Confidence = []string{"unknown", "low", "medium", "high"}[strength]
+}
+
+func (a *analysis) encode() string {
+	slices.SortFunc(a.Tools, func(x, y tool) int {
+		return cmp.Or(cmp.Compare(x.ID, y.ID), cmp.Compare(x.Phase, y.Phase), cmp.Compare(x.Action, y.Action), cmp.Compare(strconv.FormatBool(x.Conditional), strconv.FormatBool(y.Conditional)))
+	})
+	slices.Sort(a.Frameworks)
+	if len(a.Frameworks) > 4 {
+		a.Frameworks = a.Frameworks[:4]
+		a.partial("truncated")
+	}
+	slices.Sort(a.Flags)
+	slices.Sort(a.Evidence)
+	for {
+		slices.Sort(a.Reasons)
+		b, err := json.Marshal(a.summary)
+		if err != nil {
+			return ""
+		}
+		// The fixed catalog fits even with every non-tool field populated.
+		if len(b) <= maxSummary {
+			return string(b)
+		}
+		if len(a.Tools) == 0 {
+			return ""
+		}
+		a.partial("truncated")
+		a.Tools = a.Tools[:len(a.Tools)-1]
+	}
+}

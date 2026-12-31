@@ -1,0 +1,288 @@
+package deploystack
+
+import (
+	"bytes"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/moby/buildkit/frontend/dockerfile/instructions"
+	"github.com/moby/buildkit/frontend/dockerfile/parser"
+	"github.com/moby/patternmatcher"
+)
+
+type image struct {
+	root                      *layer
+	dir, base                 string
+	shell, entry, cmd, health []string
+}
+
+type graph struct {
+	a       *analysis
+	stages  []instructions.Stage
+	built   map[int]*image
+	aliases map[string]int
+	target  int
+}
+
+// Expand only literal global ARG defaults in FROM. Command substitutions,
+// environment variables and build secrets never participate in analysis.
+var baseArg = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z_0-9]*)\}?`)
+
+func dockerfile(a *analysis, in Input) {
+	if len(in.Dockerfile) > 256<<10 {
+		a.partial("limit")
+		return
+	}
+	parsed, err := parser.Parse(bytes.NewReader(in.Dockerfile))
+	if err != nil {
+		a.Analysis = "parse_error"
+		return
+	}
+	stages, args, err := instructions.Parse(parsed.AST, nil)
+	if err != nil || len(stages) == 0 {
+		a.Analysis = "parse_error"
+		return
+	}
+	if len(stages) > 64 || len(parsed.AST.Children) > 1024 {
+		a.partial("limit")
+		return
+	}
+	defaults := make(map[string]string)
+	for _, cmd := range args {
+		for _, kv := range cmd.Args {
+			if kv.Value != nil && len(*kv.Value) < 256 {
+				defaults[kv.Key] = *kv.Value
+			}
+		}
+	}
+	g := graph{a: a, stages: stages, target: len(stages) - 1, aliases: map[string]int{}, built: map[int]*image{}}
+	for i, s := range stages {
+		if s.Name != "" {
+			g.aliases[strings.ToLower(s.Name)] = i
+		}
+		if len(s.BaseName) > 512 {
+			a.partial("limit")
+			return
+		}
+		stages[i].BaseName = baseArg.ReplaceAllStringFunc(s.BaseName, func(v string) string {
+			if val, ok := defaults[strings.Trim(v, "${}")]; ok {
+				return val
+			}
+			return v
+		})
+	}
+	if in.Target != "" {
+		var ok bool
+		g.target, ok = g.aliases[strings.ToLower(in.Target)]
+		if !ok {
+			a.Analysis = "unavailable"
+			return
+		}
+	}
+	final := g.build(g.target)
+	if len(g.built) > 1 {
+		add(&a.Flags, "multistage")
+	}
+	baseImage(a, final.base)
+	current := scope{dir: final.dir, root: final.root, phase: "startup"}
+	if len(in.Processes) == 0 {
+		argv := append(slices.Clone(final.entry), final.cmd...)
+		if len(argv) > 0 {
+			add(&a.Evidence, "entrypoint_exec")
+			command(a, current, argv)
+		}
+	} else {
+		add(&a.Evidence, "process_command")
+		for _, argv := range in.Processes {
+			if !a.step() {
+				break
+			}
+			command(a, current, argv)
+		}
+	}
+	if len(in.Release) > 0 {
+		add(&a.Evidence, "release_command")
+		current.phase = "release"
+		command(a, current, in.Release)
+	}
+	current.phase = "healthcheck"
+	command(a, current, final.health)
+}
+
+func (g *graph) previous(name string, before int) *image {
+	index, ok := g.aliases[strings.ToLower(name)]
+	if !ok {
+		var err error
+		index, err = strconv.Atoi(name)
+		if err != nil {
+			return nil
+		}
+	}
+	if index < 0 || index >= before {
+		return nil
+	}
+
+	return g.build(index)
+}
+
+func (g *graph) build(index int) *image {
+	if built := g.built[index]; built != nil {
+		return built
+	}
+	s := g.stages[index]
+	img := &image{base: s.BaseName, dir: "/", shell: []string{"/bin/sh", "-c"}}
+	if parent := g.previous(s.BaseName, index); parent != nil {
+		*img = *parent
+	}
+	g.built[index] = img
+	cmdSet := false
+	for _, inst := range s.Commands {
+		if !g.a.step() {
+			break
+		}
+		switch c := inst.(type) {
+		case *instructions.WorkdirCommand:
+			img.dir = absolute(img.dir, c.Path)
+			if img.dir == "" {
+				g.a.partial("dynamic_path")
+			}
+		case *instructions.ShellCommand:
+			img.shell = c.Shell
+		case *instructions.EntrypointCommand:
+			img.entry = argv(img.shell, c.ShellDependantCmdLine)
+			if !cmdSet {
+				img.cmd = nil
+			}
+		case *instructions.CmdCommand:
+			cmdSet = true
+			img.cmd = argv(img.shell, c.ShellDependantCmdLine)
+		case *instructions.HealthCheckCommand:
+			img.health = nil
+			if test := c.Health.Test; len(test) > 1 {
+				img.health = test[1:]
+				if test[0] == "CMD-SHELL" {
+					img.health = append(slices.Clone(img.shell), test[1:]...)
+				}
+			}
+		case *instructions.CopyCommand:
+			g.copy(img, index, c)
+		case *instructions.AddCommand:
+			// ADD may fetch a URL or extract an archive. Do not follow it.
+			img.root = &layer{prev: img.root, dst: absolute(img.dir, c.DestPath), external: true}
+			g.a.partial("external_input")
+		case *instructions.RunCommand:
+			g.run(img, index, c)
+		}
+	}
+
+	return img
+}
+
+func argv(shell []string, c instructions.ShellDependantCmdLine) []string {
+	if c.PrependShell && (len(shell) == 0 || !shellName(path.Base(shell[0]))) {
+		return []string{dynamic}
+	}
+	if c.PrependShell {
+		return append(slices.Clone(shell), c.CmdLine...)
+	}
+
+	return c.CmdLine
+}
+
+func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
+	dst := absolute(img.dir, c.DestPath)
+	pm, err := patternmatcher.New(c.ExcludePatterns)
+	if err != nil || dst == "" || len(c.SourceContents) > 0 || c.Parents {
+		g.a.partial("dynamic_path")
+		img.root = &layer{prev: img.root, dst: dst, external: true}
+		return
+	}
+	var from *image
+	if c.From != "" {
+		from = g.previous(c.From, index)
+		if from != nil {
+			add(&g.a.Evidence, "stage_copy")
+		} else {
+			g.a.partial("external_input")
+		}
+	}
+	for _, src := range c.SourcePaths {
+		if !g.a.step() {
+			break
+		}
+		l := &layer{prev: img.root, dst: dst, excluded: pm}
+		img.root = l
+		if !literal(src) || strings.Contains("/"+src+"/", "/../") {
+			l.external = true
+			g.a.partial("dynamic_path")
+			continue
+		}
+		l.src = path.Clean(strings.TrimPrefix(src, "/"))
+		if c.From != "" {
+			l.src = path.Join("/", src)
+			if from == nil || from.root == nil {
+				l.external = true
+			} else {
+				l.from = from.root
+			}
+		}
+		if l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir) {
+			dir := strings.HasSuffix(src, "/")
+			if c.From == "" {
+				if info := g.a.files.info(l.src); info != nil {
+					dir = info.IsDir()
+				}
+			}
+			if !dir {
+				l.dst = path.Join(dst, path.Base(src))
+			}
+		}
+		if index == g.target && from != nil && (dst == "/usr/share/nginx/html" || dst == "/usr/share/caddy") {
+			g.a.Workload = "static"
+		}
+	}
+}
+
+func (g *graph) run(img *image, index int, c *instructions.RunCommand) {
+	ctx := scope{dir: img.dir, root: img.root, phase: "build", output: img}
+	if index == g.target {
+		ctx.phase = "final_stage"
+	}
+	if err := c.Expand(func(s string) (string, error) { return s, nil }); err != nil {
+		g.a.partial("parse_error")
+		return
+	}
+	for _, mount := range instructions.GetMounts(c) {
+		if mount.Type == instructions.MountTypeCache {
+			add(&g.a.Flags, "cache_mount")
+		}
+		if mount.Target == "" {
+			continue
+		}
+		l := &layer{prev: ctx.root, dst: absolute(img.dir, mount.Target), src: path.Clean(strings.TrimPrefix(mount.Source, "/"))}
+		l.external = mount.Type != instructions.MountTypeBind || !literal(l.src) || strings.HasPrefix(l.src, "..") || l.dst == ""
+		if !l.external && mount.From != "" {
+			from := g.previous(mount.From, index)
+			if from == nil || from.root == nil {
+				l.external = true
+			} else {
+				l.from = from.root
+				l.src = path.Join("/", l.src)
+			}
+		}
+		ctx.root = l
+	}
+	if len(c.Files) > 0 {
+		if len(c.Files) == 1 && len(c.CmdLine) == 1 && strings.HasPrefix(c.CmdLine[0], "<<") && len(strings.Fields(c.CmdLine[0])) == 1 {
+			script(g.a, ctx, c.Files[0].Data, nil)
+		} else {
+			g.a.partial("dynamic_command")
+		}
+
+		return
+	}
+	command(g.a, ctx, argv(img.shell, c.ShellDependantCmdLine))
+}
