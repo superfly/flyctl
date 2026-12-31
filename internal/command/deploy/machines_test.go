@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Khan/genqlient/graphql"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -1030,6 +1033,9 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
 	ctx := iostreams.NewContext(t.Context(), ios)
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			return []*fly.Machine{orig}, nil
+		},
 		ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
 			return []*fly.Machine{orig}, nil, nil
 		},
@@ -1114,6 +1120,55 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		saved, err := appconfig.LoadConfig(path)
 		require.NoError(t, err)
 		require.Equal(t, declared, saved.Files)
+	})
+	t.Run("restart after file override", func(t *testing.T) {
+		// The Machine has the override, while the release only has the declaration.
+		declared := []appconfig.File{{GuestPath: "/config", RawValue: "declared"}}
+		override := []appconfig.File{{GuestPath: "/config", RawValue: "old"}}
+		cfg := &appconfig.Config{AppName: app.Name, Files: declared}
+		_, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{
+			App: app, DeploymentImage: "example", Files: orig.Config.Files,
+		})
+		require.NoError(t, err)
+		require.Equal(t, orig.Config.Files, cfg.MergedFiles)
+		definition, err := json.Marshal(stored)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name, definition        string
+			lookupErr               error
+			wantConfig, wantRelease []appconfig.File
+		}{
+			{"stored config", string(definition), nil, declared, declared},
+			{"missing config", "null", nil, override, nil},
+			{"lookup failure", "", &graphql.HTTPError{StatusCode: http.StatusServiceUnavailable}, override, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				restartCtx := flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+					return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
+						if tc.lookupErr != nil {
+							return tc.lookupErr
+						}
+
+						return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":`+tc.definition+`}}}`), resp.Data)
+					})
+				}})
+				remote, err := appconfig.FromRemoteApp(restartCtx, app.Name)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantConfig, remote.Files)
+
+				md, err := NewMachineDeployment(appconfig.WithConfig(restartCtx, remote), MachineDeploymentArgs{App: app, RestartOnly: true})
+				require.NoError(t, err)
+				input, err := md.(*machineDeployment).launchInputForRestart(orig)
+				require.NoError(t, err)
+				require.Equal(t, orig.Config.Files, input.Config.Files)
+				require.Equal(t, tc.wantConfig, remote.Files)
+
+				reloaded, err := appconfig.FromDefinition(&stored)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantRelease, reloaded.Files)
+			})
+		}
 	})
 	t.Run("restart without the original override", func(t *testing.T) {
 		cfg := &appconfig.Config{AppName: app.Name, MachineConfig: `{"files":[{"guest_path":"/config","local_path":"../external"}]}`}
