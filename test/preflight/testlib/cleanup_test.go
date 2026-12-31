@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/flyerr"
 )
@@ -56,6 +57,48 @@ exit 1
 			require.Len(t, f.history.snapshot(), tc.attempts)
 		})
 	}
+}
+
+// Ensure a hung foreground command fails before the package timeout, even
+// through a retry view, and real cleanup can still run in the reserved time.
+func TestAppCleanupAfterCommandDeadline(t *testing.T) {
+	const helper = "FLY_PREFLIGHT_DEADLINE_TEST_BIN"
+	if bin := os.Getenv(helper); bin != "" {
+		f := newLocalEnv(t, bin)
+		f.Setenv("LOG", bin+".log")
+		retry := f.Collect(new(assert.CollectT))
+		retry.CleanupApp("owned")
+		res := retry.FlyBestEffort(time.Minute, "deploy")
+		require.Equal(t, -1, res.ExitCode())
+		require.Contains(t, res.StdErrString(), "reserving time for cleanup")
+		// A failed Postgres create can require an immediate cleanup before
+		// the test body exits. It may also use the remaining time.
+		require.NoError(t, f.destroyApp("failed-create", 3*time.Second))
+		// Starting another command after the cutoff must fail immediately.
+		f.Fly("orgs list --json")
+
+		return
+	}
+
+	bin := filepath.Join(t.TempDir(), "fly")
+	require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+echo "$*" >> "$LOG"
+if [ "$1" = deploy ]; then exec /bin/sleep 12; fi
+`), 0700))
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^"+t.Name()+"$", "-test.timeout=6s", "-test.v")
+	cmd.Env = append(cmd.Environ(), helper+"="+bin)
+	output, err := cmd.CombinedOutput()
+	require.Error(t, err)
+	require.NotContains(t, string(output), "panic: test timed out", "%s", output)
+	require.Contains(t, string(output), "command exceeded its deadline")
+	require.Contains(t, string(output), "orgs list --json")
+	log, err := os.ReadFile(bin + ".log")
+	require.NoError(t, err)
+	require.Equal(t, "deploy\napps destroy --yes failed-create\napps destroy --yes owned\n", string(log))
 }
 
 func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {

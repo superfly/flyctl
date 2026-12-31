@@ -35,7 +35,9 @@ CMD ["sleep", "infinity"]
 	peerName := fmt.Sprintf("test-peer-%s", f.ID())
 	path := filepath.Join(t.TempDir(), "wg.conf")
 	f.Fly("wg create %s %s %s %s", f.OrgSlug(), f.PrimaryRegion(), peerName, path)
-	defer f.Fly("wg remove %s %s", f.OrgSlug(), peerName)
+	t.Cleanup(func() {
+		f.Fly("wg remove %s %s", f.OrgSlug(), peerName)
+	})
 
 	t.Run("Make sure the config file is created", func(t *testing.T) {
 		// Verify the generated wg.conf file exists and has content

@@ -40,6 +40,7 @@ type FlyctlTestEnv struct {
 	env                 map[string]string
 	history             *cmdHistory // shared with Collect views
 	retrying            bool        // set on Collect views: log each command as a retry attempt
+	cleaningUp          bool
 	noHistoryOnFail     bool
 	id                  string
 	VMSize              string
@@ -67,9 +68,41 @@ func (h *cmdHistory) snapshot() []*FlyctlResult {
 	return append([]*FlyctlResult(nil), h.results...)
 }
 
-// Preflight flyctl commands are not supposed to take more than five minutes.
-// The Go test runner enforces a separate timeout for the whole package.
-const defaultFlyctlCommandTimeout = 5 * time.Minute
+const (
+	defaultFlyctlCommandTimeout = 5 * time.Minute
+	// Leave the runner time to drain command output and report cleanup failures.
+	cleanupExitMargin = 2 * time.Second
+)
+
+var packageStart = time.Now()
+
+func testDeadline(t testing.TB) (time.Time, bool) {
+	// testing.TB does not expose Deadline. Retry views wrap the original test.
+	if view, ok := t.(*collectTB); ok {
+		t = view.TB
+	}
+	if test, ok := t.(*testing.T); ok {
+		return test.Deadline()
+	}
+
+	return time.Time{}, false
+}
+
+// Reserve the final minute for cleanup, or half of a short local run. Use a
+// fixed cutoff so starting a new command cannot eat into the reserve.
+func commandContext(ctx context.Context, t testing.TB, cleaningUp bool) (context.Context, context.CancelFunc) {
+	deadline, ok := testDeadline(t)
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	if cleaningUp {
+		return context.WithDeadline(ctx, deadline.Add(-cleanupExitMargin))
+	}
+	reserve := min(time.Minute, deadline.Sub(packageStart)/2)
+
+	return context.WithDeadlineCause(ctx, deadline.Add(-reserve),
+		fmt.Errorf("%w (reserving time for cleanup)", context.DeadlineExceeded))
+}
 
 func (f *FlyctlTestEnv) OrgSlug() string {
 	return f.orgSlug
@@ -106,14 +139,15 @@ func (f *FlyctlTestEnv) OtherRegions() []string {
 // Great name I know
 func NewTestEnvFromEnvWithEnv(t testing.TB, envVariables map[string]string) *FlyctlTestEnv {
 	tempDir := socketSafeTempDir(t)
+	regions := selectRegionsFromEnv(t)
 	_, noHistoryOnFail := os.LookupEnv("FLY_PREFLIGHT_TEST_NO_PRINT_HISTORY_ON_FAIL")
 	testEnv := NewTestEnvFromConfig(t, TestEnvConfig{
 		homeDir:         tempDir,
 		workDir:         tempDir,
 		flyctlBin:       os.Getenv("FLY_PREFLIGHT_TEST_FLYCTL_BINARY_PATH"),
 		orgSlug:         os.Getenv("FLY_PREFLIGHT_TEST_FLY_ORG"),
-		primaryRegion:   primaryRegionFromEnv(),
-		otherRegions:    otherRegionsFromEnv(),
+		primaryRegion:   regions.primary,
+		otherRegions:    regions.other,
 		accessToken:     os.Getenv("FLY_PREFLIGHT_TEST_ACCESS_TOKEN"),
 		logLevel:        os.Getenv("FLY_PREFLIGHT_TEST_LOG_LEVEL"),
 		noHistoryOnFail: noHistoryOnFail,
@@ -124,14 +158,15 @@ func NewTestEnvFromEnvWithEnv(t testing.TB, envVariables map[string]string) *Fly
 
 func NewTestEnvFromEnv(t testing.TB) *FlyctlTestEnv {
 	tempDir := socketSafeTempDir(t)
+	regions := selectRegionsFromEnv(t)
 	_, noHistoryOnFail := os.LookupEnv("FLY_PREFLIGHT_TEST_NO_PRINT_HISTORY_ON_FAIL")
 	env := NewTestEnvFromConfig(t, TestEnvConfig{
 		homeDir:         tempDir,
 		workDir:         tempDir,
 		flyctlBin:       os.Getenv("FLY_PREFLIGHT_TEST_FLYCTL_BINARY_PATH"),
 		orgSlug:         os.Getenv("FLY_PREFLIGHT_TEST_FLY_ORG"),
-		primaryRegion:   primaryRegionFromEnv(),
-		otherRegions:    otherRegionsFromEnv(),
+		primaryRegion:   regions.primary,
+		otherRegions:    regions.other,
 		accessToken:     os.Getenv("FLY_PREFLIGHT_TEST_ACCESS_TOKEN"),
 		logLevel:        os.Getenv("FLY_PREFLIGHT_TEST_LOG_LEVEL"),
 		noHistoryOnFail: noHistoryOnFail,
@@ -171,7 +206,7 @@ func NewTestEnvFromConfig(t testing.TB, cfg TestEnvConfig) *FlyctlTestEnv {
 			flyctlBin = "fly"
 		}
 	}
-	tryToStopAgentsInOriginalHomeDir(flyctlBin)
+	tryToStopAgentsInOriginalHomeDir(t, flyctlBin)
 	// tryToStopAgentsFromPastPreflightTests(t, flyctlBin)
 	cfg.Setenv("FLY_ACCESS_TOKEN", cfg.accessToken)
 	if cfg.logLevel != "" {
@@ -197,10 +232,10 @@ func NewTestEnvFromConfig(t testing.TB, cfg TestEnvConfig) *FlyctlTestEnv {
 		env:                 cfg.envVariables,
 		VMSize:              os.Getenv("FLY_PREFLIGHT_TEST_VM_SIZE"),
 	}
-	testEnv.verifyTestOrgExists()
 	t.Cleanup(func() {
 		testEnv.FlyAllowExitFailure("agent stop")
 	})
+	testEnv.verifyTestOrgExists()
 	return testEnv
 }
 
@@ -292,7 +327,22 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 		stdOut:        stdOut,
 		stdErr:        stdErr,
 	}
+	// Go cancels the test context just before running Cleanup callbacks.
+	// A late retry is still foreground work and must stop at that point.
+	cleaningUp := f.cleaningUp || (!f.retrying && f.t.Context().Err() != nil)
+	ctx, cancel := commandContext(ctx, f.t, cleaningUp)
+	defer cancel()
+	if f.retrying {
+		// EventuallyWithT can leave a tick running after the test has returned.
+		stop := context.AfterFunc(f.t.Context(), cancel)
+		defer stop()
+		if f.t.Context().Err() != nil {
+			cancel()
+		}
+	}
 	cmd := exec.CommandContext(ctx, f.flyctlBin, res.args...)
+	// A child process may keep stdout or stderr open after flyctl exits.
+	cmd.WaitDelay = time.Second
 
 	var env []string
 
@@ -322,7 +372,7 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 	exited := errors.As(err, &exitErr) && exitErr.Exited()
 	if err != nil && ctx.Err() != nil && (cfg.stderrObserver == nil || !exited) {
 		if !cfg.NoAssertDeadline {
-			f.Fatalf("command exceeded its deadline: %s [context error]: %v [stdout]: %s [stderr]: %s", res.cmdStr, ctx.Err(), res.stdOut.String(), res.stdErr.String())
+			f.Fatalf("command exceeded its deadline: %s after %s [context error]: %v [stdout]: %s [stderr]: %s", res.cmdStr, res.duration.Round(time.Millisecond), context.Cause(ctx), res.stdOut.String(), res.stdErr.String())
 		}
 		// Record the timeout in stderr so it travels with the result. This may run
 		// in a retry goroutine after the test has finished, where failing the test
@@ -330,8 +380,11 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 		if errors.Is(ctx.Err(), context.Canceled) {
 			fmt.Fprintf(res.stdErr, "\ncommand canceled: %v", context.Cause(ctx))
 		} else {
-			fmt.Fprintf(res.stdErr, "\ncommand exceeded its deadline: %v", ctx.Err())
+			fmt.Fprintf(res.stdErr, "\ncommand exceeded its deadline: %v", context.Cause(ctx))
 		}
+		res.exitCode = -1
+	} else if errors.Is(err, exec.ErrWaitDelay) && cfg.NoAssertDeadline {
+		fmt.Fprintf(res.stdErr, "\ncommand output incomplete: %v", err)
 		res.exitCode = -1
 	} else if err == nil {
 		res.exitCode = 0
@@ -417,11 +470,28 @@ func (f *FlyctlTestEnv) CreateRandomAppName() string {
 	return appName
 }
 
+// Cleanup runs on behalf of the original test, even when a retry created the
+// app. A failed Postgres create also needs to delete before the test returns.
+func (f *FlyctlTestEnv) cleanupView() *FlyctlTestEnv {
+	if f.cleaningUp {
+		return f
+	}
+	view := *f
+	if t, ok := f.t.(*collectTB); ok {
+		view.t = t.TB
+	}
+	view.retrying = false
+	view.cleaningUp = true
+
+	return &view
+}
+
 func (f *FlyctlTestEnv) cleanupAppIfPresent(appName string) {
 	f.Cleanup(func() {
+		f := f.cleanupView()
 		// Allow the two-minute delete plus setup. Leave time for a
 		// read if the CLI fails without confirming deletion.
-		budget := f.commandBudget(defaultFlyctlCommandTimeout, 2*time.Second)
+		budget := f.commandBudget(defaultFlyctlCommandTimeout, cleanupExitMargin)
 		probe := min(cleanupProbeTimeout, budget/5)
 		if err := f.destroyApp(appName, min(150*time.Second, budget-probe)); err != nil {
 			if err := f.checkAppAbsent(appName, err, true); err != nil {
@@ -432,10 +502,8 @@ func (f *FlyctlTestEnv) cleanupAppIfPresent(appName string) {
 }
 
 func (f *FlyctlTestEnv) commandBudget(limit, reserve time.Duration) time.Duration {
-	if t, ok := f.t.(*testing.T); ok {
-		if deadline, ok := t.Deadline(); ok {
-			return min(limit, time.Until(deadline)-reserve)
-		}
+	if deadline, ok := testDeadline(f.t); ok {
+		return min(limit, time.Until(deadline)-reserve)
 	}
 
 	return limit
@@ -473,6 +541,7 @@ func (f *FlyctlTestEnv) LaunchApp(args string, vals ...any) *FlyctlResult {
 // CleanupApp registers strict cleanup of a known created app.
 func (f *FlyctlTestEnv) CleanupApp(app string) {
 	f.Cleanup(func() {
+		f := f.cleanupView()
 		if err := f.destroyApp(app, defaultFlyctlCommandTimeout); err != nil {
 			f.t.Error(err)
 		}
@@ -480,7 +549,7 @@ func (f *FlyctlTestEnv) CleanupApp(app string) {
 }
 
 func (f *FlyctlTestEnv) destroyApp(app string, limit time.Duration) error {
-	res := f.FlyBestEffort(f.commandBudget(limit, 2*time.Second), "apps destroy --yes %s", app)
+	res := f.cleanupView().FlyBestEffort(f.commandBudget(limit, cleanupExitMargin), "apps destroy --yes %s", app)
 	f.Logf("cleanup of %s exited %d after %s", app, res.ExitCode(), res.duration.Round(time.Millisecond))
 	if res.ExitCode() == 0 {
 		return nil
@@ -496,7 +565,7 @@ func (f *FlyctlTestEnv) checkAppAbsent(app string, commandErr error, retryTimeou
 	if retryTimeout {
 		limit = cleanupProbeTimeout
 	}
-	probe := f.commandBudget(limit, 2*time.Second)
+	probe := f.commandBudget(limit, cleanupExitMargin)
 	// The CLI runs with an isolated environment. Never send its token to
 	// an endpoint inherited only by the parent test process.
 	if probe <= 0 || f.env["FLY_ACCESS_TOKEN"] == "" || os.Getenv("FLY_FLAPS_BASE_URL") != f.env["FLY_FLAPS_BASE_URL"] {
@@ -551,7 +620,7 @@ func (f *FlyctlTestEnv) CreateRandomSpriteName() string {
 
 	name := randomName(f, prefix)
 	f.Cleanup(func() {
-		f.FlyAllowExitFailure("sprites destroy --yes %s -o %s", name, f.orgSlug)
+		f.cleanupView().FlyAllowExitFailure("sprites destroy --yes %s -o %s", name, f.orgSlug)
 	})
 	return name
 }
