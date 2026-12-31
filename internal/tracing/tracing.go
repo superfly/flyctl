@@ -163,11 +163,7 @@ func InitTraceProvider(ctx context.Context, appName string) (*sdktrace.TracerPro
 		resourceAttrs...,
 	)
 
-	tp = sdktrace.NewTracerProvider(
-		sdktrace.WithBatcher(exporter),
-		sdktrace.WithSpanProcessor(deploySpanProcessor{}),
-		sdktrace.WithResource(resource),
-	)
+	tp = newTracerProvider(exporter, resource)
 
 	otel.SetTracerProvider(tp)
 
@@ -182,6 +178,14 @@ func InitTraceProvider(ctx context.Context, appName string) (*sdktrace.TracerPro
 	otel.SetErrorHandler(errorHandler(ctx))
 
 	return tp, nil
+}
+
+func newTracerProvider(exporter sdktrace.SpanExporter, res *resource.Resource) *sdktrace.TracerProvider {
+	return sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(credentialsSpanFilter{sdktrace.NewBatchSpanProcessor(exporter)}),
+		sdktrace.WithSpanProcessor(deploySpanProcessor{}),
+		sdktrace.WithResource(res),
+	)
 }
 
 func otelLogger(ctx context.Context) logr.Logger {
