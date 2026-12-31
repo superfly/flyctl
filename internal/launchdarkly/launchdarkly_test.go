@@ -17,9 +17,9 @@ import (
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 )
 
-// serveFlags points evalURL at a server answering every evaluation with
-// flags, and records the context each request evaluated.
-func serveFlags(t *testing.T, flags map[string]FeatureFlag) *[]ldcontext.Context {
+// serveFlags points evalURL at a server returning the given status and flags,
+// and records the context each request evaluated.
+func serveFlags(t *testing.T, status int, flags map[string]FeatureFlag) *[]ldcontext.Context {
 	t.Helper()
 
 	var seen []ldcontext.Context
@@ -44,6 +44,7 @@ func serveFlags(t *testing.T, flags map[string]FeatureFlag) *[]ldcontext.Context
 		}
 		seen = append(seen, ldc)
 
+		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(flags)
 	}))
 	t.Cleanup(srv.Close)
@@ -68,7 +69,7 @@ func TestWireGuardTokenModeEnabled(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			serveFlags(t, tc.flags)
+			serveFlags(t, http.StatusOK, tc.flags)
 
 			c := NewOrgClient(7)
 
@@ -101,6 +102,33 @@ func TestNewContextUnknownUserKeepsSharedKey(t *testing.T) {
 	org := ldc.IndividualContextByKind(ldcontext.Kind("organization"))
 	if got := org.GetValue("id").IntValue(); got != 17 {
 		t.Errorf("org id = %d, want 17", got)
+	}
+}
+
+func TestRefreshKeepsLastFlagsOnHTTPError(t *testing.T) {
+	c := NewOrgClient(7)
+	serveFlags(t, http.StatusOK, map[string]FeatureFlag{WireGuardTokenModeFlag: {Value: true}})
+	if err := c.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !c.WireGuardTokenModeEnabled() {
+		t.Fatal("flag off after initial refresh")
+	}
+
+	serveFlags(t, http.StatusServiceUnavailable, map[string]FeatureFlag{})
+	if err := c.Refresh(t.Context()); err == nil {
+		t.Error("Refresh succeeded on HTTP 503")
+	}
+	if !c.WireGuardTokenModeEnabled() {
+		t.Error("failed refresh cleared the flag")
+	}
+
+	serveFlags(t, http.StatusOK, map[string]FeatureFlag{})
+	if err := c.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if c.WireGuardTokenModeEnabled() {
+		t.Error("successful refresh with no flags kept the old flag")
 	}
 }
 
