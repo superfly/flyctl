@@ -191,6 +191,12 @@ func command(a *analysis, ctx scope, argv []string) {
 		if runtimeCommand(a, ctx, name, args) {
 			return
 		}
+		if strings.HasSuffix(exe, ".wasm") {
+			if a.Language == "unknown" {
+				a.Runtime = "wasm"
+			}
+			return
+		}
 		_, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, exe))
 		if compiled == "go" || compiled == "rust" {
 			add(&a.Evidence, "compile_output")
@@ -293,7 +299,7 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 			return
 		}
 		config := a.files.read(ctx.root, absolute(ctx.dir, "tsconfig.json"), false)
-		if config == nil {
+		if config == nil || !a.consume(len(config)) {
 			return
 		}
 		var ts struct {

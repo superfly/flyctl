@@ -51,9 +51,10 @@ type tool struct {
 
 type analysis struct {
 	summary
-	files    files
-	steps    int
-	strength int
+	files     files
+	steps     int
+	bytesLeft int
+	strength  int
 }
 
 const maxSummary = 2048
@@ -61,7 +62,7 @@ const maxSummary = 2048
 // Analyze returns one compact versioned JSON summary, including on incomplete
 // inputs. The caller decides whether analysis is appropriate for this build.
 func Analyze(in Input) string {
-	a := &analysis{steps: 2048, summary: summary{Schema: 1, Rules: 1, Source: "dockerfile", Analysis: "complete", Language: "unknown", Runtime: "unknown", Confidence: "unknown"}}
+	a := &analysis{steps: 2048, bytesLeft: 1 << 20, summary: summary{Schema: 1, Rules: 1, Source: "dockerfile", Analysis: "complete", Language: "unknown", Runtime: "unknown", Confidence: "unknown"}}
 	a.files.init(a, in)
 	dockerfile(a, in)
 	return a.encode()
@@ -86,6 +87,18 @@ func (a *analysis) step() bool {
 		return false
 	}
 	a.steps--
+
+	return true
+}
+
+// Repeated commands can parse the same cached file many times. Budget
+// parsing separately from raw reads and traversal steps.
+func (a *analysis) consume(n int) bool {
+	if n > a.bytesLeft {
+		a.partial("limit")
+		return false
+	}
+	a.bytesLeft -= n
 
 	return true
 }

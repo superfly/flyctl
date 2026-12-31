@@ -232,3 +232,49 @@ func TestBounds(t *testing.T) {
 		t.Fatalf("limits: %+v", s)
 	}
 }
+
+// Ensure manifest declarations stay separate from install requests and
+// startup references, with no development or indirect dependencies counted.
+func TestManifestEvidence(t *testing.T) {
+	for _, tc := range []struct{ file, content, run, framework string }{
+		{"pyproject.toml", "[project]\ndependencies=['Django>=4']\n[dependency-groups]\ndev=['torch']", "python app.py", "django"},
+		{"go.mod", "module test\nrequire github.com/gin-gonic/gin v1.0.0\nrequire github.com/labstack/echo/v4 v4.1.1 // indirect\n", "go build -o app .", "gin"},
+		{"Cargo.toml", "[package]\nname='example'\n[dependencies]\naxum='1'\n[dev-dependencies]\nactix-web='1'", "cargo build --release", "axum"},
+		{"mix.exs", "defp deps do\n [\n  {:phoenix, \"~> 1.7\"}\n ]\nend", "mix deps.get", "phoenix"},
+		{"composer.json", `{"require":{"laravel/framework":"*"},"require-dev":{"symfony/framework-bundle":"1"},"scripts":{"test":["SENTINEL"]}}`, "composer install", "laravel"},
+		{"pom.xml", `<project><dependencies><dependency><groupId>org.springframework.boot</groupId></dependency></dependencies></project>`, "mvn package", "spring"},
+		{"web.csproj", `<Project Sdk="Microsoft.NET.Sdk.Web"/>`, "dotnet publish web.csproj", "aspnet"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			cmd := "RUN " + tc.run
+			if tc.file == "pyproject.toml" {
+				cmd = "CMD " + tc.run
+			}
+			s := analyze(t, Input{Dockerfile: []byte("FROM alpine\nCOPY . .\n" + cmd), Context: fixture(map[string]string{tc.file: tc.content})})
+			if !slices.Equal(s.Frameworks, []string{tc.framework}) {
+				t.Fatalf("manifest inference: %+v", s)
+			}
+			for _, v := range s.Tools {
+				if v.ID == "torch" {
+					t.Fatal("included a development dependency")
+				}
+			}
+		})
+	}
+}
+
+// Ensure the same file can be revisited in distinct phases without reopening
+// it, and new files beyond the per-build limit are never opened.
+func TestReadBudget(t *testing.T) {
+	files := &observedFS{MapFS: fixture(map[string]string{"run": "ffmpeg -version"})}
+	dockerfile := "FROM alpine\nCOPY . .\nRUN sh run\n"
+	for _, name := range strings.Fields("a b c d e f g h i j") {
+		files.MapFS[name] = &fstest.MapFile{Data: []byte("echo ok")}
+		dockerfile += "RUN sh " + name + "\n"
+	}
+	s := analyze(t, Input{Dockerfile: []byte(dockerfile + "CMD sh run"), Context: files})
+	if len(files.opened) != maxFiles || !slices.Contains(s.Reasons, "limit") {
+		t.Fatalf("opened %v: %+v", files.opened, s)
+	}
+	checkTools(t, s, tool{"ffmpeg", "final_stage", "invoke", false}, tool{"ffmpeg", "startup", "start", false})
+}

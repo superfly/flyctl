@@ -68,7 +68,7 @@ func script(a *analysis, ctx scope, body string, args []string) {
 			return
 		}
 	}
-	if len(body) > maxFileSize || !a.step() {
+	if len(body) > maxFileSize || !a.step() || !a.consume(len(body)) {
 		a.partial("limit")
 		return
 	}

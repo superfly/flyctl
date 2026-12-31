@@ -48,7 +48,7 @@ var (
 
 func manifest(a *analysis, ctx scope, name string) *project {
 	data := a.files.read(ctx.root, absolute(ctx.dir, name), false)
-	if data == nil {
+	if data == nil || !a.consume(len(data)) {
 		return nil
 	}
 	var p project
@@ -171,7 +171,7 @@ func requirements(a *analysis, ctx scope, file string, depth int) {
 		a.partial("limit")
 		return
 	}
-	if data := a.files.read(ctx.root, absolute(ctx.dir, file), true); data != nil {
+	if data := a.files.read(ctx.root, absolute(ctx.dir, file), true); data != nil && a.consume(len(data)) {
 		add(&a.Evidence, "manifest")
 		requirementLines(a, ctx, file, string(data), depth)
 	}
