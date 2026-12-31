@@ -210,6 +210,13 @@ func (ldClient *Client) updateFeatureFlags(ctx context.Context) error {
 	}
 	defer response.Body.Close()
 
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		err := fmt.Errorf("fetching feature flags: unexpected HTTP status %d", response.StatusCode)
+		tracing.RecordErrorEvent(ctx, span, err)
+
+		return err
+	}
+
 	var flags map[string]FeatureFlag
 	if err := json.NewDecoder(response.Body).Decode(&flags); err != nil {
 		tracing.RecordErrorEvent(ctx, span, err)
