@@ -150,36 +150,47 @@ func TestBuilderReplacement(t *testing.T) {
 
 func TestBuilderReplacementConfirmsDelete(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://builder.invalid")
+	const (
+		old    = `{"name":"builder","id":"old","organization":{"internal_numeric_id":7}}`
+		reused = `{"name":"builder","id":"new","organization":{"internal_numeric_id":7}}`
+		other  = `{"name":"other","id":"other","organization":{"internal_numeric_id":7}}`
+	)
 	for _, tc := range []struct {
 		name         string
 		deleteStatus int
+		listing      string
 	}{
-		{"same name with a new ID", 0},
-		{"builder disappeared", 0},
-		{"changed during delete", http.StatusNotFound},
-		{"lost delete response", http.StatusServiceUnavailable},
+		{"same name with a new ID", 0, reused},
+		{"builder disappeared", 0, ""},
+		{"another builder before delete", 0, old + "," + other},
+		{"changed during delete", http.StatusNotFound, reused},
+		{"another builder after 404", http.StatusNotFound, old + "," + other},
+		{"another builder after 202", http.StatusAccepted, old + "," + other},
+		{"lost delete response", http.StatusServiceUnavailable, old},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := testingContext(t)
 			var lists, deletes int
 			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: builderTransport(func(req *http.Request) (*http.Response, error) {
 				status := http.StatusOK
-				body := `{"apps":[{"name":"builder","id":"old","organization":{"internal_numeric_id":7}}]}`
+				var body string
 				switch req.Method {
 				case http.MethodGet:
 					require.Equal(t, "/v1/apps", req.URL.Path)
 					lists++
+					listing := old
 					if lists > 1 && (tc.deleteStatus == 0 || deletes > 0) {
-						body = `{"apps":[{"name":"builder","id":"new","organization":{"internal_numeric_id":7}}]}`
-						if tc.name == "builder disappeared" {
-							body = `{"apps":[]}`
-						}
+						listing = tc.listing
 					}
+					body = `{"apps":[` + listing + `]}`
 				case http.MethodDelete:
 					require.Equal(t, "/v1/apps/builder", req.URL.Path)
 					require.NotZero(t, tc.deleteStatus, "deleted a changed builder")
 					deletes++
 					status, body = tc.deleteStatus, `{"error":"delete failed"}`
+					if status == http.StatusAccepted {
+						body = ""
+					}
 				default:
 					t.Fatalf("unexpected %s %s", req.Method, req.URL.Path)
 				}
@@ -202,7 +213,7 @@ func TestBuilderReplacementConfirmsDelete(t *testing.T) {
 }
 
 func TestReplacementBuilderValidation(t *testing.T) {
-	for _, scenario := range []string{"delayed", "app 404", "absent", "app ID", "org", "volume", "attachment", "mount", "machine", "stopped", "starting", "kind"} {
+	for _, scenario := range []string{"delayed", "app 404", "absent", "app ID", "org", "volume", "attachment", "mount", "machine", "stopped", "starting", "kind", "old first", "old last", "another builder"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7})
@@ -244,6 +255,15 @@ func TestReplacementBuilderValidation(t *testing.T) {
 						if scenario == "delayed" && apps == 2 {
 							return []flaps.App{{Name: "old-builder", ID: "old"}}, nil
 						}
+						old := flaps.App{Name: "old-builder", ID: "old", Organization: app.Organization}
+						switch scenario {
+						case "old first":
+							return []flaps.App{old, app}, nil
+						case "old last":
+							return []flaps.App{app, old}, nil
+						case "another builder":
+							return []flaps.App{app, {Name: "other", ID: "other", Organization: app.Organization}}, nil
+						}
 
 						return []flaps.App{app}, nil
 					},
@@ -272,7 +292,7 @@ func TestReplacementBuilderValidation(t *testing.T) {
 					DeleteAppFunc: func(context.Context, string) error { t.Fatal("deleted the replacement"); return nil },
 				})
 				m, a, err := p.EnsureBuilder(ctx, "iad", r)
-				if scenario == "delayed" || scenario == "app 404" || scenario == "starting" {
+				if scenario == "delayed" || scenario == "app 404" || scenario == "starting" || scenario == "old first" || scenario == "old last" {
 					require.NoError(t, err)
 					require.Equal(t, "m", m.ID)
 					require.Equal(t, "id", a.ID)

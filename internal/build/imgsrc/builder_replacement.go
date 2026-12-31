@@ -70,34 +70,53 @@ func (r *BuilderReplacement) matchesTarget(app *flaps.App) bool {
 // transports cannot resolve it and could hide the original error.
 var ErrBuilderReplacement = errors.New("remote builder replacement failed")
 
-func (r *BuilderReplacement) deletePrevious(ctx context.Context, p *Provisioner, name string) error {
-	// DeleteApp takes a name. Confirm the org still selects the same app
-	// after claiming the replacement, then send the delete only once.
-	check := func(allowMissing bool) error {
-		current, err := p.GetRemoteBuilderApp(ctx)
-		if err != nil {
-			return fmt.Errorf("checking the current builder: %w", err)
-		}
-		if current == nil && allowMissing {
-			return ctx.Err()
-		}
-		if !r.owns(current) || current.Name != name || current.ID != r.previousAppID {
-			return errors.New("the shared builder changed during replacement, retry the deploy")
-		}
-
-		return ctx.Err()
+// During replacement a deleted app can still appear alongside its successor.
+// Ignore only that ID. Never choose between other builders by listing order.
+func (p *Provisioner) singleBuilder(ctx context.Context, deletedID string) (*flaps.App, error) {
+	apps, err := p.remoteBuilderApps(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if err := check(false); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var current *flaps.App
+	for i := range apps {
+		if deletedID != "" && apps[i].ID == deletedID && uint64(apps[i].Organization.InternalNumericID) == p.orgID {
+			continue
+		}
+		if current != nil {
+			return nil, fmt.Errorf("%w: multiple shared builders found, retry the deploy", ErrBuilderReplacement)
+		}
+		current = &apps[i]
+	}
+
+	return current, nil
+}
+
+func (r *BuilderReplacement) deletePrevious(ctx context.Context, p *Provisioner, name string) error {
+	// DeleteApp takes a name. Recheck the selection and send the delete once.
+	current, err := p.singleBuilder(ctx, "")
+	if err != nil {
 		return err
 	}
-	err := flapsutil.DeleteApp(ctx, name)
-	if isAppNotFound(err) {
-		// Another deploy may have installed a different builder while
-		// the delete was in flight. Don't provision a second one.
-		return check(true)
+	if !r.owns(current) || current.Name != name || current.ID != r.previousAppID {
+		return errors.New("the shared builder changed during replacement, retry the deploy")
+	}
+	if err := flapsutil.DeleteApp(ctx, name); err != nil && !isAppNotFound(err) {
+		return err
 	}
 
-	return err
+	// Another deploy may have installed a builder while the delete was in flight.
+	current, err = p.singleBuilder(ctx, r.previousAppID)
+	if err != nil {
+		return err
+	}
+	if current != nil {
+		return errors.New("the shared builder changed during replacement, retry the deploy")
+	}
+
+	return nil
 }
 
 func builderVolume(m *fly.Machine) string {
@@ -130,8 +149,8 @@ func (r *BuilderReplacement) reuse(ctx context.Context, p *Provisioner) (*fly.Ma
 			return nil, nil, err
 		}
 		m, app, err := r.validate(ctx, p)
-		if err == nil {
-			return m, app, nil
+		if err == nil || errors.Is(err, ErrBuilderReplacement) {
+			return m, app, err
 		}
 		incomplete := err == NoBuilderApp || err == NoBuilderMachine || err == NoBuilderVolume || isAppNotFound(err)
 		if err == BuilderMachineNotStarted && m != nil && m.ID == r.machineID {
@@ -154,7 +173,7 @@ func (r *BuilderReplacement) validate(ctx context.Context, p *Provisioner) (*fly
 	}
 
 	// Validation reads by name. Confirm the org still selects this app.
-	app, err := p.GetRemoteBuilderApp(ctx)
+	app, err := p.singleBuilder(ctx, r.previousAppID)
 	if err != nil {
 		return nil, nil, err
 	}

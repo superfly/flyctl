@@ -74,20 +74,18 @@ func (p *Provisioner) image() string {
 	return defaultImage
 }
 
-// GetRemoteBuilderApp returns the org's first app with appRoleRemoteBuilder, or nil if it none exist
-func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
-	flapsClient := flapsutil.ClientFromContext(ctx)
-
-	apps, err := flapsClient.ListApps(requestauth.WithOrganizations(ctx, p.orgID), flaps.ListAppsRequest{
+func (p *Provisioner) remoteBuilderApps(ctx context.Context) ([]flaps.App, error) {
+	return flapsutil.ClientFromContext(ctx).ListApps(requestauth.WithOrganizations(ctx, p.orgID), flaps.ListAppsRequest{
 		OrgSlug: p.orgSlug,
 		AppRole: appRoleRemoteBuilder,
 	})
-	if err != nil {
-		return nil, err
-	}
+}
 
-	if len(apps) == 0 {
-		return nil, nil
+// GetRemoteBuilderApp returns the org's first remote builder, if any.
+func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
+	apps, err := p.remoteBuilderApps(ctx)
+	if err != nil || len(apps) == 0 {
+		return nil, err
 	}
 
 	return &apps[0], nil
@@ -102,6 +100,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 		// Automatic Depot fallback must never force a replacement.
 		replacement = nil
 	}
+	var builderApp *flaps.App
 	if replacement != nil {
 		if p.orgID == 0 || p.orgID != replacement.orgID {
 			return nil, nil, fmt.Errorf("%w: the builder organization changed, retry the deploy", ErrBuilderReplacement)
@@ -109,9 +108,10 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 		if replacement.started.Load() {
 			return replacement.reuse(ctx, p)
 		}
+		builderApp, err = p.singleBuilder(ctx, "")
+	} else {
+		builderApp, err = p.GetRemoteBuilderApp(ctx)
 	}
-
-	builderApp, err := p.GetRemoteBuilderApp(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -203,7 +203,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 			return replacement.reuse(ctx, p)
 		}
 		defer func() {
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrBuilderReplacement) {
 				err = fmt.Errorf("%w: %w", ErrBuilderReplacement, err)
 			}
 			replacement.err = err
