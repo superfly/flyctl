@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	getsentry "github.com/getsentry/sentry-go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/superfly/flyctl/agent/internal/proto"
@@ -84,6 +86,47 @@ func TestCanceledAgentSocket(t *testing.T) {
 	} {
 		require.Equal(t, err, tunnelCommandError(ctx, err))
 		require.Equal(t, err, tunnelCommandError(expired, err))
+	}
+}
+
+func TestCaptureErrorCallerLimit(t *testing.T) {
+	limit := fmt.Errorf("connecting log stream: %w", context.DeadlineExceeded)
+	dial := &net.OpError{Op: "dial", Err: context.DeadlineExceeded}
+	for _, tt := range []struct {
+		name         string
+		cause, err   error
+		live         bool
+		wantReported int
+	}{
+		{name: "expected limit", cause: flyerr.Expected(limit), err: context.DeadlineExceeded},
+		{name: "expected limit, wrapped error", cause: flyerr.Expected(limit), err: dial},
+		{name: "expected limit, agent failure", cause: flyerr.Expected(limit), err: errors.New(timedOutProbe), wantReported: 1},
+		{name: "expected limit not reached", cause: flyerr.Expected(limit), err: dial, live: true, wantReported: 1},
+		{name: "other limit", cause: limit, err: context.DeadlineExceeded, wantReported: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reported := 0
+			client, err := getsentry.NewClient(getsentry.ClientOptions{BeforeSend: func(*getsentry.Event, *getsentry.EventHint) *getsentry.Event {
+				reported++
+
+				return nil
+			}})
+			require.NoError(t, err)
+			hub := getsentry.CurrentHub()
+			previous := hub.Client()
+			hub.BindClient(client)
+			defer hub.BindClient(previous)
+
+			timeout := time.Duration(0)
+			if tt.live {
+				timeout = time.Hour
+			}
+			ctx, cancel := context.WithTimeoutCause(t.Context(), timeout, tt.cause)
+			defer cancel()
+
+			captureError(ctx, tt.err, "agent-remote", "acme", "acme-app")
+			require.Equal(t, tt.wantReported, reported)
+		})
 	}
 }
 
