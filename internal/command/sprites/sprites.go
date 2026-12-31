@@ -58,6 +58,7 @@ Commands use your Fly.io login. Set SPRITE_TOKEN to use a Sprites API token inst
 		newAutomations(),
 		newGrants(),
 		newConnectors(),
+		newFlyNetwork(),
 		newAPI(),
 		newUsage(),
 		newLabels(),
