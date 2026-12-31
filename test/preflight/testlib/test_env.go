@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -479,19 +480,26 @@ func (f *FlyctlTestEnv) checkAppAbsent(app string, commandErr error, retryTimeou
 		first, stop = context.WithTimeout(ctx, probe*2/3)
 		defer stop()
 	}
-	available, err := client.AppNameAvailable(first, app)
+	_, err = client.GetApp(first, app)
 	if retryTimeout && err != nil && first.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-		available, err = client.AppNameAvailable(ctx, app)
+		_, err = client.GetApp(ctx, app)
 	}
-	if err != nil {
-		return fmt.Errorf("%w; checking app: %v", commandErr, err)
-	}
-	if !available {
+	switch {
+	case errors.Is(err, flaps.ErrFlapsNotFound):
+		f.Logf("confirmed %s is absent", app)
+		return nil
+	case err == nil:
 		return fmt.Errorf("%w; app name is still taken", commandErr)
 	}
-	f.Logf("confirmed %s is absent", app)
 
-	return nil
+	// Name availability treats a forbidden app as taken. Cleanup needs to
+	// distinguish a failed lookup from a successful read of a live app.
+	var apiErr *flaps.FlapsError
+	if errors.As(err, &apiErr) && apiErr.ResponseStatusCode != 0 {
+		code := apiErr.ResponseStatusCode
+		return fmt.Errorf("%w; checking app (HTTP %d %s): %v", commandErr, code, http.StatusText(code), err)
+	}
+	return fmt.Errorf("%w; checking app: %v", commandErr, err)
 }
 
 // CreateRandomSpriteName returns a name for a sprite in the test org, and

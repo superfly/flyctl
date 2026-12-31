@@ -86,13 +86,14 @@ func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {
 		{"success", "exit 0", "", 0, false},
 		{"stuck subprocess", "exec /bin/sleep 4", "command exceeded its deadline:", 200, false},
 		{"lost response", "exec /bin/sleep 4", "", 404, false},
-		{"CLI deadline", fmt.Sprintf("exit %d", flyerr.ExitCodeDeadlineExceeded), "app name is still taken", 403, false},
+		{"CLI deadline", fmt.Sprintf("exit %d", flyerr.ExitCodeDeadlineExceeded), "checking app (HTTP 403 Forbidden)", 403, false},
 		{"already gone", "exit 1", "", 404, false},
 		{"still exists", "exit 1", "app name is still taken", 200, false},
-		{"read failed", "exit 1", "checking app", 401, false},
+		{"read failed", "exit 1", "checking app (HTTP 401 Unauthorized)", 401, false},
 		{"probe timeout then gone", "exit 1", "", 404, true},
 		{"probe timeout then taken", "exit 1", "app name is still taken", 200, true},
-		{"probe timeout then unauthorized", "exit 1", "checking app", 401, true},
+		{"probe timeout then forbidden", "exit 1", "checking app (HTTP 403 Forbidden)", 403, true},
+		{"probe timeout then unauthorized", "exit 1", "checking app (HTTP 401 Unauthorized)", 401, true},
 		{"both probes time out", "exit 1", "checking app", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,6 +141,9 @@ exit 2
 				require.Error(t, err, "%s", output)
 				require.NotContains(t, string(output), "panic: test timed out")
 				require.Contains(t, string(output), tc.want)
+				if tc.status == http.StatusForbidden {
+					require.NotContains(t, string(output), "app name is still taken")
+				}
 				require.Contains(t, string(output), "destroy started for preflight-cleanup-test-")
 			}
 			require.Contains(t, string(output), "remaining cleanup ran")
