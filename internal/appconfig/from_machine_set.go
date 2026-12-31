@@ -240,6 +240,17 @@ fly.toml only supports one mount per machine at this time. These mounts will be 
 		}
 		cfg.Files = append(cfg.Files, file)
 	}
+	// A top-level [[files]] entry cannot target a particular container.
+	for _, container := range m.Machine().Config.Containers {
+		if container == nil {
+			continue
+		}
+		for _, f := range container.Files {
+			if f != nil {
+				warningMsg += warning("files", "The rebuilt fly.toml omits file %q in container %q on Machine %s.\n", f.GuestPath, container.Name, m.Machine().ID)
+			}
+		}
+	}
 
 	return cfg, warningMsg
 }

@@ -207,6 +207,35 @@ func TestFilesFromMachine(t *testing.T) {
 	}
 }
 
+func TestFromAppAndMachineSetWarnsAboutContainerFiles(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	raw := base64.StdEncoding.EncodeToString([]byte("private text"))
+	m := &fly.Machine{ID: "abc", Config: &fly.MachineConfig{
+		Files: []*fly.File{{GuestPath: "/top", SecretName: new("TOP")}},
+		Containers: []*fly.ContainerConfig{
+			nil,
+			{Name: "app", Files: []*fly.File{nil, {GuestPath: "/config", RawValue: &raw}}},
+			{Name: "proxy", Files: []*fly.File{
+				{GuestPath: "/config", SecretName: new("PRIVATE_KEY")},
+				{GuestPath: "/image", ImageConfig: new("private-image")},
+			}},
+		},
+	}}
+	ms := machine.NewMachineSet(nil, ios, "test", []*fly.Machine{m}, false)
+
+	saved, warnings, err := FromAppAndMachineSet(ctx, "test", ms)
+	require.NoError(t, err)
+	require.Equal(t, []File{{GuestPath: "/top", SecretName: "TOP"}}, saved.Files)
+	require.Equal(t, 3, strings.Count(warnings, "WARNING [files]"))
+	require.Contains(t, warnings, `"/config" in container "app" on Machine abc`)
+	require.Contains(t, warnings, `"/config" in container "proxy" on Machine abc`)
+	require.Contains(t, warnings, `"/image" in container "proxy" on Machine abc`)
+	for _, hidden := range []string{raw, "private text", "PRIVATE_KEY", "private-image"} {
+		require.NotContains(t, warnings, hidden)
+	}
+}
+
 // A saved configuration must stay valid, so auto-extend settings that fly.toml
 // does not accept are left out with a warning.
 func TestAutoExtendFromMachine(t *testing.T) {
