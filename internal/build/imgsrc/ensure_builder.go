@@ -775,8 +775,8 @@ func createFlyManagedBuilder(ctx context.Context, orgSlug string, region string)
 
 	uiexClient := uiexutil.ClientFromContext(ctx)
 
-	response, error := uiexClient.CreateFlyManagedBuilder(ctx, orgSlug, region)
-	if error != nil {
+	response, retErr := uiexClient.CreateFlyManagedBuilder(ctx, orgSlug, region)
+	if retErr != nil {
 		tracing.RecordError(ctx, span, retErr, "error creating managed builder")
 
 		return nil, nil, retErr

@@ -463,6 +463,9 @@ func (d *dockerClientFactory) newRemoteDockerClient(ctx context.Context, flapsCl
 		defer res.Body.Close()
 
 		if res.StatusCode == http.StatusNotFound {
+			if os.Getenv("FLY_REMOTE_BUILDER_HOST") != "" {
+				return nil, fmt.Errorf("%w and FLY_REMOTE_BUILDER_HOST prevents automatic replacement", errBuilderHTTPSUnsupported)
+			}
 			if preserveExisting || !d.session.canUpgradeBuilder(ctx, flapsClient, id) {
 				return nil, fmt.Errorf("shared Docker builder %s: %w", app.Name, errBuilderHTTPSUnsupported)
 			}
@@ -470,7 +473,7 @@ func (d *dockerClientFactory) newRemoteDockerClient(ctx context.Context, flapsCl
 			fmt.Fprintln(streams.Out, streams.ColorScheme().Yellow("🔧 automatically deleting and recreating builder"))
 			span.AddEvent("automatically deleting and recreating builder")
 
-			err := flapsClient.DeleteApp(ctx, app.Name)
+			err := flapsutil.DeleteApp(ctx, app.Name)
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to destroy old incompatible remote builder")
 
@@ -1093,10 +1096,6 @@ func EagerlyEnsureRemoteBuilder(ctx context.Context, org *uiex.Organization) {
 }
 
 func remoteBuilderMachine(ctx context.Context, appName string, session *BuilderSession) (*fly.Machine, *flaps.App, error) {
-	if v := os.Getenv("FLY_REMOTE_BUILDER_HOST"); v != "" {
-		return nil, nil, nil
-	}
-
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapsClient.GetApp(ctx, appName)
 	if err != nil {
@@ -1115,8 +1114,8 @@ func remoteBuilderMachine(ctx context.Context, appName string, session *BuilderS
 }
 
 func remoteManagedBuilderMachine(ctx context.Context, orgSlug string) (*fly.Machine, *flaps.App, error) {
-	if v := os.Getenv("FLY_REMOTE_BUILDER_HOST"); v != "" {
-		return nil, nil, nil
+	if os.Getenv("FLY_REMOTE_BUILDER_HOST") != "" {
+		return nil, nil, errors.New("FLY_REMOTE_BUILDER_HOST cannot be used with a managed builder")
 	}
 
 	region := os.Getenv("FLY_REMOTE_BUILDER_REGION")

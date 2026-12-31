@@ -14,6 +14,8 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -53,7 +55,29 @@ func TestUsesRecreatableBuilder(t *testing.T) {
 	assert.False(t, (&dockerClientFactory{remote: true, usedManagedBuilder: true}).usesRecreatableBuilder())
 }
 
+func TestManagedBuilderSetupErrors(t *testing.T) {
+	failed := errors.New("builder allocation failed")
+	calls := 0
+	ctx := uiexutil.NewContextWithClient(t.Context(), &mock.UiexClient{
+		CreateFlyManagedBuilderFunc: func(context.Context, string, string) (uiex.CreateFlyManagedBuilderResponse, error) {
+			calls++
+
+			return uiex.CreateFlyManagedBuilderResponse{}, failed
+		},
+	})
+	t.Setenv("FLY_REMOTE_BUILDER_HOST", "tcp://builder.invalid:2375")
+	_, _, err := remoteManagedBuilderMachine(ctx, "org")
+	require.ErrorContains(t, err, "FLY_REMOTE_BUILDER_HOST")
+	require.Zero(t, calls)
+
+	t.Setenv("FLY_REMOTE_BUILDER_HOST", "")
+	_, _, err = remoteManagedBuilderMachine(ctx, "org")
+	require.ErrorIs(t, err, failed)
+	require.Equal(t, 1, calls)
+}
+
 func TestSettings404AfterBuilderChanged(t *testing.T) {
+	t.Setenv("FLY_REMOTE_BUILDER_HOST", "")
 	t.Setenv("FLY_REMOTE_BUILDER_HOST_WG", "")
 	t.Setenv("FLY_RCHAB_OVERRIDE_HOST", "tcp://[fd00::1]:2375")
 	ios, _, _, _ := iostreams.Test()
@@ -65,7 +89,7 @@ func TestSettings404AfterBuilderChanged(t *testing.T) {
 
 		return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
 	})
-	for _, scenario := range []string{"another builder", "reused name", "changed during probe", "new Machine", "after HTTPS", "same builder", "failed start", "invalid replacement"} {
+	for _, scenario := range []string{"another builder", "reused name", "changed during probe", "new Machine", "after HTTPS", "same builder", "failed start", "invalid replacement", "host override", "lost delete response"} {
 		t.Run(scenario, func(t *testing.T) {
 			app := flaps.App{Name: "builder", ID: "original", Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}}
 			machine := &fly.Machine{ID: "m", PrivateIP: "fd00::1", State: "started"}
@@ -117,7 +141,21 @@ func TestSettings404AfterBuilderChanged(t *testing.T) {
 				require.ErrorIs(t, err, tunnelErr)
 			}
 
+			var attempts int
 			switch scenario {
+			case "host override":
+				t.Setenv("FLY_REMOTE_BUILDER_HOST", "tcp://builder.invalid:2375")
+			case "lost delete response":
+				t.Setenv("FLY_FLAPS_BASE_URL", "http://builder.invalid")
+				client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: builderTransport(func(req *http.Request) (*http.Response, error) {
+					require.Equal(t, http.MethodDelete, req.Method)
+					require.Equal(t, "/v1/apps/builder", req.URL.Path)
+					attempts++
+
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody, Request: req}, nil
+				})})
+				require.NoError(t, err)
+				api.DeleteAppFunc = client.DeleteApp
 			case "after HTTPS":
 				session.compatibleBuilder.Store(new(dockerBuilderIdentity(&app, machine)))
 				app.Name, app.ID = "other", "other"
@@ -137,10 +175,14 @@ func TestSettings404AfterBuilderChanged(t *testing.T) {
 			}
 			retry := NewResolver(DockerDaemonTypeRemote, nil, "target", ios, false, session)
 			_, err := retry.dockerFactory.newRemoteDockerClient(ctx, api, ios, nil, false, false, &app, machine)
-			if scenario == "same builder" {
+			switch scenario {
+			case "same builder":
 				require.ErrorIs(t, err, deleteErr)
 				require.Equal(t, "builder", deleted)
-			} else {
+			case "lost delete response":
+				require.Error(t, err)
+				require.Equal(t, 1, attempts)
+			default:
 				require.ErrorIs(t, err, errBuilderHTTPSUnsupported)
 				require.Empty(t, deleted)
 			}
