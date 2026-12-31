@@ -1013,16 +1013,12 @@ func TestRecreateBuilderOnHTTPSFailover(t *testing.T) {
 		},
 	})
 
-	// Fail WireGuard after provisioning. HTTPS settings then return a
-	// 404, which would normally trigger a separate automatic recreation.
+	// Fail WireGuard after provisioning, then change the Machine before
+	// the HTTPS retry. It must stop before connecting or replacing again.
 	t.Setenv("FLY_REMOTE_BUILDER_HOST_WG", "")
-	previous := http.DefaultTransport
-	http.DefaultTransport = stalledDepotTransport{}
-	t.Cleanup(func() { http.DefaultTransport = previous })
 	org := flaps.AppOrganizationInfo{Slug: "org", InternalNumericID: 7}
 	target := &flaps.App{Name: cfg.AppName, ID: "target", Organization: org}
 	builder := flaps.App{Name: "old-builder", ID: "old", Organization: org}
-	var machine *fly.Machine
 	var deleted []string
 	var lookups, creates int
 	wgErr := errors.New("WireGuard lookup failed")
@@ -1058,23 +1054,25 @@ func TestRecreateBuilderOnHTTPSFailover(t *testing.T) {
 			return &fly.Volume{ID: "vol"}, nil
 		},
 		LaunchFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
-			machine = &fly.Machine{ID: "machine", PrivateIP: "fd00::1", Config: in.Config, State: "started"}
-			return machine, nil
+			return &fly.Machine{ID: "machine", PrivateIP: "fd00::1", Config: in.Config, State: "started"}, nil
 		},
 		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
 		GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
 			return []fly.Volume{{ID: "vol"}}, nil
 		},
-		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
-			return []*fly.Machine{machine}, nil
+		ListFunc: func(_ context.Context, name, _ string) ([]*fly.Machine, error) {
+			require.Equal(t, builder.Name, name)
+			cfg := &fly.MachineConfig{Mounts: []fly.MachineMount{{Volume: "vol"}}}
+
+			return []*fly.Machine{{ID: "other", Config: cfg, State: "started"}}, nil
 		},
 	}
 	ctx = flapsutil.NewContextWithClient(ctx, client)
 	_, err = prepareDeploymentImage(ctx, target, cfg)
 	require.Equal(t, []string{"old-builder"}, deleted)
 	require.Equal(t, 1, creates)
-	require.ErrorIs(t, err, wgErr)
-	require.ErrorContains(t, err, "builder does not support HTTPS")
+	require.Equal(t, 3, lookups)
+	require.ErrorContains(t, err, "Machine or mount changed")
 
 	// A separate deploy can replace the builder again. If that delete
 	// loses its response, a transport retry could hide the original error.
