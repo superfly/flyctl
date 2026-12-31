@@ -518,10 +518,18 @@ func (md *machineDeployment) setComposeImageRole(ctx context.Context) error {
 	return nil
 }
 
-// Add the marker to the release only, never to a local config or manifest.
+// Prepare the release without changing the config used for Machines or manifests.
 func (md *machineDeployment) releaseDefinition() any {
-	if md.composeProjectImage == nil || md.appConfig == nil {
-		return md.appConfig
+	cfg := md.appConfig
+	if md.restartOnly && cfg != nil && cfg.FilesFromMachines {
+		// Restarts reuse each Machine's files. Don't turn deploy-time overrides
+		// into app-wide declarations when the stored release was unavailable.
+		release := *cfg
+		release.Files = nil
+		cfg = &release
+	}
+	if md.composeProjectImage == nil || cfg == nil {
+		return cfg
 	}
 	type definition appconfig.Config
 	type build struct {
@@ -533,8 +541,8 @@ func (md *machineDeployment) releaseDefinition() any {
 		definition
 		Build build `json:"build"`
 	}{
-		definition: definition(*md.appConfig),
-		Build:      build{md.appConfig.Build, uiex.ReleaseBuild{ComposeProjectImage: md.composeProjectImage}},
+		definition: definition(*cfg),
+		Build:      build{cfg.Build, uiex.ReleaseBuild{ComposeProjectImage: md.composeProjectImage}},
 	}
 }
 

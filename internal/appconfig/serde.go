@@ -31,6 +31,9 @@ const flyConfigHeader = `# fly.%s app configuration file generated for %s on %s
 // used to detect the start of a new object or array in JSON or YAML
 var startObjectOrArray = regexp.MustCompile(`^\s*"?\w+"?:( [[{])?$`)
 
+// startBlockText matches a YAML line whose multi-line value starts on the next line.
+var startBlockText = regexp.MustCompile(`(: |- )\|[-+]?$`)
+
 // LoadConfig loads the app config at the given path.
 func LoadConfig(path string) (cfg *Config, err error) {
 	buf, err := os.ReadFile(path)
@@ -326,12 +329,24 @@ func stringifyYAMLMapKeys(obj any) (any, error) {
 func prettyPrintJSONandYAML(w io.Writer, b []byte) (int64, error) {
 	// pretty print by intelligently adding newlines
 	scanner := bufio.NewScanner(bytes.NewReader(b))
+	scanner.Buffer(nil, len(b)+1)
 	section := true
+	blockIndent := -1
 	total := 0
 	for scanner.Scan() {
 		text := scanner.Text()
 
-		if startObjectOrArray.MatchString(text) {
+		// Lines of a multi-line YAML value must stay as they are.
+		indent := len(text) - len(strings.TrimLeft(text, " "))
+		inBlock := blockIndent >= 0 && (text == "" || indent > blockIndent)
+		if !inBlock {
+			blockIndent = -1
+			if startBlockText.MatchString(text) {
+				blockIndent = indent
+			}
+		}
+
+		if !inBlock && startObjectOrArray.MatchString(text) {
 			if !section {
 				count, err := w.Write([]byte("\n"))
 				if err != nil {
@@ -341,7 +356,8 @@ func prettyPrintJSONandYAML(w io.Writer, b []byte) (int64, error) {
 				section = true
 			}
 		} else {
-			section = false
+			// An empty line at the end of a value is part of it; another would change it.
+			section = inBlock && text == ""
 		}
 
 		count, err := w.Write([]byte(text + "\n"))

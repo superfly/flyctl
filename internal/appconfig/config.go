@@ -110,6 +110,9 @@ type Config struct {
 	// Config reconstruction may see a Launch Machine missing from a later deployment plan.
 	SawLaunchMachine bool `toml:"-" json:"-"`
 
+	// Files reconstructed from Machines may include deploy-time overrides.
+	FilesFromMachines bool `toml:"-" json:"-"`
+
 	// Set when it fails to unmarshal fly.toml into Config
 	v2UnmarshalError error
 
