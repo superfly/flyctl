@@ -3,6 +3,9 @@ package imgsrc
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -141,6 +144,59 @@ func TestBuilderReplacement(t *testing.T) {
 					require.Equal(t, 1, launches)
 				}
 			})
+		})
+	}
+}
+
+func TestBuilderReplacementConfirmsDelete(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "http://builder.invalid")
+	for _, tc := range []struct {
+		name         string
+		deleteStatus int
+	}{
+		{"same name with a new ID", 0},
+		{"builder disappeared", 0},
+		{"changed during delete", http.StatusNotFound},
+		{"lost delete response", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testingContext(t)
+			var lists, deletes int
+			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: builderTransport(func(req *http.Request) (*http.Response, error) {
+				status := http.StatusOK
+				body := `{"apps":[{"name":"builder","id":"old","organization":{"internal_numeric_id":7}}]}`
+				switch req.Method {
+				case http.MethodGet:
+					require.Equal(t, "/v1/apps", req.URL.Path)
+					lists++
+					if lists > 1 && (tc.deleteStatus == 0 || deletes > 0) {
+						body = `{"apps":[{"name":"builder","id":"new","organization":{"internal_numeric_id":7}}]}`
+						if tc.name == "builder disappeared" {
+							body = `{"apps":[]}`
+						}
+					}
+				case http.MethodDelete:
+					require.Equal(t, "/v1/apps/builder", req.URL.Path)
+					require.NotZero(t, tc.deleteStatus, "deleted a changed builder")
+					deletes++
+					status, body = tc.deleteStatus, `{"error":"delete failed"}`
+				default:
+					t.Fatalf("unexpected %s %s", req.Method, req.URL.Path)
+				}
+
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})})
+			require.NoError(t, err)
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7})
+			r := NewBuilderReplacement(&flaps.App{Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}})
+			for range 2 {
+				_, _, err := p.EnsureBuilder(ctx, "iad", r)
+				require.ErrorIs(t, err, ErrBuilderReplacement)
+			}
+			if tc.deleteStatus != 0 {
+				require.Equal(t, 1, deletes)
+			}
 		})
 	}
 }

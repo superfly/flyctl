@@ -212,9 +212,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 		span.AddEvent("recreating builder")
 		if builderApp != nil {
 			replacement.previousAppID = builderApp.ID
-			flapsClient := flapsutil.ClientFromContext(ctx)
-			err := flapsClient.DeleteApp(ctx, builderApp.Name)
-			if err != nil && !isAppNotFound(err) {
+			if err := replacement.deletePrevious(ctx, p, builderApp.Name); err != nil {
 				tracing.RecordError(ctx, span, err, "error deleting existing builder app")
 
 				return nil, nil, err

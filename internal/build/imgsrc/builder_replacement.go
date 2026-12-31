@@ -10,6 +10,7 @@ import (
 	"github.com/azazeal/pause"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
 )
 
 // BuilderSession belongs to one deployment, including a transport or
@@ -68,6 +69,36 @@ func (r *BuilderReplacement) matchesTarget(app *flaps.App) bool {
 // ErrBuilderReplacement marks an unsafe or failed replacement. Switching
 // transports cannot resolve it and could hide the original error.
 var ErrBuilderReplacement = errors.New("remote builder replacement failed")
+
+func (r *BuilderReplacement) deletePrevious(ctx context.Context, p *Provisioner, name string) error {
+	// DeleteApp takes a name. Confirm the org still selects the same app
+	// after claiming the replacement, then send the delete only once.
+	check := func(allowMissing bool) error {
+		current, err := p.GetRemoteBuilderApp(ctx)
+		if err != nil {
+			return fmt.Errorf("checking the current builder: %w", err)
+		}
+		if current == nil && allowMissing {
+			return ctx.Err()
+		}
+		if !r.owns(current) || current.Name != name || current.ID != r.previousAppID {
+			return errors.New("the shared builder changed during replacement, retry the deploy")
+		}
+
+		return ctx.Err()
+	}
+	if err := check(false); err != nil {
+		return err
+	}
+	err := flapsutil.DeleteApp(ctx, name)
+	if isAppNotFound(err) {
+		// Another deploy may have installed a different builder while
+		// the delete was in flight. Don't provision a second one.
+		return check(true)
+	}
+
+	return err
+}
 
 func builderVolume(m *fly.Machine) string {
 	if m.Config == nil || len(m.Config.Mounts) != 1 {
