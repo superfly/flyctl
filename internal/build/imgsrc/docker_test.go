@@ -2,14 +2,17 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -51,24 +54,96 @@ func TestUsesRecreatableBuilder(t *testing.T) {
 }
 
 func TestSettings404AfterBuilderChanged(t *testing.T) {
+	t.Setenv("FLY_REMOTE_BUILDER_HOST_WG", "")
+	t.Setenv("FLY_RCHAB_OVERRIDE_HOST", "tcp://[fd00::1]:2375")
 	ios, _, _, _ := iostreams.Test()
 	ctx := config.NewContext(iostreams.NewContext(t.Context(), ios), &config.Config{Tokens: new(tokens.Tokens)})
 	previous := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = previous })
 	http.DefaultTransport = builderTransport(func(r *http.Request) (*http.Response, error) {
-		require.Equal(t, "https://other.fly.dev/flyio/v1/settings", r.URL.String())
+		require.Equal(t, "/flyio/v1/settings", r.URL.Path)
 
 		return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
 	})
-	api := &mock.FlapsClient{DeleteAppFunc: func(context.Context, string) error {
-		t.Fatal("deleted another deploy's builder")
-		return nil
-	}}
-	session := NewBuilderSession(nil, false)
-	first := NewResolver(DockerDaemonTypeRemote, nil, "target", ios, false, session)
-	first.dockerFactory.session.compatibleBuilder.Store(new("first"))
-	retry := NewResolver(DockerDaemonTypeRemote, nil, "target", ios, false, session)
-	f := retry.dockerFactory
-	_, err := f.newRemoteDockerClient(ctx, api, ios, nil, false, false, &flaps.App{Name: "other"}, nil)
-	require.ErrorIs(t, err, errBuilderHTTPSUnsupported)
+	for _, scenario := range []string{"another builder", "reused name", "changed during probe", "new Machine", "after HTTPS", "same builder", "failed start", "invalid replacement"} {
+		t.Run(scenario, func(t *testing.T) {
+			app := flaps.App{Name: "builder", ID: "original", Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}}
+			machine := &fly.Machine{ID: "m", PrivateIP: "fd00::1", State: "started"}
+			var deleted string
+			tunnelErr := errors.New("tunnel unavailable")
+			deleteErr := errors.New("upgrade attempted")
+			api := &mock.FlapsClient{
+				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+					return []flaps.App{app}, nil
+				},
+				StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+					return nil, tunnelErr
+				},
+				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+					if name == "target" {
+						return nil, tunnelErr
+					}
+					require.Equal(t, app.Name, name)
+					if scenario == "changed during probe" {
+						app.ID = "other"
+					}
+
+					return &app, nil
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					if scenario == "new Machine" {
+						return []*fly.Machine{{ID: "replacement"}}, nil
+					}
+
+					return []*fly.Machine{machine}, nil
+				},
+				DeleteAppFunc: func(_ context.Context, name string) error {
+					deleted = name
+
+					return deleteErr
+				},
+			}
+			ctx := flapsutil.NewContextWithClient(ctx, api)
+			session := NewBuilderSession(nil, false)
+			if scenario == "failed start" {
+				machine.State = "stopped"
+				p := &Provisioner{orgID: 7, session: session}
+				_, _, err := p.EnsureBuilder(ctx, "iad", nil)
+				require.ErrorIs(t, err, tunnelErr)
+				machine.State = "started"
+			} else {
+				first := NewResolver(DockerDaemonTypeRemote, nil, "target", ios, true, session)
+				_, err := first.dockerFactory.newRemoteDockerClient(ctx, api, ios, nil, true, false, &app, machine)
+				require.ErrorIs(t, err, tunnelErr)
+			}
+
+			switch scenario {
+			case "after HTTPS":
+				session.compatibleBuilder.Store(new(dockerBuilderIdentity(&app, machine)))
+				app.Name, app.ID = "other", "other"
+			case "another builder", "failed start":
+				app.Name, app.ID = "other", "other"
+			case "invalid replacement":
+				app.Name, app.ID = "other", "other"
+				machine.Config = &fly.MachineConfig{Services: []fly.MachineService{{InternalPort: buildkitGRPCPort}}}
+				p := &Provisioner{orgID: 7, session: session}
+				_, _, err := p.EnsureBuilder(ctx, "iad", nil)
+				require.ErrorIs(t, err, ShouldReplaceBuilderMachine)
+				require.Empty(t, deleted)
+
+				return
+			case "reused name":
+				app.ID = "other"
+			}
+			retry := NewResolver(DockerDaemonTypeRemote, nil, "target", ios, false, session)
+			_, err := retry.dockerFactory.newRemoteDockerClient(ctx, api, ios, nil, false, false, &app, machine)
+			if scenario == "same builder" {
+				require.ErrorIs(t, err, deleteErr)
+				require.Equal(t, "builder", deleted)
+			} else {
+				require.ErrorIs(t, err, errBuilderHTTPSUnsupported)
+				require.Empty(t, deleted)
+			}
+		})
+	}
 }

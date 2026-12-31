@@ -31,6 +31,7 @@ type Provisioner struct {
 	orgPaidPlan           bool
 	orgRemoteBuilderImage string
 	preserveExisting      bool
+	session               *BuilderSession
 	useVolume             bool
 	buildkitAddr          string
 	buildkitImage         string
@@ -135,6 +136,12 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 				return nil, nil, err
 			}
 		}
+		// A failed check or start can trigger transport failover before
+		// Docker gets a client. Remember this selection even on failure.
+		preserve := p.preserveExisting
+		if p.session != nil && builderApp != nil && !p.session.selectBuilder(dockerBuilderIdentity(builderApp, builderMachine)) {
+			preserve = true
+		}
 		if err == nil {
 			span.AddEvent("builder app already exists and is valid")
 
@@ -166,7 +173,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 		}
 
 		if validateBuilderErr != NoBuilderApp {
-			if p.preserveExisting {
+			if preserve {
 				err := fmt.Errorf("Docker fallback would replace shared builder %s: %w", builderApp.Name, validateBuilderErr)
 				tracing.RecordError(ctx, span, err, "docker fallback can't replace shared builder")
 

@@ -16,9 +16,10 @@ import (
 // missing-app retry. Each resolver still creates its own Docker clients.
 type BuilderSession struct {
 	replacement *BuilderReplacement
-	// Only the first HTTPS builder can be automatically upgraded on a
-	// settings 404. A different builder may belong to another deploy.
-	compatibleBuilder atomic.Pointer[string]
+	// WireGuard selects a builder without checking HTTPS compatibility.
+	// Only the original builder is eligible for an automatic upgrade.
+	firstBuilder      atomic.Pointer[dockerBuilderID]
+	compatibleBuilder atomic.Pointer[dockerBuilderID]
 }
 
 func NewBuilderSession(app *flaps.App, recreate bool) *BuilderSession {

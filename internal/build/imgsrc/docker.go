@@ -123,6 +123,7 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 				_, hostOverride := os.LookupEnv("FLY_RCHAB_OVERRIDE_HOST")
 				f.trialBuilder = provisioner.orgTrial && !hostOverride
 				provisioner.preserveExisting = preserve
+				provisioner.session = session
 				builderMachine, builderApp, err = provisioner.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), replacement)
 				if err != nil {
 					return nil, err
@@ -357,6 +358,44 @@ func logClearLinesAbove(streams *iostreams.IOStreams, count int) {
 	}
 }
 
+type dockerBuilderID struct {
+	name, appID, machineID string
+	orgID                  int32
+}
+
+func dockerBuilderIdentity(app *flaps.App, machine *fly.Machine) dockerBuilderID {
+	id := dockerBuilderID{name: app.Name, appID: app.ID, orgID: app.Organization.InternalNumericID}
+	if machine != nil {
+		id.machineID = machine.ID
+	}
+
+	return id
+}
+
+// selectBuilder reports whether id is the first builder selected by this deploy.
+func (s *BuilderSession) selectBuilder(id dockerBuilderID) bool {
+	return s.firstBuilder.CompareAndSwap(nil, &id) || *s.firstBuilder.Load() == id
+}
+
+// A settings probe can take minutes. Before deleting by name, make sure
+// the original app and Machine are still there, even on the first probe.
+func (s *BuilderSession) canUpgradeBuilder(ctx context.Context, client flapsutil.FlapsClient, id dockerBuilderID) bool {
+	first := s.firstBuilder.Load()
+	if first == nil || *first != id || s.compatibleBuilder.Load() != nil ||
+		id.name == "" || id.appID == "" || id.machineID == "" || id.orgID <= 0 {
+		return false
+	}
+
+	ctx = requestauth.WithOrganizations(ctx, uint64(id.orgID))
+	app, err := client.GetApp(ctx, id.name)
+	if err != nil || app == nil || app.Name != id.name || app.ID != id.appID || app.Organization.InternalNumericID != id.orgID {
+		return false
+	}
+	machine, err := validateBuilderMachines(ctx, client, id.name)
+
+	return err == nil && machine != nil && machine.ID == id.machineID && ctx.Err() == nil
+}
+
 func (d *dockerClientFactory) newRemoteDockerClient(ctx context.Context, flapsClient flapsutil.FlapsClient, streams *iostreams.IOStreams, build *build, connectOverWireguard, preserveExisting bool, builderApp *flaps.App, builderMachine *fly.Machine) (c *remoteClient, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_remote_docker_client", trace.WithAttributes(
 		attribute.Bool("connect_over_wireguard", connectOverWireguard),
@@ -376,7 +415,9 @@ func (d *dockerClientFactory) newRemoteDockerClient(ctx context.Context, flapsCl
 	app := builderApp
 	machine := builderMachine
 
-	if checked := d.session.compatibleBuilder.Load(); !connectOverWireguard && (checked == nil || *checked != app.Name) {
+	id := dockerBuilderIdentity(app, machine)
+	d.session.selectBuilder(id)
+	if checked := d.session.compatibleBuilder.Load(); !connectOverWireguard && (checked == nil || *checked != id) {
 		client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: dockerclient.CheckRedirect}
 		url := fmt.Sprintf("https://%s.fly.dev/flyio/v1/settings", app.Name)
 
@@ -422,9 +463,7 @@ func (d *dockerClientFactory) newRemoteDockerClient(ctx context.Context, flapsCl
 		defer res.Body.Close()
 
 		if res.StatusCode == http.StatusNotFound {
-			// A concurrent deploy may have replaced the builder between
-			// heartbeat and build. Never auto-delete that new builder.
-			if preserveExisting || d.session.compatibleBuilder.Load() != nil {
+			if preserveExisting || !d.session.canUpgradeBuilder(ctx, flapsClient, id) {
 				return nil, fmt.Errorf("shared Docker builder %s: %w", app.Name, errBuilderHTTPSUnsupported)
 			}
 			logClearLinesAbove(streams, 1)
@@ -441,7 +480,7 @@ func (d *dockerClientFactory) newRemoteDockerClient(ctx context.Context, flapsCl
 			_ = appsecrets.DeleteMinvers(ctx, app.Name)
 
 			fmt.Fprintln(streams.Out, streams.ColorScheme().Yellow("🔧 creating fresh remote builder, (this might take a while ...)"))
-			machine, app, err = remoteBuilderMachine(ctx, appName)
+			machine, app, err = remoteBuilderMachine(ctx, appName, d.session)
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to init remote builder machine")
 
@@ -454,7 +493,7 @@ func (d *dockerClientFactory) newRemoteDockerClient(ctx context.Context, flapsCl
 			fmt.Fprintln(streams.Out, streams.ColorScheme().Green("✓ compatible remote builder found"))
 		}
 
-		d.session.compatibleBuilder.Store(new(app.Name))
+		d.session.compatibleBuilder.Store(new(dockerBuilderIdentity(app, machine)))
 	}
 
 	remoteBuilderAppName := app.Name
@@ -1053,7 +1092,7 @@ func EagerlyEnsureRemoteBuilder(ctx context.Context, org *uiex.Organization) {
 	terminal.Debugf("remote builder %s is being prepared", app.Name)
 }
 
-func remoteBuilderMachine(ctx context.Context, appName string) (*fly.Machine, *flaps.App, error) {
+func remoteBuilderMachine(ctx context.Context, appName string, session *BuilderSession) (*fly.Machine, *flaps.App, error) {
 	if v := os.Getenv("FLY_REMOTE_BUILDER_HOST"); v != "" {
 		return nil, nil, nil
 	}
@@ -1069,6 +1108,7 @@ func remoteBuilderMachine(ctx context.Context, appName string) (*fly.Machine, *f
 	}
 
 	provisioner := NewProvisionerUiexOrg(org)
+	provisioner.session = session
 	builderMachine, builderApp, err := provisioner.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), nil)
 
 	return builderMachine, builderApp, err
