@@ -494,6 +494,19 @@ func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testin
 	}
 }
 
+func TestEnsureBuilderMissingCreatedApp(t *testing.T) {
+	client := NewMockFlapsClient(gomock.NewController(t))
+	client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return(nil, nil)
+	client.EXPECT().CreateApp(gomock.Any(), gomock.Any()).Return(nil, nil)
+	ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+	p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7})
+
+	machine, app, err := p.EnsureBuilder(ctx, "iad", nil)
+	require.ErrorIs(t, err, ErrBuilderIdentity)
+	require.Nil(t, machine)
+	require.Nil(t, app)
+}
+
 func TestCreateBuilder(t *testing.T) {
 	synctest.Test(t, testCreateBuilder)
 }

@@ -247,6 +247,10 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 // ErrWaitingForBuilder means a transport retry would repeat the same setup wait.
 var ErrWaitingForBuilder = errors.New("waiting for shared builder")
 
+// ErrBuilderIdentity means creation may have succeeded. A transport retry
+// could provision a second builder before the first one becomes visible.
+var ErrBuilderIdentity = errors.New("cannot confirm the new builder identity")
+
 // createBuilder publishes the app before creating its volume and Machine.
 // An empty listing can't tell us whether the creator has abandoned the app,
 // even after a timeout. Never send this caller down the replacement path.
@@ -521,7 +525,10 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 
 	// Don't provision or delete by name if the create response doesn't
 	// identify the app we requested.
-	identityErr := fmt.Errorf("cannot confirm the new builder identity for %s", builderName)
+	identityErr := fmt.Errorf("%w for %s", ErrBuilderIdentity, builderName)
+	if app == nil {
+		return nil, nil, identityErr
+	}
 	if replacement != nil && (!replacement.owns(app) || app.Name != builderName || app.ID == replacement.previousAppID) {
 		return nil, nil, identityErr
 	}

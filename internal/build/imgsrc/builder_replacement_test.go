@@ -245,6 +245,7 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 		{"wrong mount", []string{"ip", "volume", "launch", "delete vol", "delete app"}},
 		{"changed app", []string{"ip", "volume", "launch"}},
 		{"changed org", []string{"ip", "volume", "launch"}},
+		{"missing app during cleanup", []string{"ip", "volume", "launch"}},
 		{"lookup failed", []string{"ip", "volume", "launch"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,6 +309,9 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 				},
 				GetAppFunc: func(_ context.Context, n string) (*flaps.App, error) {
 					require.Equal(t, name, n)
+					if tc.name == "missing app during cleanup" {
+						return nil, nil
+					}
 					if tc.name == "lookup failed" {
 						return nil, errors.New("lookup failed")
 					}

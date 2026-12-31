@@ -619,7 +619,7 @@ func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assign
 // transport failure after the build. Never start a new build after cancellation.
 func canRetryBuild(ctx context.Context, err error) bool {
 	return ctx.Err() == nil && !errors.Is(err, imgsrc.ErrWaitingForBuilder) &&
-		!errors.Is(err, imgsrc.ErrBuilderReplacement) &&
+		!errors.Is(err, imgsrc.ErrBuilderReplacement) && !errors.Is(err, imgsrc.ErrBuilderIdentity) &&
 		!imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
 }
 
