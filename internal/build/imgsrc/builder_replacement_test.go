@@ -229,3 +229,117 @@ func TestReplacementBuilderValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestReplacementProvisioningIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want []string
+	}{
+		{"missing app", nil},
+		{"wrong app", nil},
+		{"wrong org", nil},
+		{"missing app ID", nil},
+		{"missing volume ID", []string{"ip", "volume", "delete app"}},
+		{"missing Machine ID", []string{"ip", "volume", "launch", "delete vol", "delete app"}},
+		{"missing mount", []string{"ip", "volume", "launch", "delete vol", "delete app"}},
+		{"wrong mount", []string{"ip", "volume", "launch", "delete vol", "delete app"}},
+		{"changed app", []string{"ip", "volume", "launch"}},
+		{"changed org", []string{"ip", "volume", "launch"}},
+		{"lookup failed", []string{"ip", "volume", "launch"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner := flaps.AppOrganizationInfo{InternalNumericID: 7}
+			replacement := NewBuilderReplacement(&flaps.App{Organization: owner})
+			p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7})
+			var calls []string
+			var name string
+			creates := 0
+			ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
+				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) { return nil, nil },
+				CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+					creates++
+					name = req.Name
+					app := &flaps.App{Name: name, ID: "new", Organization: owner}
+					switch tc.name {
+					case "missing app":
+						return nil, nil
+					case "wrong app":
+						app.Name = "other"
+					case "wrong org":
+						app.Organization.InternalNumericID++
+					case "missing app ID":
+						app.ID = ""
+					}
+
+					return app, nil
+				},
+				AssignIPFunc: func(context.Context, string, flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
+					calls = append(calls, "ip")
+
+					return &flaps.AssignIPResponse{}, nil
+				},
+				WaitForAppFunc: func(context.Context, string) error { return nil },
+				CreateVolumeFunc: func(context.Context, string, fly.CreateVolumeRequest) (*fly.Volume, error) {
+					calls = append(calls, "volume")
+					if tc.name == "missing volume ID" {
+						return &fly.Volume{}, nil
+					}
+
+					return &fly.Volume{ID: "vol"}, nil
+				},
+				LaunchFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					calls = append(calls, "launch")
+					m := &fly.Machine{ID: "m", Config: in.Config}
+					switch tc.name {
+					case "missing Machine ID":
+						m.ID = ""
+					case "wrong mount":
+						m.Config.Mounts[0].Volume = "other"
+					default:
+						m.Config = nil
+					}
+
+					return m, nil
+				},
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
+					calls = append(calls, "wait")
+
+					return nil
+				},
+				GetAppFunc: func(_ context.Context, n string) (*flaps.App, error) {
+					require.Equal(t, name, n)
+					if tc.name == "lookup failed" {
+						return nil, errors.New("lookup failed")
+					}
+					a := &flaps.App{Name: name, ID: "new", Organization: owner}
+					if tc.name == "changed org" {
+						a.Organization.InternalNumericID++
+					}
+					if tc.name == "changed app" {
+						a.ID = "other"
+					}
+
+					return a, nil
+				},
+				DeleteVolumeFunc: func(_ context.Context, n, id string) (*fly.Volume, error) {
+					require.Equal(t, name, n)
+					calls = append(calls, "delete "+id)
+
+					return nil, nil
+				},
+				DeleteAppFunc: func(_ context.Context, n string) error {
+					require.Equal(t, name, n)
+					calls = append(calls, "delete app")
+
+					return nil
+				},
+			})
+			for range 2 {
+				_, _, err := p.EnsureBuilder(ctx, "iad", replacement)
+				require.ErrorIs(t, err, ErrBuilderReplacement)
+			}
+			require.Equal(t, 1, creates)
+			require.Equal(t, tc.want, calls)
+		})
+	}
+}

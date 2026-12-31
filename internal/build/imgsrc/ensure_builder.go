@@ -222,7 +222,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	app, machine, err = p.createBuilder(ctx, region, builderName)
+	app, machine, err = p.createBuilder(ctx, region, builderName, replacement)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "error creating builder")
 
@@ -230,9 +230,6 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 	}
 
 	if replacement != nil {
-		if !replacement.owns(app) || app.Name != builderName || machine.ID == "" || builderVolume(machine) == "" {
-			return nil, nil, errors.New("cannot confirm the new builder identity")
-		}
 		replacement.appName, replacement.appID = app.Name, app.ID
 		replacement.machineID, replacement.volumeID = machine.ID, builderVolume(machine)
 	}
@@ -495,7 +492,7 @@ func validateBuilderMachines(ctx context.Context, flapsClient flapsutil.FlapsCli
 	return machines[0], nil
 }
 
-func (p *Provisioner) createBuilder(ctx context.Context, region, builderName string) (app *flaps.App, mach *fly.Machine, retErr error) {
+func (p *Provisioner) createBuilder(ctx context.Context, region, builderName string, replacement *BuilderReplacement) (app *flaps.App, mach *fly.Machine, retErr error) {
 	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	buildkit := p.UseBuildkit()
 
@@ -515,13 +512,36 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 		return nil, nil, retErr
 	}
 
+	// Don't provision or delete by name if the create response doesn't
+	// identify the app we requested.
+	identityErr := fmt.Errorf("cannot confirm the new builder identity for %s", builderName)
+	if replacement != nil && (!replacement.owns(app) || app.Name != builderName || app.ID == replacement.previousAppID) {
+		return nil, nil, identityErr
+	}
+	createdID := app.ID
+	var volumeID string
 	defer func() {
-		if retErr != nil {
-			span.AddEvent("cleaning up new builder app due to error")
-			flapsClient.DeleteApp(ctx, builderName)
-			_ = appsecrets.DeleteMinvers(ctx, builderName)
-			retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
+		if retErr == nil {
+			return
 		}
+		if retErr == identityErr {
+			// A malformed response may mean the builder changed hands.
+			// Confirm ownership before either cleanup call.
+			current, err := flapsClient.GetApp(ctx, builderName)
+			if err != nil || !replacement.owns(current) || current.Name != builderName || current.ID != createdID {
+				span.AddEvent("skipping cleanup of unconfirmed builder")
+
+				return
+			}
+		}
+		if volumeID != "" {
+			span.AddEvent("cleaning up new volume due to error")
+			flapsClient.DeleteVolume(ctx, builderName, volumeID)
+		}
+		span.AddEvent("cleaning up new builder app due to error")
+		flapsClient.DeleteApp(ctx, builderName)
+		_ = appsecrets.DeleteMinvers(ctx, builderName)
+		retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
 	}()
 
 	ipType := flaps.IPAssignmentTypeSharedV4
@@ -618,6 +638,10 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 				Region:              region,
 			})
 			if retErr == nil {
+				if replacement != nil && (volume == nil || volume.ID == "") {
+					return nil, nil, identityErr
+				}
+				volumeID = volume.ID
 				region = volume.Region
 
 				break
@@ -640,13 +664,6 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 				return nil, nil, retErr
 			}
 		}
-
-		defer func() {
-			if retErr != nil {
-				span.AddEvent("cleaning up new volume due to error")
-				flapsClient.DeleteVolume(ctx, builderName, volume.ID)
-			}
-		}()
 
 		if buildkit {
 			config.Mounts = append(config.Mounts, fly.MachineMount{
@@ -694,6 +711,10 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 		tracing.RecordError(ctx, span, retErr, "error launching builder machine")
 
 		return nil, nil, fmt.Errorf("launching builder machine for %s: %w", builderName, retErr)
+	}
+
+	if replacement != nil && (mach == nil || mach.ID == "" || volumeID == "" || builderVolume(mach) != volumeID) {
+		return nil, nil, identityErr
 	}
 
 	retErr = flapsClient.Wait(ctx, builderName, mach.ID, flaps.WithWaitStates("started"), flaps.WithWaitTimeout(180*time.Second)) // 3 minutes for machine start + DNS propagation

@@ -593,7 +593,7 @@ func testCreateBuilder(t *testing.T) {
 	ctx = flyutil.NewContextWithClient(ctx, &apiClient)
 	ctx = flapsutil.NewContextWithClient(ctx, &flapsClient)
 
-	app, machine, err := p.createBuilder(ctx, "ord", "builder")
+	app, machine, err := p.createBuilder(ctx, "ord", "builder", nil)
 	assert.NoError(t, err)
 	assert.Equal(t, "bigmachine", machine.ID)
 	assert.Equal(t, app.Name, "builder")
@@ -630,7 +630,7 @@ func testCreateBuilder(t *testing.T) {
 		if tc.buildkit {
 			provisioner = NewBuildkitProvisioner(&builderOrg, "", DefaultBuildkitImage)
 		}
-		_, _, err := provisioner.createBuilder(ctx, "ord", "builder")
+		_, _, err := provisioner.createBuilder(ctx, "ord", "builder", nil)
 		require.NoError(t, err)
 		want := &fly.MachineGuest{CPUKind: "shared", CPUs: tc.cpus, MemoryMB: tc.memory}
 		assert.Equal(t, want, volumeGuest, tc.name)
@@ -638,7 +638,7 @@ func testCreateBuilder(t *testing.T) {
 	}
 
 	p.buildkitImage = DefaultBuildkitImage
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	require.NoError(t, err)
 	require.Len(t, launched.Services, 1)
 	assert.Equal(t, 1234, launched.Services[0].InternalPort)
@@ -646,11 +646,11 @@ func testCreateBuilder(t *testing.T) {
 	p.buildkitImage = ""
 
 	createAppErr = errors.New("create app failed")
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	assert.Error(t, err)
 
 	createAppErr = &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	require.ErrorIs(t, err, createAppErr)
 	hint := flyerr.GetErrorSuggestion(err)
 	require.Contains(t, hint, `"builder" (remote builder) in organization "bigorg"`)
@@ -658,30 +658,30 @@ func testCreateBuilder(t *testing.T) {
 
 	createAppErr = nil
 	allocateIPAddressShouldFail = true
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	assert.Error(t, err)
 
 	allocateIPAddressShouldFail = false
 	waitForAppErr = errors.New("wait for app failed")
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	require.ErrorIs(t, err, waitForAppErr)
 	require.Empty(t, flyerr.GetErrorSuggestion(err))
 
 	before := deleted
 	waitForAppErr = &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	require.ErrorIs(t, err, waitForAppErr)
 	require.Equal(t, before+1, deleted)
 	require.Contains(t, flyerr.GetErrorSuggestion(err), `"builder" (remote builder)`)
 
 	waitForAppErr = nil
 	createVolumeShouldFail = true
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	assert.NoError(t, err)
 
 	createVolumeAttempts = 0
 	maxCreateVolumeAttempts = 7
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	assert.Error(t, err)
 
 	createVolumeShouldFail = false
@@ -691,7 +691,7 @@ func testCreateBuilder(t *testing.T) {
 		ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("volume not found"),
 	})
 	before = deleted
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	require.NoError(t, err)
 	require.Equal(t, 2, launchAttempts)
 	require.Equal(t, before, deleted)
@@ -700,7 +700,7 @@ func testCreateBuilder(t *testing.T) {
 	// Ensure an ambiguous failure never replays the launch.
 	launchAttempts = 0
 	launchErr = errors.New("connection reset")
-	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
 	require.ErrorIs(t, err, launchErr)
 	require.Equal(t, 1, launchAttempts)
 }
