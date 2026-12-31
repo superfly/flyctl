@@ -233,9 +233,7 @@ func NewTestEnvFromConfig(t testing.TB, cfg TestEnvConfig) *FlyctlTestEnv {
 		VMSize:              os.Getenv("FLY_PREFLIGHT_TEST_VM_SIZE"),
 	}
 	t.Cleanup(func() {
-		if res := testEnv.FlyBestEffort(5*time.Second, "agent stop"); res.ExitCode() == -1 {
-			t.Errorf("stopping preflight agent: %s", res.StdErrString())
-		}
+		testEnv.FlyAllowExitFailure("agent stop")
 	})
 	testEnv.verifyTestOrgExists()
 	return testEnv

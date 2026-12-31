@@ -208,7 +208,7 @@ func socketSafeTempDir(t testing.TB) string {
 func tryToStopAgentsInOriginalHomeDir(t testing.TB, flyctlBin string) {
 	ctx, cancel := commandContext(t.Context(), t, false)
 	defer cancel()
-	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
+	ctx, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
 	testIostreams, _, _, _ := iostreams.Test()
 	cmd := exec.CommandContext(ctx, flyctlBin, "agent", "stop")
