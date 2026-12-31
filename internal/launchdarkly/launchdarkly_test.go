@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
 )
@@ -116,5 +121,61 @@ func TestRefreshFailureKeepsDefaults(t *testing.T) {
 
 	if c.WireGuardTokenModeEnabled() {
 		t.Error("flag on after a failed Refresh")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestNewClientPolling(t *testing.T) {
+	cases := map[string]struct {
+		failFirst bool
+		startup   int32 // fetches before the first 30 second wait
+	}{
+		"waits after a successful fetch": {startup: 1},
+		"retries a failed fetch at once": {failFirst: true, startup: 2},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var fetches atomic.Int32
+
+				prev := http.DefaultClient.Transport
+				http.DefaultClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+					if fetches.Add(1) == 1 && tc.failFirst {
+						return nil, errors.New("connection refused")
+					}
+
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})
+				t.Cleanup(func() { http.DefaultClient.Transport = prev })
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				if _, err := NewClient(ctx, UserInfo{OrganizationID: "17"}); err != nil {
+					t.Fatal(err)
+				}
+
+				synctest.Wait()
+				if got := fetches.Load(); got != tc.startup {
+					t.Errorf("fetches at startup = %d, want %d", got, tc.startup)
+				}
+
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				if got := fetches.Load(); got != tc.startup+1 {
+					t.Errorf("fetches after 30s = %d, want %d", got, tc.startup+1)
+				}
+
+				cancel()
+				time.Sleep(time.Minute)
+				if got := fetches.Load(); got != tc.startup+1 {
+					t.Errorf("fetches after cancellation = %d, want %d", got, tc.startup+1)
+				}
+			})
+		})
 	}
 }
