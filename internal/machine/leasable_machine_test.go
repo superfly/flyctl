@@ -391,35 +391,45 @@ func TestSmokeCheckRestart(t *testing.T) {
 		name     string
 		wantErr  string
 		wantWait time.Duration
+		second   *fly.MachineExitEvent
 	}{
-		{"crash loop", "appears to be crashing", 11 * time.Second},
-		{"recovered", "", 18 * time.Second},
-		{"truncated history", "", 20 * time.Second},
-		{"canceled", "context canceled", 11 * time.Second},
-		{"requested stop", "", 10 * time.Second},
-		{"previous launch", "", 10 * time.Second},
-		{"other version", "", 10 * time.Second},
+		{"crash loop", "appears to be crashing", 11 * time.Second, &fly.MachineExitEvent{ExitCode: 1, Restarting: true}},
+		{"retries exhausted", "appears to be crashing", 11 * time.Second, &fly.MachineExitEvent{ExitCode: 1}},
+		{"first exit truncated", "appears to be crashing", 11 * time.Second, &fly.MachineExitEvent{ExitCode: 1}},
+		{"stop after restart", "", 20 * time.Second, &fly.MachineExitEvent{ExitCode: 1, RequestedStop: true}},
+		{"clean exit after restart", "", 20 * time.Second, &fly.MachineExitEvent{}},
+		{"already recovered", "", 10 * time.Second, nil},
+		{"recovered", "", 18 * time.Second, nil},
+		{"truncated history", "", 20 * time.Second, nil},
+		{"canceled", "context canceled", 11 * time.Second, nil},
+		{"requested stop", "", 10 * time.Second, nil},
+		{"previous launch", "", 10 * time.Second, nil},
+		{"other version", "", 10 * time.Second, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
 				begin := time.Now()
+				launch := begin
+				if tc.name == "already recovered" {
+					launch = launch.Add(-time.Minute)
+				}
 				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
 					if err := ctx.Err(); err != nil {
 						return nil, err
 					}
 					m := target
 					m.Events = []*fly.MachineEvent{
-						{Type: "start", Timestamp: begin.UnixMilli()},
-						{Type: "launch", Timestamp: begin.Add(-time.Second).UnixMilli()},
+						{Type: "start", Timestamp: launch.UnixMilli()},
+						{Type: "launch", Timestamp: launch.Add(-time.Second).UnixMilli()},
 					}
-					elapsed := time.Since(begin)
+					elapsed := time.Since(launch)
 					if elapsed < 5*time.Second {
 						return &m, nil
 					}
 					exit := &fly.MachineExitEvent{ExitCode: 1, Restarting: true, RequestedStop: tc.name == "requested stop"}
 					req := &fly.MachineRequest{RestartCount: 1, ExitEvent: exit}
-					event := &fly.MachineEvent{Type: "exit", Timestamp: begin.Add(5 * time.Second).UnixMilli(), Request: req}
+					event := &fly.MachineEvent{ID: "first", Type: "exit", Timestamp: launch.Add(5 * time.Second).UnixMilli(), Request: req}
 					if tc.name == "previous launch" {
 						req.RestartCount = 2
 						event.Timestamp = begin.Add(-2 * time.Second).UnixMilli()
@@ -435,14 +445,21 @@ func TestSmokeCheckRestart(t *testing.T) {
 						m.State = "starting"
 						return &m, nil
 					}
-					start := &fly.MachineEvent{Type: "start", Timestamp: begin.Add(7 * time.Second).UnixMilli()}
+					start := &fly.MachineEvent{Type: "start", Status: "started", Timestamp: launch.Add(7 * time.Second).UnixMilli()}
 					m.Events = append([]*fly.MachineEvent{start}, m.Events...)
-					if tc.name == "truncated history" {
+					if tc.name == "truncated history" || tc.name == "already recovered" {
 						m.Events = m.Events[:2]
 					}
-					if tc.name == "crash loop" && elapsed >= 11*time.Second {
-						second := &fly.MachineRequest{RestartCount: 2, MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: exit}}
-						m.Events = append([]*fly.MachineEvent{{Type: "exit", Timestamp: time.Now().UnixMilli(), Request: second}}, m.Events...)
+					if tc.second != nil && elapsed >= 11*time.Second {
+						second := &fly.MachineRequest{RestartCount: 1, MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: tc.second}}
+						if tc.second.Restarting {
+							second.RestartCount++
+						}
+						if tc.name == "first exit truncated" {
+							m.Events = m.Events[:1]
+						}
+						m.State = fly.MachineStateStopped
+						m.Events = append([]*fly.MachineEvent{{ID: "second", Type: "exit", Status: "stopped", Timestamp: launch.Add(11 * time.Second).UnixMilli(), Request: second}}, m.Events...)
 					}
 
 					return &m, nil
@@ -464,6 +481,47 @@ func TestSmokeCheckRestart(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A poll can see both crashes at once. A repeated read of the same exit,
+// a previous launch or a requested stop must not count as the first crash.
+func TestSmokeCheckTerminalHistory(t *testing.T) {
+	target := &fly.Machine{ID: "m1", Version: "v1"}
+	first := &fly.MachineEvent{ID: "a", Type: "exit", Timestamp: 10, Request: &fly.MachineRequest{
+		RestartCount: 1, ExitEvent: &fly.MachineExitEvent{ExitCode: 1, Restarting: true},
+	}}
+	last := &fly.MachineEvent{ID: "b", Type: "exit", Timestamp: 30, Request: &fly.MachineRequest{
+		RestartCount: 1, ExitEvent: &fly.MachineExitEvent{ExitCode: 1},
+	}}
+	start := &fly.MachineEvent{Type: "start", Timestamp: 20}
+	current := &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStopped}
+	current.Events = []*fly.MachineEvent{last, start, first}
+	_, err := checkSmokeExit(target, current, nil)
+	assert.ErrorContains(t, err, "appears to be crashing")
+
+	// A deploy retry may already have refreshed the stopped Machine.
+	retried := *current
+	_, err = checkSmokeExit(&retried, current, nil)
+	assert.ErrorContains(t, err, "appears to be crashing")
+	retried.Events = append([]*fly.MachineEvent{{Type: "start", Timestamp: 40}}, current.Events...)
+	_, err = checkSmokeExit(&retried, current, nil)
+	assert.NoError(t, err)
+
+	current.Events = []*fly.MachineEvent{last, start}
+	_, err = checkSmokeExit(target, current, nil)
+	assert.NoError(t, err)
+	current.Events = append(current.Events, &fly.MachineEvent{Type: "launch", Timestamp: 15}, first)
+	_, err = checkSmokeExit(target, current, first)
+	assert.NoError(t, err)
+
+	current.Events = []*fly.MachineEvent{last, start, first}
+	first.Request.ExitEvent.RequestedStop = true
+	_, err = checkSmokeExit(target, current, nil)
+	assert.NoError(t, err)
+	first.Request.ExitEvent.RequestedStop = false
+	last.ID = first.ID
+	_, err = checkSmokeExit(target, current, nil)
+	assert.NoError(t, err)
 }
 
 func TestSmokeCheckLateLookupMiss(t *testing.T) {

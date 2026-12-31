@@ -349,41 +349,108 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 	}
 }
 
+const smokeWindow = 10 * time.Second
+
+func smokeExit(event *fly.MachineEvent) *fly.MachineExitEvent {
+	req := event.Request
+	if req == nil {
+		return nil
+	}
+	if req.ExitEvent == nil && req.MonitorEvent != nil {
+		return req.MonitorEvent.ExitEvent
+	}
+
+	return req.ExitEvent
+}
+
 // checkSmokeExit reports a first unexpected restart so the caller can watch
 // for a repeat. Events are newest first and a launch supersedes older exits.
-func checkSmokeExit(target, machine *fly.Machine) (bool, error) {
+func checkSmokeExit(target, machine *fly.Machine, first *fly.MachineEvent) (*fly.MachineEvent, error) {
 	if machine == nil || slices.Contains(machine.Events, nil) {
-		return false, errors.New("incomplete machine event during smoke checks")
+		return nil, errors.New("incomplete machine event during smoke checks")
 	}
 	version := updateVersion(target)
 	if machine.ID != target.ID || (version != "" && (updateVersion(machine) != version || hasOtherInstance(target, machine))) {
-		return false, nil
+		return nil, nil
 	}
 	i := slices.IndexFunc(machine.Events, func(e *fly.MachineEvent) bool {
 		return e.Type == "exit" || e.Type == "launch"
 	})
 	if i < 0 || machine.Events[i].Type == "launch" {
-		return false, nil
+		return nil, nil
 	}
-	req := machine.Events[i].Request
-	if req == nil {
-		return false, errors.New("incomplete exit event during smoke checks")
-	}
-	exit := req.ExitEvent
-	if exit == nil && req.MonitorEvent != nil {
-		exit = req.MonitorEvent.ExitEvent
-	}
+	event := machine.Events[i]
+	exit := smokeExit(event)
 	if exit == nil {
-		return false, errors.New("incomplete exit event during smoke checks")
+		return nil, errors.New("incomplete exit event during smoke checks")
 	}
-	if exit.RequestedStop || !exit.Restarting || exit.ExitCode == 0 {
-		return false, nil
+	count := event.Request.RestartCount
+	if exit.RequestedStop || exit.ExitCode == 0 || count < 1 {
+		return nil, nil
 	}
-	if req.RestartCount > 1 {
-		return false, flyerr.Expected(errors.New("the app appears to be crashing"))
+	if !exit.Restarting {
+		// The last crash doesn't increment the restart count.
+		if !repeatSmokeExit(target, machine, first) {
+			return nil, nil
+		}
+	} else if count == 1 {
+		if version == "" {
+			return nil, nil
+		}
+
+		return event, nil
 	}
 
-	return req.RestartCount == 1 && version != "", nil
+	return nil, flyerr.Expected(errors.New("the app appears to be crashing"))
+}
+
+// Prefer the exit in this response. If it fell out of the history, use the
+// restart we already observed while polling this version.
+func repeatSmokeExit(target, machine *fly.Machine, first *fly.MachineEvent) bool {
+	latest := machine.Events[0]
+	if evidence := inspectStoppedHealth(target, machine); evidence.exit == nil {
+		// A retried deploy may use an already refreshed Machine. The exit
+		// can be in both reads, but it must still be the latest in both.
+		if evidence.kind != "stale" || target.State != fly.MachineStateStopped || latest.ID == "" {
+			return false
+		}
+		known := target.Events[0]
+		if known.Type != "exit" || known.ID != latest.ID || known.Timestamp != latest.Timestamp {
+			return false
+		}
+	}
+	if latest.Status != "" && latest.Status != fly.MachineStateStopped {
+		return false
+	}
+	if first != nil && latest.Timestamp <= first.Timestamp {
+		return false
+	}
+	for _, event := range machine.Events[1:] {
+		if event.Type == "launch" {
+			return false
+		}
+		if event.Type == "exit" {
+			first = event
+
+			break
+		}
+	}
+	if first == nil || first.Timestamp <= 0 || latest.Timestamp <= first.Timestamp ||
+		(first.ID != "" && latest.ID == first.ID) {
+		return false
+	}
+	exit := smokeExit(first)
+
+	return exit != nil && exit.Restarting && !exit.RequestedStop && exit.ExitCode != 0
+}
+
+// A recovered Machine can still show the old exit after its launch has
+// fallen out of the event history. Keep the original observation window.
+func recoveredSmokeRestart(machine *fly.Machine, restart *fly.MachineEvent) bool {
+	start := machine.GetLatestEventOfType("start")
+
+	return start != nil && start.Status == fly.MachineStateStarted && start.Timestamp > restart.Timestamp &&
+		time.Since(start.Time()) > smokeWindow
 }
 
 func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
@@ -402,9 +469,8 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "wait_for_smoke_checks")
 	defer span.End()
 
-	const window = 10 * time.Second
 	timeout := fmt.Errorf("observing machine smoke checks: %w", context.DeadlineExceeded)
-	waitCtx, cancel := context.WithTimeoutCause(ctx, window, timeout)
+	waitCtx, cancel := context.WithTimeoutCause(ctx, smokeWindow, timeout)
 	defer cancel()
 
 	b := &backoff.Backoff{
@@ -425,7 +491,8 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 			m.State == fly.MachineStateStarted && m.HostStatus == fly.HostStatusOk
 	}
 	deadline, _ := waitCtx.Deadline()
-	observed, finalRead, extended := false, false, false
+	observed, finalRead := false, false
+	var firstRestart *fly.MachineEvent
 	var notFoundErr error
 	for {
 		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
@@ -489,23 +556,23 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 
 		notFoundErr = nil
 		observed = started(machine)
-		restart, err := checkSmokeExit(target, machine)
+		restart, err := checkSmokeExit(target, machine, firstRestart)
 		if err != nil {
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
 			return err
 		}
-		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > window && (version == "" || observed) {
+		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > smokeWindow && (version == "" || observed) {
 			return nil
 		}
-		if restart && !extended {
+		if restart != nil && firstRestart == nil && (!observed || !recoveredSmokeRestart(machine, restart)) {
 			// Shutdown and restart can delay the second exit event beyond
 			// the original deadline. Allow at most one extra window.
 			var stop context.CancelFunc
-			waitCtx, stop = context.WithDeadlineCause(ctx, deadline.Add(window), timeout)
+			waitCtx, stop = context.WithDeadlineCause(ctx, deadline.Add(smokeWindow), timeout)
 			defer stop()
 			deadline, _ = waitCtx.Deadline()
-			extended, finalRead = true, false
+			firstRestart, finalRead = restart, false
 		}
 		if finalRead {
 			// Preserve the observation window without drawing a shorter delay.
