@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"golang.org/x/crypto/ssh"
@@ -75,8 +76,9 @@ func ignore(err error) bool {
 	//
 	// This also covers Ctrl-C and SIGTERM: the cause signal.NotifyContext
 	// cancels with ("interrupt signal received") reports itself as
-	// context.Canceled.
-	return flyerr.IsCancelledError(err)
+	// context.Canceled. A prompt reads Ctrl-C from the terminal itself and
+	// returns InterruptErr instead.
+	return flyerr.IsCancelledError(err) || errors.Is(err, terminal.InterruptErr)
 }
 
 // isAccountLimit reports whether msg, the text of a flaps error, refuses a
