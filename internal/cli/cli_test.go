@@ -297,6 +297,28 @@ func TestSpritesCommandFailurePrintsError(t *testing.T) {
 	assert.Contains(t, stderr, "Error: failed to start command")
 }
 
+// The whole path from a command on a sprite that does not exist to what is
+// printed: the API's 404, with the body sprites-api sends, becomes a plain
+// "not found" naming the organization, and a suggestion.
+func TestSpritesExecOnMissingSprite(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Fly-Request-Id", "missing-sprite-request")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"sprite not found"}`))
+	}))
+	t.Cleanup(api.Close)
+
+	code, _, stderr := runCLI(t, spritesEnv(t, api.URL, "sprite-token"),
+		"sprites", "exec", "--sprite", "ghost", "--no-stdin", "true")
+
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr, "Error: sprite ghost not found in organization of the SPRITE_TOKEN token\n")
+	assert.Contains(t, stderr, "Run 'fly sprites list' to see the sprites SPRITE_TOKEN can reach")
+	assert.NotContains(t, stderr, "failed to start command")
+	assert.NotContains(t, stderr, "bad handshake")
+}
+
 func TestSpritesAliasAndHelp(t *testing.T) {
 	// `fly sprite` is the same group, and its help lists the commands.
 	code, stdout, _ := runCLI(t, []string{"FLY_CONFIG_DIR=" + t.TempDir()}, "sprite", "--help")

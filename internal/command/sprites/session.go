@@ -212,7 +212,7 @@ func withSession(fn runner) command.Runner {
 		s.close(ctx)
 
 		if err == nil || !s.cached || !isUnauthorized(err) {
-			return explainLimit(err)
+			return explainNotFound(ctx, explainLimit(err), s)
 		}
 
 		if err := forgetToken(ctx, s); err != nil {
@@ -224,8 +224,53 @@ func withSession(fn runner) command.Runner {
 		}
 		defer s.close(ctx)
 
-		return explainLimit(fn(ctx, s))
+		return explainNotFound(ctx, explainLimit(fn(ctx, s)), s)
 	}
+}
+
+// explainNotFound names the organization that was searched when a command
+// found no sprite by the name it was given, and how to find the right one.
+func explainNotFound(ctx context.Context, err error, s *session) error {
+	var notFound *spriteNotFoundError
+	if err == nil || !errors.As(err, &notFound) {
+		return err
+	}
+
+	notFound.org = s.orgDisplay()
+
+	// The token decides the organization, and --org is ignored.
+	list := "Run 'fly sprites list' to see the sprites " + tokenEnv + " can reach"
+	use := "'fly sprites use <sprite>'"
+	if s.Org != "" {
+		// list and use go by FLY_ORG even where a .sprite file's
+		// organization won, so name the organization that was searched.
+		list = "Run 'fly sprites list --org " + s.Org + "' to see the sprites in this organization"
+		use = "'fly sprites use --org " + s.Org + " <sprite>'"
+	}
+
+	// The .sprite file names a sprite that is gone. Passing --org would only
+	// conflict with the file, so point at replacing it instead.
+	if spriteNamedByFile(ctx, notFound.name) {
+		return flyerr.WithSuggestion(err, list+", then "+use+" to pick one for this directory.")
+	}
+
+	if s.Org == "" {
+		return flyerr.WithSuggestion(err, list+", or use a token for another organization.")
+	}
+
+	return flyerr.WithSuggestion(err, list+", or pass --org to look in another.")
+}
+
+// spriteNamedByFile reports whether the command took the sprite name from the
+// directory's .sprite file rather than from its arguments.
+func spriteNamedByFile(ctx context.Context, name string) bool {
+	if !spriteFromFile(ctx) {
+		return false
+	}
+
+	sf, _, err := readSpriteFile(state.WorkingDirectory(ctx))
+
+	return err == nil && sf != nil && sf.Sprite == name
 }
 
 // explainLimit adds what the API said about a rate or concurrency limit, and
