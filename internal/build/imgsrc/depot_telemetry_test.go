@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -297,6 +299,51 @@ func TestDepotFinishLiveParent(t *testing.T) {
 	}
 }
 
+func TestDepotWorkerTLSWithoutTempFiles(t *testing.T) {
+	serverPEM, serverKey := depotTestCert(t)
+	serverCert, err := tls.X509KeyPair([]byte(serverPEM), []byte(serverKey))
+	require.NoError(t, err)
+	clientPEM, clientKey := depotTestCertWithSubject(t, "client")
+	clients := x509.NewCertPool()
+	require.True(t, clients.AppendCertsFromPEM([]byte(clientPEM)))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clients,
+	})))
+	control.RegisterControlServer(server, &namedDepotWorker{})
+	go server.Serve(listener)
+	defer server.Stop()
+	conn := activeConnection("tcp://"+listener.Addr().String(), "builder.test", clientPEM, clientKey)
+	conn.GetActive().CaCert.Cert = serverPEM
+	fakeDepotAPI(t, conn)
+
+	for _, name := range []string{"missing", "writable"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if name == "missing" {
+				setTempDir(t, filepath.Join(dir, "missing"))
+			} else {
+				setTempDir(t, dir)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			worker, err := acquireDepotWorker(ctx, "local-build", "local-token")
+			require.NoError(t, err)
+			defer func() { require.NoError(t, worker.release()) }()
+			c, err := worker.buildkitClient(ctx)
+			require.NoError(t, err)
+			_, err = c.ListWorkers(ctx)
+			require.NoError(t, err)
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
+	}
+}
+
 // Let the client timeout cancel the stalled RPC through Done. Forwarding the
 // deadline to gRPC starts a separate server timer that can fire first and
 // trigger another retry before the client context expires.
@@ -306,8 +353,8 @@ func (depotClientOnlyDeadline) Deadline() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// Ensure a retry reuses the SDK client with Release as the sole connection owner, and a
-// completed readiness error survives the later deadline.
+// Readiness retries reuse the worker's client. A completed readiness error
+// must survive a later deadline.
 func TestDepotSDKReadinessRetry(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
@@ -566,7 +613,7 @@ func activeConnection(endpoint, serverName, certPEM, keyPEM string) *cliv1.GetBu
 }
 
 // fakeDepotAPI answers the SDK's acquisition and reporting RPCs from loopback and
-// points the SDK at it. The SDK writes key material to TMPDIR, so keep that per test.
+// points the SDK at it.
 func fakeDepotAPI(t *testing.T, connection *cliv1.GetBuildKitConnectionResponse) {
 	t.Helper()
 	t.Setenv("TMPDIR", t.TempDir())
