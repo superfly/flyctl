@@ -1302,6 +1302,8 @@ func waitForMachineState(ctx context.Context, lm mach.LeasableMachine, possibleS
 
 	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("waiting for deployment machine state: %w", context.DeadlineExceeded))
 	defer cancel()
+	raceCtx, decided := tracing.WithRace(ctx)
+	defer decided()
 
 	var mutex sync.Mutex
 
@@ -1311,7 +1313,7 @@ func waitForMachineState(ctx context.Context, lm mach.LeasableMachine, possibleS
 
 	for _, state := range possibleStates {
 		go func() {
-			err := lm.WaitForState(ctx, state, timeout, waitOpts...)
+			err := lm.WaitForState(raceCtx, state, timeout, waitOpts...)
 			mutex.Lock()
 			defer func() {
 				numCompleted += 1

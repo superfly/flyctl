@@ -182,7 +182,9 @@ func InitTraceProvider(ctx context.Context, appName string) (*sdktrace.TracerPro
 
 func newTracerProvider(exporter sdktrace.SpanExporter, res *resource.Resource) *sdktrace.TracerProvider {
 	return sdktrace.NewTracerProvider(
-		sdktrace.WithSpanProcessor(registryAuthSpanFilter{sdktrace.NewBatchSpanProcessor(exporter)}),
+		sdktrace.WithSpanProcessor(registryAuthSpanFilter{
+			&lostRaceSpanFilter{SpanProcessor: sdktrace.NewBatchSpanProcessor(exporter)},
+		}),
 		sdktrace.WithSpanProcessor(deploySpanProcessor{}),
 		sdktrace.WithResource(res),
 	)

@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -253,6 +254,64 @@ func TestWaitForStartedOrPreservedStoppedUpdateDeclinesNewerLifecycleEvent(t *te
 
 	require.False(t, preservedStopped)
 	require.Error(t, err)
+}
+
+// Ensure waits for the states a Machine didn't reach are canceled as the losers
+// of a race, which keeps their spans from being exported as errors.
+func TestMachineStateWaitsLoseRace(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
+
+	for _, tc := range []struct {
+		name   string
+		losers int
+		wait   func(context.Context, *machineDeployment, machine.LeasableMachine, statuslogger.StatusLine) error
+	}{
+		{"any good state", 2, func(ctx context.Context, _ *machineDeployment, lm machine.LeasableMachine, line statuslogger.StatusLine) error {
+			state, err := waitForMachineState(ctx, lm, []string{"stopped", "started", "suspended"}, time.Minute, line)
+			assert.Equal(t, fly.MachineStateStarted, state)
+
+			return err
+		}},
+		{"started or left stopped", 1, func(ctx context.Context, md *machineDeployment, lm machine.LeasableMachine, _ statuslogger.StatusLine) error {
+			preservedStopped, err := md.waitForStartedOrPreservedStoppedUpdate(ctx, lm, fly.MachineStateStarted, time.Minute, nil)
+			assert.False(t, preservedStopped)
+
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), ios)
+			waiting := make(chan struct{}, tc.losers)
+			causes := make(chan error, tc.losers)
+			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{
+				Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Query().Get("state") == fly.MachineStateStarted {
+						// Answer once the other waits are in flight.
+						for range tc.losers {
+							<-waiting
+						}
+
+						return machineResponse(req, ""), nil
+					}
+					waiting <- struct{}{}
+					<-req.Context().Done()
+					causes <- context.Cause(req.Context())
+
+					return nil, req.Context().Err()
+				}),
+			})
+			require.NoError(t, err)
+			md := &machineDeployment{app: &flaps.App{Name: "app"}, flapsClient: client, strategy: "canary"}
+			lm := machine.NewLeasableMachine(client, ios, "app", &fly.Machine{ID: "machine-id", Version: "new-version"}, false)
+			line := statuslogger.Create(ctx, 1, false).Line(0)
+
+			require.NoError(t, tc.wait(ctx, md, lm, line))
+			for range tc.losers {
+				require.ErrorIs(t, <-causes, tracing.ErrRaceDecided)
+			}
+		})
+	}
 }
 
 // Ensure the recovery path also nests state checks beneath a dedicated readiness operation.
