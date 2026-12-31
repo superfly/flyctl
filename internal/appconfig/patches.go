@@ -370,6 +370,16 @@ func _patchTopLevelChecks(raw any) (map[string]any, error) {
 }
 
 func patchServices(cfg map[string]any) (map[string]any, error) {
+	httpService, _ := cfg["http_service"].(map[string]any)
+	checks, _ := httpService["checks"].([]any)
+	for i, raw := range checks {
+		check, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("http_service.checks[%d] must be a table", i)
+		}
+		patchHTTPServiceCheckDurations(check)
+	}
+
 	if raw, ok := cfg["services"]; ok {
 		services, err := ensureArrayOfMap(raw)
 		if err != nil {
@@ -390,6 +400,29 @@ func patchServices(cfg map[string]any) (map[string]any, error) {
 	}
 
 	return cfg, nil
+}
+
+func patchHTTPServiceCheckDurations(check map[string]any) {
+	for _, key := range []string{"interval", "timeout", "grace_period"} {
+		var n float64
+		switch v := check[key].(type) {
+		case int:
+			n = float64(v)
+		case int64:
+			n = float64(v)
+		case float64:
+			n = v
+		default:
+			continue
+		}
+
+		// Like services.http_checks, these numbers are milliseconds. Older
+		// flyctl read them as nanoseconds, so keep values that already
+		// represent at least one millisecond under that interpretation.
+		if n >= 0 && n < float64(time.Millisecond) {
+			check[key] = _castDuration(n, time.Millisecond)
+		}
+	}
 }
 
 func _patchService(service map[string]any) (map[string]any, error) {
