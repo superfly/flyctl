@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/shlex"
 	"github.com/stretchr/testify/require"
@@ -163,7 +162,7 @@ func TestFromAppAndMachineSetKeepsMachineSettings(t *testing.T) {
 			cfg, err := LoadConfig(path)
 			require.NoError(t, err)
 			require.NoError(t, cfg.MergeFiles(nil))
-			got, err := cfg.ToMachineConfig(cfg.DefaultProcessName(), original)
+			got, err := cfg.ToMachineConfig(cfg.DefaultProcessName(), nil)
 			require.NoError(t, err)
 
 			require.Equal(t, original.Init, got.Init)
@@ -171,8 +170,10 @@ func TestFromAppAndMachineSetKeepsMachineSettings(t *testing.T) {
 			require.Equal(t, original.StopConfig, got.StopConfig)
 			require.Equal(t, original.Files, got.Files)
 			require.Equal(t, original.Mounts, got.Mounts)
-			require.Equal(t, 45*time.Second, got.Services[0].Checks[0].GracePeriod.Duration)
-			require.Equal(t, 2*time.Minute, got.Services[0].Checks[1].GracePeriod.Duration)
+			require.Len(t, got.Services, 1)
+			require.Len(t, got.Services[0].Checks, 2)
+			require.Equal(t, fly.MustParseDuration("45s"), got.Services[0].Checks[0].GracePeriod)
+			require.Equal(t, fly.MustParseDuration("2m"), got.Services[0].Checks[1].GracePeriod)
 		})
 	}
 }
@@ -188,6 +189,8 @@ func TestFilesFromMachine(t *testing.T) {
 		{"secret", &fly.File{GuestPath: "/f", SecretName: new("KEY")}, []File{{GuestPath: "/f", SecretName: "KEY"}}},
 		{"binary", &fly.File{GuestPath: "/f", RawValue: encode("\xff\x00")}, nil},
 		{"empty", &fly.File{GuestPath: "/f", RawValue: encode("")}, nil},
+		{"invalid encoding", &fly.File{GuestPath: "/f", RawValue: new("???")}, nil},
+		{"image config", &fly.File{GuestPath: "/f", ImageConfig: new("app")}, nil},
 		{"mode", &fly.File{GuestPath: "/f", RawValue: encode("x"), Mode: 0o600}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,6 +253,7 @@ func TestRestartFromMachine(t *testing.T) {
 		warning string
 	}{
 		{&fly.MachineRestart{Policy: fly.MachineRestartPolicyAlways}, []Restart{{Policy: RestartPolicyAlways}}, ""},
+		{&fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}, []Restart{{Policy: RestartPolicyNever}}, ""},
 		{&fly.MachineRestart{}, nil, ""},
 		{&fly.MachineRestart{Policy: "spot-price"}, nil, `restart policy "spot-price" that cannot be represented`},
 	} {
@@ -263,6 +267,58 @@ func TestRestartFromMachine(t *testing.T) {
 			} else {
 				require.Contains(t, warning, tc.warning)
 			}
+		})
+	}
+}
+
+func TestFromAppAndMachineSetChoosesMatchingSettings(t *testing.T) {
+	web := func(id string, swap int) *fly.Machine {
+		return &fly.Machine{ID: id, Config: &fly.MachineConfig{
+			Init:     fly.MachineInit{Cmd: []string{"serve"}, SwapSizeMB: &swap},
+			Services: []fly.MachineService{{Protocol: "tcp", InternalPort: 8080}},
+		}}
+	}
+	for _, tc := range []struct {
+		name, warning, detail string
+		cmd                   []string
+		port                  int
+	}{
+		{"different command", "Machine IDs that were not saved to fly.toml", "no CMD override", nil, 8080},
+		{"different services", "Machine IDs with different services", "tcp internal port 9090", []string{"serve"}, 9090},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), ios)
+			// The workers agree on all their settings, while each web Machine
+			// has a different swap size. Exec would override the web command.
+			worker := func(id string) *fly.Machine {
+				m := web(id, 256)
+				m.Config.Init.Cmd = tc.cmd
+				m.Config.Init.Exec = []string{"/worker"}
+				m.Config.Services[0].InternalPort = tc.port
+
+				return m
+			}
+			ms := machine.NewMachineSet(nil, ios, "test", []*fly.Machine{
+				web("web1", 128), web("web2", 256), web("web3", 512), worker("worker1"), worker("worker2"),
+			}, false)
+			saved, warnings, err := FromAppAndMachineSet(ctx, "test", ms)
+			require.NoError(t, err)
+			path := filepath.Join(t.TempDir(), "fly.toml")
+			require.NoError(t, saved.WriteToFile(path))
+			cfg, err := LoadConfig(path)
+			require.NoError(t, err)
+			got, err := cfg.ToMachineConfig(cfg.DefaultProcessName(), nil)
+			require.NoError(t, err)
+			require.Equal(t, []string{"serve"}, got.Init.Cmd)
+			require.Empty(t, got.Init.Exec)
+			require.NotNil(t, got.Init.SwapSizeMB)
+			require.Contains(t, []int{128, 256, 512}, *got.Init.SwapSizeMB)
+			require.Len(t, got.Services, 1)
+			require.Equal(t, 8080, got.Services[0].InternalPort)
+			require.Contains(t, warnings, tc.warning+": worker1, worker2")
+			require.Contains(t, warnings, tc.detail)
+			require.Contains(t, warnings, "/worker")
 		})
 	}
 }
@@ -286,9 +342,41 @@ func TestFromAppAndMachineSetShowsWhatWillChange(t *testing.T) {
 		newMachine("m3", "two", "b = 3\n"),
 	}, false)
 
-	_, warnings, err := FromAppAndMachineSet(ctx, "test", ms)
+	saved, warnings, err := FromAppAndMachineSet(ctx, "test", ms)
 	require.NoError(t, err)
-	for _, want := range []string{"Machine m3", "TOKEN = 'one'", "TOKEN = 'two'", "b = 2", "b = 3"} {
+	require.Equal(t, "b = 2\n", saved.Files[1].RawValue)
+	for _, want := range []string{"Machine m3", "TOKEN = 'one'", "TOKEN = 'two'", "/short"} {
 		require.Contains(t, warnings, want)
+	}
+	for _, hidden := range []string{"a = 1", "b = 2", "b = 3", "raw_value", "/long"} {
+		require.NotContains(t, warnings, hidden)
+	}
+}
+
+func TestFromAppAndMachineSetFileOnlyChanges(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	newMachine := func(id, path, content string) *fly.Machine {
+		return &fly.Machine{ID: id, Config: &fly.MachineConfig{Files: []*fly.File{
+			{GuestPath: "/shared", RawValue: new(base64.StdEncoding.EncodeToString([]byte(content)))},
+			{GuestPath: path, SecretName: new("KEY")},
+		}}}
+	}
+	ms := machine.NewMachineSet(nil, ios, "test", []*fly.Machine{
+		newMachine("m1", "/new", "chosen"), newMachine("m2", "/new", "chosen"),
+		newMachine("m3", "/old", "omitted"), newMachine("m4", "/new", "different"),
+	}, false)
+
+	saved, warnings, err := FromAppAndMachineSet(ctx, "test", ms)
+	require.NoError(t, err)
+	require.Equal(t, "chosen", saved.Files[0].RawValue)
+	require.Equal(t, "KEY", saved.Files[1].SecretName)
+	require.Contains(t, warnings, "Machine m3")
+	require.Contains(t, warnings, "Machine m4")
+	require.Equal(t, 2, strings.Count(warnings, `Change file "/shared"`))
+	require.Contains(t, warnings, `Add file "/new"`)
+	require.Contains(t, warnings, `Remove file "/old"`)
+	for _, hidden := range []string{"chosen", "omitted", "different", "KEY"} {
+		require.NotContains(t, warnings, hidden)
 	}
 }

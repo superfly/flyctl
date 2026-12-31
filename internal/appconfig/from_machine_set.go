@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -22,6 +23,7 @@ import (
 func FromAppAndMachineSet(ctx context.Context, appName string, machines machine.MachineSet) (*Config, string, error) {
 	var (
 		warnings                  []string
+		otherConfigs              []*machineConfigPair
 		io                        = iostreams.FromContext(ctx)
 		colorize                  = io.ColorScheme()
 		tomlCounter               = newFreqCounter[*machineConfigPair]()
@@ -33,14 +35,19 @@ func FromAppAndMachineSet(ctx context.Context, appName string, machines machine.
 	for _, m := range machines.GetMachines() {
 		appConfig, machineWarning := fromAppAndOneMachine(ctx, appName, m, processGroups)
 		warnings = append(warnings, machineWarning)
+		pair := &machineConfigPair{appConfig: appConfig, machine: m}
+		// Keep reporting differences for every Machine, but only choose settings
+		// from Machines that actually run the selected command and services.
+		if !processGroups.matches[m.Machine()] {
+			otherConfigs = append(otherConfigs, pair)
+
+			continue
+		}
 		tomlString, err := appConfig.marshalTOML()
 		if err != nil {
 			warnings = append(warnings, warning("parse error", "error marshalling synthesized app config to fly.toml file for machine %s", m.Machine().ID))
 		} else {
-			tomlCounter.Capture(string(tomlString), &machineConfigPair{
-				appConfig: appConfig,
-				machine:   m,
-			})
+			tomlCounter.Capture(tomlString, pair)
 		}
 	}
 	if len(tomlCounter.items) == 0 {
@@ -48,13 +55,11 @@ func FromAppAndMachineSet(ctx context.Context, appName string, machines machine.
 	}
 	report := tomlCounter.Report()
 	mostCommonConfig := report.mostCommonValues[0].appConfig
-	if len(report.others) > 0 {
-		for _, other := range report.otherValues {
-			otherToml, err := other.appConfig.marshalTOML()
-			if err == nil {
-				warnings = append(warnings, warning("fly.toml", `Machine %s currently has a config that will change with the new fly.toml. This is what will change:
-%s`, other.machine.Machine().ID, prettyDiff(string(otherToml), report.mostCommon, colorize)))
-			}
+	for _, other := range append(otherConfigs, report.otherValues...) {
+		diff := configDiff(*other.appConfig, *mostCommonConfig, colorize)
+		if diff != "" {
+			warnings = append(warnings, warning("fly.toml", `Machine %s currently has a config that will change with the new fly.toml. This is what will change:
+%s`, other.machine.Machine().ID, diff))
 		}
 	}
 	finalWarningMsgs := lo.Filter(warnings, func(w string, _ int) bool {
@@ -63,6 +68,37 @@ func FromAppAndMachineSet(ctx context.Context, appName string, machines machine.
 	mostCommonConfig.SetMachinesPlatform()
 
 	return mostCommonConfig, strings.Join(finalWarningMsgs, "\n"), nil
+}
+
+// File contents belong in the requested config, never in the warnings printed
+// by callers of FromRemoteApp. Strip files from both copies before diffing.
+func configDiff(original, saved Config, colorize *iostreams.ColorScheme) string {
+	byPath := func(f File) string { return f.GuestPath }
+	before, after := lo.KeyBy(original.Files, byPath), lo.KeyBy(saved.Files, byPath)
+	original.Files, saved.Files = nil, nil
+
+	var changes []string
+	oldTOML, oldErr := original.marshalTOML()
+	newTOML, newErr := saved.marshalTOML()
+	if oldErr == nil && newErr == nil && !slices.Equal(oldTOML, newTOML) {
+		changes = append(changes, prettyDiff(string(oldTOML), string(newTOML), colorize))
+	}
+	paths := lo.Union(lo.Keys(before), lo.Keys(after))
+	slices.Sort(paths)
+	for _, path := range paths {
+		oldFile, hadFile := before[path]
+		newFile, hasFile := after[path]
+		switch {
+		case !hadFile:
+			changes = append(changes, fmt.Sprintf("Add file %q", path))
+		case !hasFile:
+			changes = append(changes, fmt.Sprintf("Remove file %q", path))
+		case !cmp.Equal(oldFile, newFile):
+			changes = append(changes, fmt.Sprintf("Change file %q", path))
+		}
+	}
+
+	return strings.Join(changes, "\n")
 }
 
 func prettyDiff(original, new string, colorize *iostreams.ColorScheme) string {
@@ -331,12 +367,15 @@ func processGroupsFromMachineSet(ctx context.Context, ms machine.MachineSet) (*p
 		}
 		var otherCmds strings.Builder
 		for _, cmd := range report.others {
+			if cmd == "" {
+				cmd = "(no CMD override)"
+			}
 			fmt.Fprintf(&otherCmds, "    %s\n", cmd)
 		}
 		warningMsg += warning("processes", `Found these additional commands on some machines. Consider adding process groups to your fly.toml and run machines with those process groups.
 For more info please see: https://docs.fly.io/reference/configuration#the-processes-section
 Machine IDs that were not saved to fly.toml: %s
-Commands they are running:
+CMD overrides on those Machines:
 %s
 `, strings.Join(otherMachineIds, ", "), otherCmds.String())
 		warningMsg += "\n"
@@ -349,6 +388,10 @@ Commands they are running:
 		}
 	}
 	serviceReport := serviceCounter.Report()
+	processGroups.matches = make(map[*fly.Machine]bool, len(serviceReport.mostCommonValues))
+	for _, m := range serviceReport.mostCommonValues {
+		processGroups.matches[m.Machine()] = true
+	}
 	processes := lo.Keys(processGroups.processes)
 	for _, service := range serviceReport.mostCommonValues[0].Machine().Config.Services {
 		processGroups.services = append(processGroups.services, *serviceFromMachineService(ctx, service, processes))
@@ -360,7 +403,13 @@ Commands they are running:
 		}
 		otherServices := make(map[string]struct{})
 		for _, m := range serviceReport.otherValues {
+			if len(m.Machine().Config.Services) == 0 {
+				otherServices["    (no services)\n"] = struct{}{}
+			}
 			for _, s := range m.Machine().Config.Services {
+				if len(s.Ports) == 0 {
+					otherServices[fmt.Sprintf("    %s internal port %d\n", s.Protocol, s.InternalPort)] = struct{}{}
+				}
 				for _, p := range s.Ports {
 					// A port has either Port, or StartPort and EndPort.
 					if p.Port != nil && *p.Port > 0 {
@@ -433,7 +482,8 @@ func (c *freqCounter[T]) Report() *report[T] {
 		rep     = &report[T]{}
 	)
 	for val, item := range c.items {
-		if item.count > highest {
+		// Break ties consistently across repeated saves of the same Machines.
+		if item.count > highest || (item.count == highest && val < rep.mostCommon) {
 			highest = item.count
 			rep.mostCommon = val
 			rep.mostCommonValues = item.originalValues
@@ -457,6 +507,7 @@ type report[T any] struct {
 }
 
 type processGroupInfo struct {
+	matches   map[*fly.Machine]bool
 	processes map[string]string
 	services  []Service
 }
