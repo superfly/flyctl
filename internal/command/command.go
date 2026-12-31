@@ -1004,6 +1004,19 @@ func RequireAppName(ctx context.Context) (context.Context, error) {
 	return requireAppName(ctx, flag.GetApp(ctx))
 }
 
+// RequireAppNameForConfigSave allows --config to name a new output file.
+// Existing paths, including directories and symlinks, still go through the loader.
+func RequireAppNameForConfigSave(ctx context.Context) (context.Context, error) {
+	path := flag.GetAppConfigFilePath(ctx)
+	if _, file := filepath.Split(path); file != "" && file != "." && file != ".." {
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			return selectAppName(ctx, flag.GetApp(ctx))
+		}
+	}
+
+	return RequireAppName(ctx)
+}
+
 // RequireAppNameNoFlag is a Preparer which makes sure the user has selected an
 // application name via the environment or an application
 // config file (fly.toml). It embeds LoadAppConfigIfPresent.
@@ -1018,6 +1031,11 @@ func requireAppName(ctx context.Context, flagApp string) (context.Context, error
 	if err != nil {
 		return nil, err
 	}
+
+	return selectAppName(ctx, flagApp)
+}
+
+func selectAppName(ctx context.Context, flagApp string) (context.Context, error) {
 	name, source := flagApp, "--app"
 	if name == "" {
 		name, source = env.First("FLY_APP"), "FLY_APP"
