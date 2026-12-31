@@ -32,7 +32,7 @@ func (f *FlyctlTestEnv) createPostgres(options string, timeout time.Duration) (s
 		}
 
 		// Never reuse a deleted name while its deletion is propagating.
-		app := f.randomAppName()
+		app := f.RandomAppName()
 		ctx, cancel := context.WithTimeout(f.t.Context(), budget)
 		cfg := FlyCmdConfig{NoAssertSuccessfulExit: true, NoAssertDeadline: true}
 		var watch pgStartup

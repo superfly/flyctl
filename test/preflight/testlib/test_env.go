@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -396,7 +398,8 @@ func (f *FlyctlTestEnv) verifyTestOrgExists() {
 	}
 }
 
-func (f *FlyctlTestEnv) randomAppName() string {
+// RandomAppName returns a candidate name without scheduling a delete.
+func (f *FlyctlTestEnv) RandomAppName() string {
 	prefix := os.Getenv("FLY_PREFLIGHT_TEST_APP_PREFIX")
 	if prefix == "" {
 		prefix = "preflight"
@@ -407,8 +410,14 @@ func (f *FlyctlTestEnv) randomAppName() string {
 
 const cleanupProbeTimeout = 15 * time.Second
 
+// CreateRandomAppName also schedules cleanup. Use RandomAppName for config-only names.
 func (f *FlyctlTestEnv) CreateRandomAppName() string {
-	appName := f.randomAppName()
+	appName := f.RandomAppName()
+	f.cleanupAppIfPresent(appName)
+	return appName
+}
+
+func (f *FlyctlTestEnv) cleanupAppIfPresent(appName string) {
 	f.Cleanup(func() {
 		// Allow the two-minute delete plus setup. Leave time for a
 		// read if the CLI fails without confirming deletion.
@@ -420,7 +429,6 @@ func (f *FlyctlTestEnv) CreateRandomAppName() string {
 			}
 		}
 	})
-	return appName
 }
 
 func (f *FlyctlTestEnv) commandBudget(limit, reserve time.Duration) time.Duration {
@@ -431,6 +439,35 @@ func (f *FlyctlTestEnv) commandBudget(limit, reserve time.Duration) time.Duratio
 	}
 
 	return limit
+}
+
+var launchedApp = regexp.MustCompile(`(?m)^Created app '([a-z0-9][a-z0-9-]*)' in organization '([^'\r\n]+)'\r?$`)
+
+// LaunchApp registers cleanup only after launch confirms creation in the test
+// org. The CLI may choose a different name or fail later during deployment.
+// The caller checks the exit status so negative launch tests can use it too.
+func (f *FlyctlTestEnv) LaunchApp(args string, vals ...any) *FlyctlResult {
+	f.Helper()
+	if f.VMSize != "" {
+		args += " --vm-size " + f.VMSize
+	}
+	res := f.FlyBestEffort(defaultFlyctlCommandTimeout, "launch "+args, vals...)
+	match := launchedApp.FindStringSubmatch(res.StdOutString())
+	if match != nil && match[2] == f.OrgSlug() {
+		f.cleanupAppIfPresent(match[1])
+	} else {
+		// A lost response and a name collision can look alike. Leave
+		// unconfirmed creates to the test org's age-based sweeper.
+		name := "(generated)"
+		if i := slices.Index(res.args, "--name"); i >= 0 && i+1 < len(res.args) {
+			name = res.args[i+1]
+		}
+		f.Logf("launch did not confirm creation for %s in %s, leaving any leftovers to the preflight sweeper", name, f.OrgSlug())
+		if res.ExitCode() == 0 {
+			f.Fatalf("successful launch did not confirm app creation in %s", f.OrgSlug())
+		}
+	}
+	return res
 }
 
 // CleanupApp registers strict cleanup of a known created app.

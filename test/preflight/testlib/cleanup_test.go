@@ -150,3 +150,38 @@ exit 2
 		})
 	}
 }
+
+// Ensure launch cleans up the confirmed app, including a renamed app whose
+// deploy failed, without touching a config-only name or an app in another org.
+func TestLaunchAppCleanup(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "fly")
+	require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+case "$1" in
+launch)
+  case "$3" in
+    invalid) exit 1 ;;
+    lost) echo "create response lost" >&2; exit 1 ;;
+    foreign) echo "Created app 'foreign' in organization 'another-org'"; exit 1 ;;
+    original) echo "Created app 'original-suffix' in organization 'test-org'"; exit 1 ;;
+    *) echo "Created app '$3' in organization 'test-org'" ;;
+  esac ;;
+apps) echo "$*" >> "$LOG" ;;
+*) exit 2 ;;
+esac
+`), 0700))
+	log := filepath.Join(t.TempDir(), "deletes")
+	t.Run("launch", func(t *testing.T) {
+		f := newLocalEnv(t, bin)
+		f.orgSlug = "test-org"
+		f.Setenv("LOG", log)
+		f.WriteFlyToml("app = %q", f.RandomAppName())
+		require.NotZero(t, f.LaunchApp("--name invalid").ExitCode())
+		require.NotZero(t, f.LaunchApp("--name lost").ExitCode())
+		require.NotZero(t, f.LaunchApp("--name foreign").ExitCode())
+		require.NotZero(t, f.LaunchApp("--name original").ExitCode())
+		f.LaunchApp("--name created").AssertSuccessfulExit()
+	})
+	got, err := os.ReadFile(log)
+	require.NoError(t, err)
+	require.Equal(t, "apps destroy --yes created\napps destroy --yes original-suffix\n", string(got))
+}
