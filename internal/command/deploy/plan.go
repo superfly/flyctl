@@ -1261,6 +1261,7 @@ func (md *machineDeployment) destroyMachine(ctx context.Context, machineID strin
 func (md *machineDeployment) clearMachineLease(ctx context.Context, machID, leaseNonce string, owner mach.LeasableMachine) error {
 	// TODO: remove this when the flaps retry work is done
 	attempts := 0
+	missing := 0
 	for {
 		var err error
 		if attempts == 0 && owner != nil {
@@ -1274,6 +1275,15 @@ func (md *machineDeployment) clearMachineLease(ctx context.Context, machID, leas
 		}
 		if err == nil {
 			return nil
+		}
+		// The lease is already gone when we destroyed the Machine, or when an
+		// earlier attempt went through but its reply was lost. A single 404 can
+		// be wrong, so ask twice.
+		if strings.Contains(err.Error(), "lease not found") {
+			missing++
+			if missing == 2 {
+				return nil
+			}
 		}
 		attempts += 1
 		if attempts > 5 {

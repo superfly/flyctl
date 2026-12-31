@@ -1232,6 +1232,45 @@ func TestClearMachineLeaseBoundsEachAttempt(t *testing.T) {
 	})
 }
 
+func TestClearMachineLeaseAcceptsMissingLease(t *testing.T) {
+	notFound := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("lease not found")}
+	unauthorized := &flaps.FlapsError{ResponseStatusCode: http.StatusUnauthorized, OriginalError: errors.New("unauthorized")}
+
+	tests := []struct {
+		name    string
+		replies []error // The last one repeats.
+		calls   int
+		wantErr error
+	}{
+		{name: "already gone", replies: []error{notFound}, calls: 2},
+		{name: "gone after a lost reply", replies: []error{context.DeadlineExceeded, notFound}, calls: 3},
+		{name: "released after a wrong 404", replies: []error{notFound, nil}, calls: 2},
+		{name: "other failures still use every attempt", replies: []error{unauthorized}, calls: 6, wantErr: unauthorized},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				client := &mock.FlapsClient{
+					ReleaseLeaseFunc: func(context.Context, string, string, string) error {
+						reply := tt.replies[min(calls, len(tt.replies)-1)]
+						calls++
+
+						return reply
+					},
+				}
+				ios, _, _, _ := iostreams.Test()
+				md := &machineDeployment{flapsClient: client, app: &flaps.App{Name: "app"}}
+				m := &fly.Machine{ID: "m1", LeaseNonce: "held"}
+				owner := machine.NewLeasableMachine(client, ios, md.app.Name, m, false)
+
+				require.ErrorIs(t, md.clearMachineLease(t.Context(), m.ID, m.LeaseNonce, owner), tt.wantErr)
+				require.Equal(t, tt.calls, calls)
+			})
+		})
+	}
+}
+
 func TestVerifyRollingLeasesKeepsFractionalTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		requested := 2900 * time.Millisecond
