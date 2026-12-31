@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/AlecAivazis/survey/v2/terminal"
 	getsentry "github.com/getsentry/sentry-go"
 	"github.com/hashicorp/go-multierror"
 	"github.com/stretchr/testify/require"
@@ -37,6 +38,10 @@ func TestIgnore(t *testing.T) {
 		want bool
 	}{
 		{"cancelled", fmt.Errorf("deploy: %w", context.Canceled), true},
+		{"ctrl-c at a prompt", terminal.InterruptErr, true},
+		{"wrapped ctrl-c at a prompt", fmt.Errorf("selecting VM: %w", terminal.InterruptErr), true},
+		{"interrupt text from elsewhere is reported", errors.New("interrupt"), false},
+		{"ctrl-c at a prompt joined with a real error", errors.Join(terminal.InterruptErr, errors.New("flaps 500")), false},
 		{"machine limit", fmt.Errorf("could not launch machine: %w", machineLimit), true},
 		{"free plan machine limit", fmt.Errorf("failed to launch VM: %w", planLimit(freePlanLimitMessage)), true},
 		{"free plan performance machines", planLimit("Performance Machines aren't included in the Free plan. Upgrade your organization's plan to use them: https://fly.io/change-plan/acme/pay-as-you-go-plan"), true},
