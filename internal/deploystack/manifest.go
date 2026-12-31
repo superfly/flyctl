@@ -120,11 +120,9 @@ func manifest(a *analysis, ctx scope, name string) *project {
 		// evaluate Ruby expressions or load additional files.
 		skip := 0
 		for raw := range strings.SplitSeq(string(data), "\n") {
-			line := strings.TrimSpace(raw)
-			if strings.HasPrefix(line, "#") {
-				continue
-			}
-			if strings.HasSuffix(line, " do") && (skip > 0 || strings.HasPrefix(line, "group ") && !strings.Contains(line, ":production")) {
+			code, _, _ := strings.Cut(raw, "#")
+			line := strings.TrimSpace(code)
+			if strings.HasSuffix(line, " do") && (skip > 0 || (strings.HasPrefix(line, "group ") || strings.HasPrefix(line, "group(")) && !strings.Contains(line, ":production")) {
 				skip++
 				continue
 			}
@@ -135,7 +133,7 @@ func manifest(a *analysis, ctx scope, name string) *project {
 				continue
 			}
 			if match := gemLine.FindStringSubmatch(line); match != nil {
-				if (strings.Contains(line, "group:") || strings.Contains(line, "groups:")) && !strings.Contains(line, ":production") {
+				if (strings.Contains(line, "group:") || strings.Contains(line, "groups:") || strings.Contains(line, ":group =>") || strings.Contains(line, ":groups =>")) && !strings.Contains(line, ":production") {
 					continue
 				}
 				deps = append(deps, match[1])
@@ -247,6 +245,10 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 				return
 			}
 			selected = value
+		case "--smol":
+			if id != "bun" {
+				rest = append(rest, args[i])
+			}
 		case "--workspaces", "workspace", "-ws":
 			a.partial("dynamic_path")
 			return
@@ -271,7 +273,12 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	}
 
 	if args[0] == "exec" || args[0] == "dlx" {
-		command(a, ctx, args[1:])
+		args = args[1:]
+		if len(args) > 0 && args[0] == "--" {
+			args = args[1:]
+		}
+		command(a, ctx, args)
+
 		return
 	}
 	if args[0] == "run" || args[0] == "run-script" {

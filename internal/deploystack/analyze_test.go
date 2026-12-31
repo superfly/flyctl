@@ -3,7 +3,9 @@ package deploystack
 import (
 	"encoding/json"
 	"io/fs"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -352,7 +354,7 @@ func TestProjectSelection(t *testing.T) {
 // supersedes helpers and image defaults even without a known source language.
 func TestProcessLanguages(t *testing.T) {
 	in := Input{Dockerfile: []byte("ARG BASE=python:3\nFROM $BASE\nCOPY . ."),
-		Context:   fixture(map[string]string{"requirements.txt": "flask", "Gemfile": "group :development, :test do\n gem 'sqlite3'\nend\ngem 'rails'\ngem 'redis', group: :test"}),
+		Context:   fixture(map[string]string{"requirements.txt": "flask", "Gemfile": "group(:development, :test) do # dev gems\n gem 'sqlite3'\nend\ngem 'rails'\ngem 'redis', :group => :test"}),
 		Processes: [][]string{{"python", "worker.py"}, {"bundle", "exec", "puma"}}}
 	s := analyze(t, in)
 	if s.Language != "mixed" || s.Runtime != "unknown" || !slices.Contains(s.Frameworks, "rails") {
@@ -367,10 +369,11 @@ func TestProcessLanguages(t *testing.T) {
 		{"python migrate.py; exec bundle exec puma", "ruby", "ruby"},
 		{"java -jar app.jar", "unknown", "jvm"}, {"dotnet app.dll", "unknown", "dotnet"},
 		{"deno run --allow-net main.ts", "typescript", "deno"}, {"bun run app.ts", "typescript", "bun"},
+		{"bun --smol run index.ts", "typescript", "bun"}, {"tini -g -- uv run --no-dev uvicorn main:app", "python", "python"},
 	} {
 		in.Processes = [][]string{{"sh", "-c", tc.cmd}}
 		s = analyze(t, in)
-		if s.Language != tc.lang || s.Runtime != tc.runtime || s.Major != 0 {
+		if s.Language != tc.lang || s.Runtime != tc.runtime || s.Major != map[string]uint8{"python": 3}[tc.runtime] {
 			t.Errorf("%s: %+v", tc.cmd, s)
 		}
 	}
@@ -399,5 +402,87 @@ func TestSpellingAliases(t *testing.T) {
 	analyze(t, Input{Dockerfile: []byte("FROM alpine\nCOPY --exclude=public . .\nRUN sh Private/run; sh Public/run; sh Cafe\u0301/run"), Context: files, Excludes: []string{"private", "Café"}})
 	if len(files.opened) != 0 {
 		t.Fatalf("opened %v", files.opened)
+	}
+}
+
+// Ensure a copied tree keeps its directory identity after the builder
+// changes its working directory. The runtime wrapper must resolve via PATH.
+func TestCopiedTreeEntrypoint(t *testing.T) {
+	s := analyze(t, Input{Dockerfile: []byte(`ARG BASE="node:22"
+FROM $BASE AS source
+COPY . /app
+WORKDIR /app/web
+FROM $BASE
+WORKDIR /srv
+COPY --from=source /app .
+COPY launch.sh /usr/local/bin
+ENTRYPOINT ["launch.sh"]
+CMD ["npm","start"]`), Context: fixture(map[string]string{
+		"launch.sh":    "#!/bin/sh\nnpx -y prisma migrate deploy\nexec \"$@\"",
+		"package.json": `{"scripts":{"start":"node server.ts"}}`,
+	})})
+	if s.Language != "typescript" || s.Major != 22 || !slices.Contains(s.Flags, "shell_wrapper") {
+		t.Fatalf("entrypoint: %+v", s)
+	}
+	checkTools(t, s, tool{"prisma", "startup", "migrate", false})
+}
+
+// Ensure project selection and relative inheritance take precedence over
+// the root TypeScript configuration, without discarding a shared runtime.
+func TestProjectOutput(t *testing.T) {
+	in := Input{Dockerfile: []byte(`FROM node:22
+WORKDIR /srv
+COPY . .
+SHELL ["/bin/bash","-ceuo","pipefail"]
+RUN npm exec -- tsc -p web/tsconfig.build.json`), Context: fixture(map[string]string{
+		"tsconfig.json":           `{"compilerOptions":{"noEmit":true}}`,
+		"web/tsconfig.build.json": `{"extends":"../config/base","compilerOptions":{"noEmit":false}}`,
+		"config/base.json":        `{"compilerOptions":{"outDir":"../dist","noEmit":true}}`,
+	}), Processes: [][]string{{"node", "dist/main.js"}}}
+	if s := analyze(t, in); s.Language != "typescript" {
+		t.Fatalf("project output: %+v", s)
+	}
+	in.Processes = append(in.Processes, []string{"node", "other.js"})
+	if s := analyze(t, in); s.Language != "mixed" || s.Runtime != "node" || s.Major != 22 {
+		t.Fatalf("shared runtime: %+v", s)
+	}
+}
+
+// Ensure a long list of build-time path probes cannot exhaust the startup
+// reserve, and returning to the previous directory finds the Go artifact.
+func TestProbeReserve(t *testing.T) {
+	var dockerfile strings.Builder
+	dockerfile.WriteString("FROM golang AS build\nWORKDIR /app\n")
+	for i := 0; i < 60; i++ {
+		dockerfile.WriteString("COPY packages/" + strconv.Itoa(i) + "/package.json ./\n")
+	}
+	dockerfile.WriteString(`RUN cd web && npm ci && cd - && go build -o app
+FROM debian
+COPY --from=build /app/app /usr/local/bin
+COPY start.sh /start.sh
+CMD ["/start.sh"]`)
+	s := analyze(t, Input{Dockerfile: []byte(dockerfile.String()), Context: fixture(map[string]string{"start.sh": "#!/bin/sh\nexec app"})})
+	if s.Language != "go" || !slices.Contains(s.Reasons, "limit") || !slices.Contains(s.Flags, "shell_wrapper") {
+		t.Fatalf("startup reserve: %+v", s)
+	}
+}
+
+// Ensure a negated ignore pattern cannot re-include a differently cased
+// on-disk file even if this host resolves both names to the same inode.
+func TestIgnoredAliasOnHost(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("public", []byte("curl SENTINEL"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := analyze(t, Input{Dockerfile: []byte("FROM alpine\nCOPY . .\nRUN sh Public"), Context: root.FS(), Excludes: []string{"*", "!Public"}})
+	if slices.Contains(s.Evidence, "script") {
+		t.Fatal("opened an excluded file")
+	}
+	if _, err := root.Stat("Public"); err == nil && !slices.Contains(s.Reasons, "ignored_file") {
+		t.Fatalf("alias not identified: %+v", s)
 	}
 }

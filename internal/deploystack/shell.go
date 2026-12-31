@@ -14,6 +14,7 @@ type scope struct {
 	root        *layer
 	output      *image
 	phase, dir  string
+	previous    string
 	conditional bool
 	depth       int
 	chain       []string
@@ -168,8 +169,13 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 			return true
 		case "cd":
 			ctx.dir = ""
+			ctx.previous = branch.dir
 			if len(argv) == 2 {
-				ctx.dir = absolute(branch.dir, argv[1])
+				if argv[1] == "-" {
+					ctx.dir = branch.previous
+				} else {
+					ctx.dir = absolute(branch.dir, argv[1])
+				}
 			}
 			if ctx.dir == "" {
 				s.a.partial("dynamic_path")
@@ -190,10 +196,10 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 	case *syntax.BinaryCmd:
 		if c.Op == syntax.AndStmt || c.Op == syntax.OrStmt {
 			s.stmt(ctx, c.X)
-			branch.dir = ctx.dir
+			branch.dir, branch.previous = ctx.dir, ctx.previous
 			s.stmt(&branch, c.Y)
 			if c.Op == syntax.AndStmt {
-				ctx.dir = branch.dir
+				ctx.dir, ctx.previous = branch.dir, branch.previous
 			}
 		} else {
 			left, right := *ctx, *ctx

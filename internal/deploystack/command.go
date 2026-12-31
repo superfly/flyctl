@@ -92,6 +92,8 @@ func baseImage(a *analysis, ref string) {
 	}
 }
 
+var executableDirs = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
+
 func command(a *analysis, ctx scope, argv []string) {
 	if len(argv) == 0 || !a.step() {
 		return
@@ -109,7 +111,7 @@ func command(a *analysis, ctx scope, argv []string) {
 			a.observe(tool{"tini", ctx.phase, "invoke", ctx.conditional})
 		}
 		argv = argv[1:]
-		for len(argv) > 0 && (argv[0] == "--" || name == "env" && strings.Contains(argv[0], "=")) {
+		for len(argv) > 0 && (argv[0] == "--" || name == "env" && strings.Contains(argv[0], "=") || name == "tini" && slices.Contains([]string{"-g", "-s", "-v"}, argv[0])) {
 			argv = argv[1:]
 		}
 	}
@@ -117,7 +119,7 @@ func command(a *analysis, ctx scope, argv []string) {
 		return
 	}
 	exe, args := argv[0], argv[1:]
-	if !literal(exe) || exe == "eval" {
+	if !literal(exe) || exe == "eval" || strings.HasPrefix(exe, "-") {
 		a.partial("dynamic_command")
 		return
 	}
@@ -145,7 +147,6 @@ func command(a *analysis, ctx scope, argv []string) {
 			if strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+") {
 				if !strings.HasPrefix(arg, "--") && (strings.HasSuffix(arg, "o") || strings.HasSuffix(arg, "O")) || arg == "--rcfile" || arg == "--init-file" {
 					i++
-					continue
 				}
 				if strings.HasPrefix(arg, "--") || !strings.Contains(arg, "c") {
 					continue
@@ -180,7 +181,7 @@ func command(a *analysis, ctx scope, argv []string) {
 			if name != "npx" && name != "corepack" && args[0] != "pip" {
 				args = args[1:]
 			}
-			if len(args) > 0 && args[0] == "--yes" {
+			for len(args) > 0 && (args[0] == "--" || name == "npx" && (args[0] == "-y" || args[0] == "--yes") || name == "uv" && slices.Contains([]string{"--no-dev", "--frozen", "--locked", "--no-sync"}, args[0])) {
 				args = args[1:]
 			}
 			command(a, ctx, args)
@@ -214,10 +215,11 @@ func command(a *analysis, ctx scope, argv []string) {
 		if strings.Contains(exe, "/") {
 			_, compiled = a.files.resolve(ctx.root, absolute(ctx.dir, exe))
 		} else if id == "" {
-			for _, dir := range []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"} {
+			for _, dir := range executableDirs {
 				src, kind := a.files.resolve(ctx.root, path.Join(dir, exe))
 				if src != "" || kind != "" {
 					compiled = kind
+					exe = path.Join(dir, exe)
 					break
 				}
 			}
@@ -228,7 +230,7 @@ func command(a *analysis, ctx scope, argv []string) {
 			return
 		}
 	}
-	if id == "" && (strings.Contains(exe, "/") || strings.HasSuffix(exe, ".sh")) {
+	if id == "" && (strings.Contains(exe, "/") || ctx.phase != "startup" && strings.HasSuffix(exe, ".sh")) {
 		follow(a, ctx, exe, args, false)
 	}
 }
@@ -298,6 +300,59 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	return true
 }
 
+type compilerOptions struct {
+	OutDir string
+	NoEmit *bool
+}
+
+// Only follow literal relative extends files, keeping each inherited
+// output directory relative to the configuration that declared it.
+func tsOptions(a *analysis, ctx scope, name string, depth int) (compilerOptions, bool) {
+	var cfg struct {
+		Extends         string
+		CompilerOptions compilerOptions
+	}
+	if depth > 2 {
+		a.partial("limit")
+		return compilerOptions{}, false
+	}
+	b := a.files.read(ctx.root, name, true)
+	if b == nil || !a.consume(len(b)) {
+		return compilerOptions{}, false
+	}
+	standard, err := hujson.Standardize(b)
+	if err != nil || json.Unmarshal(standard, &cfg) != nil {
+		a.partial("parse_error")
+		return compilerOptions{}, false
+	}
+	opts := cfg.CompilerOptions
+	dir := path.Dir(name)
+	if opts.OutDir != "" {
+		opts.OutDir = absolute(dir, opts.OutDir)
+	}
+	if cfg.Extends != "" {
+		if !strings.HasPrefix(cfg.Extends, "./") && !strings.HasPrefix(cfg.Extends, "../") {
+			a.partial("external_input")
+			return compilerOptions{}, false
+		}
+		if !strings.HasSuffix(cfg.Extends, ".json") {
+			cfg.Extends += ".json"
+		}
+		parent, ok := tsOptions(a, ctx, absolute(dir, cfg.Extends), depth+1)
+		if !ok {
+			return compilerOptions{}, false
+		}
+		if opts.NoEmit == nil {
+			opts.NoEmit = parent.NoEmit
+		}
+		if opts.OutDir == "" {
+			opts.OutDir = parent.OutDir
+		}
+	}
+
+	return opts, true
+}
+
 func compile(a *analysis, ctx scope, name string, args []string) {
 	var file, lang string
 	switch name {
@@ -337,25 +392,25 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 		if slices.Contains(args, "--noEmit") {
 			return
 		}
-		config := a.files.read(ctx.root, absolute(ctx.dir, "tsconfig.json"), false)
-		if config == nil || !a.consume(len(config)) {
-			return
-		}
-		var ts struct {
-			CompilerOptions struct {
-				OutDir string
-				NoEmit bool
+		project := "tsconfig.json"
+		for i, v := range args {
+			if (v == "-p" || v == "--project") && i+1 < len(args) {
+				project = args[i+1]
+				break
+			}
+			if strings.HasPrefix(v, "--project=") {
+				project = strings.TrimPrefix(v, "--project=")
+				break
 			}
 		}
-		standard, err := hujson.Standardize(config)
-		if err != nil || json.Unmarshal(standard, &ts) != nil {
-			a.partial("parse_error")
+		if !strings.HasSuffix(project, ".json") {
+			project = path.Join(project, "tsconfig.json")
+		}
+		ts, ok := tsOptions(a, ctx, absolute(ctx.dir, project), 0)
+		if !ok || ts.NoEmit != nil && *ts.NoEmit {
 			return
 		}
-		if ts.CompilerOptions.NoEmit {
-			return
-		}
-		lang, file = "typescript", ts.CompilerOptions.OutDir
+		lang, file = "typescript", ts.OutDir
 		if name == "nest" && file == "" {
 			file = "dist"
 		}

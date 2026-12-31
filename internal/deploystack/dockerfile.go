@@ -60,7 +60,11 @@ func dockerfile(a *analysis, in Input) {
 				continue
 			}
 			if kv.Value != nil && len(*kv.Value) < 256 {
-				defaults[kv.Key] = *kv.Value
+				value := *kv.Value
+				if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+					value = value[1 : len(value)-1]
+				}
+				defaults[kv.Key] = value
 			}
 		}
 	}
@@ -128,7 +132,11 @@ func dockerfile(a *analysis, in Input) {
 			// Each process has equal weight even if one has a stronger manifest.
 			switch {
 			case combined.strength >= 2 && a.strength >= 2 && combined.Language != a.Language:
-				combined = prediction{Language: "mixed", Runtime: "unknown", Confidence: "low", strength: 3}
+				combined.Language, combined.Confidence, combined.strength = "mixed", "low", 3
+				if combined.Runtime != a.Runtime {
+					combined.Runtime = "unknown"
+					combined.Major = 0
+				}
 			case combined.strength >= 2 && a.strength >= 2 && combined.Runtime != a.Runtime:
 				combined.Runtime = "unknown"
 				combined.Major = 0
@@ -241,6 +249,10 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 		img.root = &layer{prev: img.root, dst: dst, external: true}
 		return
 	}
+	if pm != nil && pm.exact.Exclusions() && !g.a.files.checkAliases {
+		clear(g.a.files.stats)
+		g.a.files.checkAliases = true
+	}
 	var from *image
 	if c.From != "" {
 		from = g.previous(c.From, index)
@@ -270,7 +282,7 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 				l.from = from.root
 			}
 		}
-		if l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir) {
+		if l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir || (img.base != "scratch" && slices.Contains(executableDirs, dst))) {
 			dir := strings.HasSuffix(src, "/")
 			if from != nil {
 				dir = dir || from.dir == l.src || g.a.files.directory(from.root, l.src)

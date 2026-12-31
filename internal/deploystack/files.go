@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
 	"path"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/moby/patternmatcher"
@@ -34,6 +36,7 @@ type files struct {
 	root          fs.ReadLinkFS
 	ignore        *exclusions
 	startup       bool
+	checkAliases  bool
 	stats         map[string]fs.FileInfo
 	cache         map[string][]byte
 	probes, count int
@@ -79,7 +82,7 @@ func absolute(dir, name string) string {
 // Check the original pattern list and a conservative folded spelling.
 // A host filesystem can resolve aliases the builder never received.
 type exclusions struct {
-	exact, folded *patternmatcher.PatternMatcher
+	exact, folded, denied *patternmatcher.PatternMatcher
 }
 
 func foldPath(name string) string {
@@ -103,7 +106,18 @@ func newExclusions(patterns []string) (*exclusions, error) {
 		return nil, err
 	}
 
-	return &exclusions{exact, folded}, nil
+	result := &exclusions{exact: exact, folded: folded}
+	if exact.Exclusions() {
+		var deny []string
+		for _, p := range normalized {
+			if !strings.HasPrefix(strings.TrimSpace(p), "!") {
+				deny = append(deny, p)
+			}
+		}
+		result.denied, err = patternmatcher.New(deny)
+	}
+
+	return result, err
 }
 
 func excluded(pm *exclusions, name string) bool {
@@ -123,6 +137,9 @@ func excluded(pm *exclusions, name string) bool {
 func (f *files) directory(l *layer, name string) bool {
 	for p := l; p != nil && f.a.step(); p = p.prev {
 		if strings.HasPrefix(p.dst, name+"/") {
+			return true
+		}
+		if p.dst == name && p.src == "." && !p.external {
 			return true
 		}
 		if p.dst == name && p.compiled != "" {
@@ -238,18 +255,28 @@ func (f *files) info(name string) fs.FileInfo {
 	// os.Root confines traversal. Check every component too, so even
 	// an in-tree symlink cannot redirect a read into an ignored file.
 	parts := strings.Split(name, "/")
-	f.probes += len(parts)
-	if f.probes > 128 {
+	checkAliases := f.checkAliases
+	if f.ignore != nil && f.ignore.denied != nil {
+		denied, err := f.ignore.denied.MatchesOrParentMatches(foldPath(name))
+		checkAliases = checkAliases || denied || err != nil
+	}
+	cost := len(parts)
+	if checkAliases {
+		cost *= 2
+	}
+	// Reserve path probes as well as reads for startup analysis.
+	if f.probes+cost > 128 || !f.startup && f.probes+cost > 96 {
 		f.a.partial("limit")
 		return nil
 	}
+	f.probes += cost
 	f.stats[name] = nil
 	for i := range parts {
 		info, err := f.root.Lstat(strings.Join(parts[:i+1], "/"))
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
-		if err != nil || info.Mode()&fs.ModeSymlink != 0 {
+		if err != nil || info.Mode()&fs.ModeSymlink != 0 || checkAliases && f.ambiguous(parts[:i+1], info) {
 			f.a.partial("ignored_file")
 			return nil
 		}
@@ -266,6 +293,29 @@ func (f *files) info(name string) fs.FileInfo {
 	}
 
 	return nil
+}
+
+// A negative pattern like !Public can re-include a spelling that the
+// builder never received. If the host accepts an alternate case for this
+// component, decline the read instead of widening the exception. Lstat
+// only examines metadata and never follows the final component.
+func (f *files) ambiguous(parts []string, info fs.FileInfo) bool {
+	component := parts[len(parts)-1]
+	for i, r := range component {
+		other := unicode.SimpleFold(r)
+		if other == r {
+			continue
+		}
+		alt := component[:i] + string(other) + component[i+utf8.RuneLen(r):]
+		probe, err := f.root.Lstat(path.Join(strings.Join(parts[:len(parts)-1], "/"), alt))
+		if errors.Is(err, fs.ErrNotExist) {
+			return false
+		}
+
+		return err != nil || os.SameFile(info, probe)
+	}
+
+	return false
 }
 
 func (f *files) open(name string) []byte {
