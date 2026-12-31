@@ -19,7 +19,8 @@ import (
 
 // resourceFlags are the flags that set a sprite's resources and idle policy.
 // create adds the settings fixed at creation; update adds --auto-idle, which
-// only matters when an earlier --no-auto-idle needs undoing.
+// only matters when an earlier --no-auto-idle or --warm-when-idle needs
+// undoing.
 func resourceFlags(create bool) []flag.Flag {
 	flags := []flag.Flag{
 		flag.Int{
@@ -41,6 +42,10 @@ func resourceFlags(create bool) []flag.Flag {
 		flag.Bool{
 			Name:        "no-auto-idle",
 			Description: "Keep the sprite running when idle, until it is stopped",
+		},
+		flag.Bool{
+			Name:        "warm-when-idle",
+			Description: "Warm-stop the sprite when idle instead of suspending it: its processes stop and it stays loaded, so it wakes in about a second",
 		},
 	}
 
@@ -102,15 +107,21 @@ func resourceConfig(ctx context.Context) (map[string]any, error) {
 		config["idle_timeout_ms"] = d.Milliseconds()
 	}
 
-	autoIdle, noAutoIdle := flag.GetBool(ctx, "auto-idle"), flag.GetBool(ctx, "no-auto-idle")
+	// Each idle flag sets auto_idle to its own value: true suspends the
+	// sprite when idle, as the API does by default.
+	var idleFlags []string
+	for _, f := range []struct {
+		name  string
+		value any
+	}{{"auto-idle", true}, {"no-auto-idle", false}, {"warm-when-idle", "warm"}} {
+		if flag.GetBool(ctx, f.name) {
+			idleFlags = append(idleFlags, "--"+f.name)
+			config["auto_idle"] = f.value
+		}
+	}
 
-	switch {
-	case autoIdle && noAutoIdle:
-		return nil, errors.New("--auto-idle and --no-auto-idle cannot be combined")
-	case autoIdle:
-		config["auto_idle"] = true
-	case noAutoIdle:
-		config["auto_idle"] = false
+	if len(idleFlags) > 1 {
+		return nil, fmt.Errorf("%s cannot be combined", strings.Join(idleFlags, " and "))
 	}
 
 	if flag.GetBool(ctx, "ephemeral-disk") {

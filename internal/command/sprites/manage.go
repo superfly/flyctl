@@ -887,7 +887,7 @@ func newConfigUpdate() *cobra.Command {
 		short = "Update a sprite's configuration"
 
 		long = `Update a sprite's URL authentication, private access setting, labels,
-access policy, resources or idle policy.
+access policy, resources, idle policy or init.
 
 --url-auth is "public" (no authentication) or "sprite" (private; organization
 admins by default, or all organization members with --private-access org_users).
@@ -897,9 +897,16 @@ URL; the "http" service's URL is the sprite's, set with --url-auth.
 
 --required-label replaces the labels a token must allow to reach the sprite.
 
---idle-timeout and --auto-idle/--no-auto-idle apply at once, to a running
-sprite too. CPU, memory and a larger disk take effect at the sprite's next
-cold start. The disk cannot shrink.
+--idle-timeout, --auto-idle, --no-auto-idle and --warm-when-idle apply at
+once, to a running sprite too. An idle sprite is suspended by default, so its
+next start carries on where it left off; --warm-when-idle warm-stops it
+instead, and --auto-idle goes back to the default. CPU, memory and a larger
+disk take effect at the sprite's next cold start. The disk cannot shrink.
+
+--init sets what runs as the sprite's init: "auto", "systemd" or "none". It
+takes effect at the sprite's next cold start; a running or warm sprite keeps
+the init it started with until then. 'fly sprites stop --cold' followed by
+'fly sprites start' applies it now.
 `
 	)
 
@@ -910,6 +917,8 @@ cold start. The disk cannot shrink.
   fly sprites config update my-sprite --label env:prod --label team:web
   fly sprites config update --clear-labels
   fly sprites config update my-sprite --max-ram-gb 16 --idle-timeout 30m
+  fly sprites config update my-sprite --warm-when-idle
+  fly sprites config update my-sprite --init none
   fly sprites config update my-sprite --public-service docs --private-service admin
   fly sprites config update my-sprite --required-label team:web`
 
@@ -943,6 +952,10 @@ cold start. The disk cannot shrink.
 	)
 	flag.Add(cmd, resourceFlags(false)...)
 	flag.Add(cmd, accessFlags()...)
+	flag.Add(cmd, flag.String{
+		Name:        "init",
+		Description: `What runs as the sprite's init from its next cold start: "auto", "systemd" or "none"`,
+	})
 
 	return cmd
 }
@@ -996,6 +1009,18 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		return err
 	}
 
+	initMode, err := initOption(ctx)
+	if err != nil {
+		return err
+	}
+	if initMode != "" {
+		if config == nil {
+			config = map[string]any{}
+		}
+
+		config["init"] = initMode
+	}
+
 	access, err := accessOptions(ctx)
 	if err != nil {
 		return err
@@ -1010,7 +1035,7 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 
 	switch {
 	case !settings && config == nil && access == nil:
-		return errors.New("at least one of --url-auth, --private-access, --label, --clear-labels, --public-service, --private-service, --required-label, --clear-required-labels, --external-group-id, or a resource or idle flag is required")
+		return errors.New("at least one of --url-auth, --private-access, --label, --clear-labels, --public-service, --private-service, --required-label, --clear-required-labels, --external-group-id, --init, or a resource or idle flag is required")
 	case auth != "" && auth != "public" && auth != "sprite":
 		return fmt.Errorf(`invalid --url-auth %q: must be "public" or "sprite"`, auth)
 	case privateAccess != "" && privateAccess != "admins" && privateAccess != "org_users":
@@ -1051,7 +1076,7 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 	// request fails, the error names what the first one changed.
 	var resources json.RawMessage
 	if config != nil || access != nil {
-		if err := s.requireSprites2(ctx, name, "changing resources, idle or access settings"); err != nil {
+		if err := s.requireSprites2(ctx, name, "changing resources, idle, init or access settings"); err != nil {
 			return err
 		}
 
@@ -1127,6 +1152,10 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 
 	if hasColdStartResources(config) {
 		fmt.Fprintln(io.Out, "CPU, memory and disk changes take effect at the sprite's next cold start.")
+	}
+
+	if initMode != "" {
+		fmt.Fprintln(io.Out, "The init change takes effect at the sprite's next cold start.")
 	}
 
 	return nil

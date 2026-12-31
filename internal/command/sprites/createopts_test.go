@@ -278,6 +278,20 @@ image:             ubuntu:24.04
 	}`, e.out.String())
 }
 
+func TestConfigShowWarmWhenIdle(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, map[string]any{"name": "dev", "config": map[string]any{"auto_idle": "warm"}})
+	})
+
+	e := newEnv(t, newConfig(), "dev")
+	require.NoError(t, runConfigShow(e.ctx, testSession(api)))
+	assert.Contains(t, e.out.String(), "auto-idle:         warm\n")
+
+	e = newEnv(t, newConfig(), "dev", "--json")
+	require.NoError(t, runConfigShow(e.ctx, testSession(api)))
+	assert.Contains(t, e.out.String(), `"auto_idle": "warm"`)
+}
+
 // A create the API never answers fails after createTimeout, saying the
 // sprite may exist, rather than hanging.
 func TestCreateTimesOut(t *testing.T) {

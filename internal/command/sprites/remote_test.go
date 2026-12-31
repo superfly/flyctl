@@ -57,6 +57,35 @@ func TestCheckpointCreate(t *testing.T) {
 	assert.Equal(t, "before upgrade", api.sprites["dev"].checkpoints[0]["comment"])
 }
 
+func TestCheckpointCreateWithID(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	e := newEnv(t, newCheckpointCreate(), "--sprite", "dev", "--comment", "before upgrade", "before-upgrade")
+	require.NoError(t, runCheckpointCreate(e.ctx, api.session()))
+
+	assert.Contains(t, e.out.String(), "Checkpoint before-upgrade created")
+	assert.Contains(t, e.out.String(), "fly sprites restore before-upgrade")
+	assert.Equal(t, "before-upgrade", api.sprites["dev"].checkpoints[0]["id"])
+	assert.Equal(t, "before upgrade", api.sprites["dev"].checkpoints[0]["comment"])
+
+	// The API refuses a reused ID, and its explanation reaches the user.
+	e = newEnv(t, newCheckpointCreate(), "--sprite", "dev", "before-upgrade")
+	err := runCheckpointCreate(e.ctx, api.session())
+	require.ErrorContains(t, err, "failed to create checkpoint")
+	require.ErrorContains(t, err, "This checkpoint ID is in use")
+	assert.Len(t, api.sprites["dev"].checkpoints, 1)
+}
+
+func TestCheckpointCreateWithIDRefusesSprites1(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_1", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL)
+	}))
+
+	e := newEnv(t, newCheckpointCreate(), "--sprite", "dev", "before-upgrade")
+	require.ErrorContains(t, runCheckpointCreate(e.ctx, testSession(api)), "naming a checkpoint is not available for sprite dev, which runs on Sprites 1")
+}
+
 func TestCheckpointCreateUnknownSprite(t *testing.T) {
 	api := newSpritesAPI(t)
 

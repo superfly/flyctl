@@ -114,7 +114,7 @@ func runFork(ctx context.Context, s *session) error {
 
 	checkpoint := flag.GetString(ctx, "checkpoint")
 	if checkpoint == "" {
-		if checkpoint, err = createCheckpoint(ctx, s, name, ""); err != nil {
+		if checkpoint, err = createCheckpoint(ctx, s, name, "", ""); err != nil {
 			return err
 		}
 

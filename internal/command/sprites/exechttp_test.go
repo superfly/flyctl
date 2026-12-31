@@ -220,6 +220,34 @@ func TestExecHTTPPostReportsAPIError(t *testing.T) {
 	require.ErrorContains(t, err, "http exec failed: status 404: sprite not found")
 }
 
+func TestExecHTTPPostAsUser(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		framed(w, frame(1, "uid=0(root)\n"), frame(3, "\x00"))
+	})
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--http-post", "--no-stdin", "--user", "root:root", "--", "id")
+	require.NoError(t, runExec(e.ctx, testSession(api)))
+
+	assert.Equal(t, []string{"POST /v1/sprites/dev/exec?cmd=id&frames=length&path=id&user=root%3Aroot"}, api.requests)
+	assert.Equal(t, "uid=0(root)\n", e.out.String())
+}
+
+// The WebSocket exec can't pass a user, so --user without --http-post is
+// refused rather than running the command as the default user.
+func TestExecUserNeedsHTTPPost(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--user", "root"}, "--user needs --http-post"},
+		{[]string{"--user", "root", "--tty"}, "--user needs --http-post"},
+		{[]string{"--http-post", "--user", " "}, "invalid --user: must not be empty"},
+	} {
+		e := newEnv(t, newExec(), append(append([]string{"--sprite", "dev"}, tc.args...), "id")...)
+		require.ErrorContains(t, runExec(e.ctx, &session{Org: "acme"}), tc.want, tc.args)
+	}
+}
+
 func TestExecHTTPPostRejectsTTYAndTimeout(t *testing.T) {
 	for flag, args := range map[string][]string{
 		"--tty":     {"--tty"},

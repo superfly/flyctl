@@ -3,6 +3,7 @@ package sprites
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -153,6 +154,7 @@ func TestLifecycleRefusesSprites1(t *testing.T) {
 		{newStop(), runStop, []string{"dev", "--force"}},
 		{newSuspend(), runSuspend, []string{"dev"}},
 		{newKeepAwake(), runKeepAwake, []string{"dev", "--for", "5m"}},
+		{newKeepAwake(), runKeepAwake, []string{"dev"}},
 	} {
 		e := newEnv(t, tc.cmd, tc.args...)
 		require.ErrorContains(t, tc.run(e.ctx, testSession(api)), "which runs on Sprites 1", tc.cmd.Name())
@@ -176,7 +178,7 @@ func TestKeepAwake(t *testing.T) {
 	assert.Equal(t, "POST /v1/sprites/dev/keep-awake", api.requests[1])
 	assert.JSONEq(t, `{"duration_ms":1800000}`, api.bodies[1])
 	assert.Contains(t, e.out.String(), "Sprite dev stays awake until")
-	assert.Contains(t, e.out.String(), "it stops after 30s idle")
+	assert.Contains(t, e.out.String(), "it goes idle after 30s without activity")
 
 	e = newEnv(t, newKeepAwake(), "dev", "--release", "--json")
 	require.NoError(t, runKeepAwake(e.ctx, testSession(api)))
@@ -184,12 +186,41 @@ func TestKeepAwake(t *testing.T) {
 	assert.JSONEq(t, `{"sprite":"dev","auto_idle":true,"idle_timeout_ms":30000,"keep_awake_until_ms":null,"max_keep_awake_ms":3600000}`, e.out.String())
 }
 
+// Without --for or --release, keep-awake shows the hold and changes nothing.
+func TestKeepAwakeShowsTheHold(t *testing.T) {
+	until := time.Now().Add(20 * time.Minute).UnixMilli()
+
+	var lease map[string]any
+
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, lease)
+	}))
+
+	lease = map[string]any{"auto_idle": true, "idle_timeout_ms": 30000, "keep_awake_until_ms": until, "max_keep_awake_ms": 3600000}
+
+	e := newEnv(t, newKeepAwake(), "dev")
+	require.NoError(t, runKeepAwake(e.ctx, testSession(api)))
+	assert.Equal(t, []string{"GET /v1/sprites/dev", "GET /v1/sprites/dev/keep-awake"}, api.requests)
+	assert.True(t, strings.HasPrefix(e.out.String(), "Sprite dev stays awake until "), e.out.String())
+	assert.Contains(t, e.out.String(), "after that it goes idle after 30s without activity")
+
+	lease = map[string]any{"auto_idle": false, "idle_timeout_ms": 30000, "keep_awake_until_ms": nil, "max_keep_awake_ms": 3600000}
+
+	e = newEnv(t, newKeepAwake(), "dev")
+	require.NoError(t, runKeepAwake(e.ctx, testSession(api)))
+	assert.Equal(t, "Sprite dev has no keep-awake hold: it stays running until you stop it\n", e.out.String())
+
+	e = newEnv(t, newKeepAwake(), "dev", "--json")
+	require.NoError(t, runKeepAwake(e.ctx, testSession(api)))
+	assert.JSONEq(t, `{"sprite":"dev","auto_idle":false,"idle_timeout_ms":30000,"keep_awake_until_ms":null,"max_keep_awake_ms":3600000}`, e.out.String())
+}
+
 func TestKeepAwakeValidation(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{nil, "one of --for or --release is required"},
+		{[]string{"--for", "0s"}, "invalid --for 0s: must be from 1s to 1h"},
 		{[]string{"--for", "5m", "--release"}, "cannot be combined"},
 		{[]string{"--for=-5m"}, "invalid --for -5m0s: must be from 1s to 1h"},
 		{[]string{"--for", "500ms"}, "invalid --for 500ms: must be from 1s to 1h"},

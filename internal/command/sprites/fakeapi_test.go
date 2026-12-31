@@ -304,12 +304,31 @@ func (a *spritesAPI) serveSprite(w http.ResponseWriter, r *http.Request, name st
 		jsonReply(w, http.StatusOK, sp.info)
 	case route == "checkpoint" && r.Method == http.MethodPost:
 		var req struct {
+			ID      string `json:"id"`
 			Comment string `json:"comment"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 
 		a.mu.Lock()
-		id := fmt.Sprintf("v%d", len(sp.checkpoints)+1)
+		id := req.ID
+		if id == "" {
+			id = fmt.Sprintf("v%d", len(sp.checkpoints)+1)
+		}
+
+		// As the API does, an ID can't be reused.
+		for _, cp := range sp.checkpoints {
+			if cp["id"] == id {
+				a.mu.Unlock()
+				jsonReply(w, http.StatusConflict, map[string]any{"error": map[string]any{
+					"code":    "checkpoint_already_exists",
+					"message": "This checkpoint ID is in use. List checkpoints and verify the existing checkpoint or choose a different ID.",
+					"details": map[string]any{"reason": "id_in_use"},
+				}})
+
+				return
+			}
+		}
+
 		sp.checkpoints = append(sp.checkpoints, map[string]any{
 			"id": id, "create_time": time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), "comment": req.Comment,
 		})
