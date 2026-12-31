@@ -408,13 +408,19 @@ func TestLaunchDetach(t *testing.T) {
 	runIsolatedLaunchTestInParallel(t)
 
 	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName()
+	// Keep the generated config, but let each launch own a fresh app.
+	// The first deletion can still be propagating when the next launch starts.
+	if !t.Run("detached", func(t *testing.T) {
+		f := f.WithTest(t)
+		res := f.LaunchApp("--vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false --detach", f.OrgSlug(), f.RandomAppName(), f.PrimaryRegion())
+		res.AssertSuccessfulExit()
+		require.NotContains(f, res.StdOutString(), "success")
+	}) {
+		return
+	}
 
-	res := f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false --detach", f.OrgSlug(), appName, f.PrimaryRegion())
-	require.NotContains(f, res.StdOutString(), "success")
-
-	f.Fly("apps destroy --yes %s", appName)
-	res = f.Fly("launch --org %s --name %s --region %s --no-deploy --image nginx --auto-confirm --copy-config", f.OrgSlug(), appName, f.PrimaryRegion())
+	res := f.LaunchApp("--org %s --name %s --region %s --no-deploy --image nginx --auto-confirm --copy-config", f.OrgSlug(), f.RandomAppName(), f.PrimaryRegion())
+	res.AssertSuccessfulExit()
 	require.Contains(f, res.StdOutString(), "Created app")
 }
 
