@@ -176,6 +176,7 @@ func TestFlyDeploy_DeployToken_FailingSmokeCheck(t *testing.T) {
 	useShortLivedDeployToken(t, f)
 	deployRes := f.FlyAllowExitFailure("deploy --buildkit --remote-only")
 	output := deployRes.StdErrString()
+	require.NotZero(f, deployRes.ExitCode(), "deploy succeeded despite a crashing app")
 	require.Contains(f, output, "the app appears to be crashing")
 	require.NotContains(f, output, "401 Unauthorized")
 }

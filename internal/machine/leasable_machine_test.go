@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -381,6 +382,88 @@ func TestWaitForSmokeChecksToPass_ToleratesNotFound(t *testing.T) {
 	err := lm.WaitForSmokeChecksToPass(t.Context())
 	assert.NoError(t, err, "404s for a just-created machine must not fail smoke checks")
 	assert.Equal(t, int32(3), calls.Load(), "should poll past the two 404s and see the started machine")
+}
+
+// Ensure smoke checks catch a second crash reported after the original window
+// while allowing a single transient failure to recover.
+func TestSmokeCheckRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wantErr  string
+		wantWait time.Duration
+	}{
+		{"crash loop", "appears to be crashing", 11 * time.Second},
+		{"recovered", "", 18 * time.Second},
+		{"truncated history", "", 20 * time.Second},
+		{"canceled", "context canceled", 11 * time.Second},
+		{"requested stop", "", 10 * time.Second},
+		{"previous launch", "", 10 * time.Second},
+		{"other version", "", 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
+				begin := time.Now()
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					m := target
+					m.Events = []*fly.MachineEvent{
+						{Type: "start", Timestamp: begin.UnixMilli()},
+						{Type: "launch", Timestamp: begin.Add(-time.Second).UnixMilli()},
+					}
+					elapsed := time.Since(begin)
+					if elapsed < 5*time.Second {
+						return &m, nil
+					}
+					exit := &fly.MachineExitEvent{ExitCode: 1, Restarting: true, RequestedStop: tc.name == "requested stop"}
+					req := &fly.MachineRequest{RestartCount: 1, ExitEvent: exit}
+					event := &fly.MachineEvent{Type: "exit", Timestamp: begin.Add(5 * time.Second).UnixMilli(), Request: req}
+					if tc.name == "previous launch" {
+						req.RestartCount = 2
+						event.Timestamp = begin.Add(-2 * time.Second).UnixMilli()
+						m.Events = append(m.Events, event)
+						return &m, nil
+					}
+					if tc.name == "other version" {
+						req.RestartCount = 2
+						m.Version = "v0"
+					}
+					m.Events = append([]*fly.MachineEvent{event}, m.Events...)
+					if elapsed < 7*time.Second {
+						m.State = "starting"
+						return &m, nil
+					}
+					start := &fly.MachineEvent{Type: "start", Timestamp: begin.Add(7 * time.Second).UnixMilli()}
+					m.Events = append([]*fly.MachineEvent{start}, m.Events...)
+					if tc.name == "truncated history" {
+						m.Events = m.Events[:2]
+					}
+					if tc.name == "crash loop" && elapsed >= 11*time.Second {
+						second := &fly.MachineRequest{RestartCount: 2, MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: exit}}
+						m.Events = append([]*fly.MachineEvent{{Type: "exit", Timestamp: time.Now().UnixMilli(), Request: second}}, m.Events...)
+					}
+
+					return &m, nil
+				}}
+				lm := newTestLeasableMachine(client, &target)
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.name == "canceled" {
+					time.AfterFunc(11*time.Second, cancel)
+				}
+				err := lm.waitForSmokeChecks(ctx)
+				if tc.wantErr != "" {
+					assert.ErrorContains(t, err, tc.wantErr)
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, tc.wantWait, time.Since(begin))
+			})
+		})
+	}
 }
 
 func TestSmokeCheckLateLookupMiss(t *testing.T) {
