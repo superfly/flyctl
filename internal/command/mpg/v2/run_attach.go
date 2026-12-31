@@ -242,7 +242,10 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		return created, uiexmpg.PublicCreateUserError(clusterID, err)
 	})
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
-		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput(req))
+		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput{
+			Username: req.Username,
+			Role:     req.Role,
+		})
 		if legacyErr != nil {
 			return mpgv2.User{}, legacyErr
 		}
