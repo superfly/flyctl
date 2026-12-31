@@ -2,7 +2,6 @@ package deploy
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -60,8 +59,8 @@ func (md *machineDeployment) waitForStartedOrPreservedStoppedUpdate(
 		return false, lm.WaitForState(ctx, fly.MachineStateStarted, timeout, opts...)
 	}
 
-	waitCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(fmt.Errorf("machine update outcome determined: %w", context.Canceled))
+	waitCtx, decided := tracing.WithRace(ctx)
+	defer decided()
 
 	startedResult := make(chan error, 1)
 	go func() {
