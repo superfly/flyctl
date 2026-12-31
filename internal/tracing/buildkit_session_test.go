@@ -12,9 +12,12 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-// Ensure only successful credential lookups are left out of the export.
-func TestCredentialsSpansExport(t *testing.T) {
+// Ensure only routine registry login calls are left out of the export: successful
+// credential lookups, and flyctl declining client-side tokens.
+func TestRegistryAuthSpansExport(t *testing.T) {
 	credentials := strings.TrimPrefix(auth.Auth_Credentials_FullMethodName, "/")
+	getAuthority := strings.TrimPrefix(auth.Auth_GetTokenAuthority_FullMethodName, "/")
+	verifyAuthority := strings.TrimPrefix(auth.Auth_VerifyTokenAuthority_FullMethodName, "/")
 	fetchToken := strings.TrimPrefix(auth.Auth_FetchToken_FullMethodName, "/")
 	exporter := tracetest.NewInMemoryExporter()
 	provider := newTracerProvider(exporter, resource.Empty())
@@ -25,7 +28,13 @@ func TestCredentialsSpansExport(t *testing.T) {
 		{credentials, "UNAVAILABLE"},
 		{credentials, "CANCELLED"},
 		{credentials, ""},
+		{getAuthority, "UNAVAILABLE"},
+		{getAuthority, "OK"},
+		{getAuthority, "UNKNOWN"},
+		{verifyAuthority, "UNAVAILABLE"},
+		{verifyAuthority, "CANCELLED"},
 		{fetchToken, "OK"},
+		{fetchToken, "UNAVAILABLE"},
 	} {
 		_, span := provider.Tracer("test").Start(t.Context(), call.name)
 		if call.status != "" {
@@ -43,6 +52,10 @@ func TestCredentialsSpansExport(t *testing.T) {
 		credentials + " UNAVAILABLE",
 		credentials + " CANCELLED",
 		credentials + " ",
+		getAuthority + " OK",
+		getAuthority + " UNKNOWN",
+		verifyAuthority + " CANCELLED",
 		fetchToken + " OK",
+		fetchToken + " UNAVAILABLE",
 	}, exported)
 }
