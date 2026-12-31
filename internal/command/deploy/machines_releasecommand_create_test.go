@@ -313,7 +313,7 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 			if tc.resolveAtAPI {
 				md.imgPin = ""
 			}
-			startRecovered, err := md.createReleaseCommandMachine(ctx)
+			startRecovered, err := md.createReleaseCommandMachine(ctx, "release")
 			if tc.rejectImage {
 				require.ErrorContains(t, err, "cannot verify the release command image")
 				require.Nil(t, startRecovered)

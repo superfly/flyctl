@@ -99,7 +99,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	var recoveredStart func(context.Context) error
 	eg.Go(func() error {
 		var err error
-		recoveredStart, err = md.createOrUpdateReleaseCmdMachine(ctx)
+		recoveredStart, err = md.createOrUpdateReleaseCmdMachine(ctx, commandType)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to create "+commandType+" cmd machine")
 
@@ -127,9 +127,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			closer.Close()
 		}
 
-		if releaseErr := md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx)); releaseErr != nil {
-			tracing.RecordError(ctx, span, releaseErr, "failed to release release command machine lease")
-		}
+		md.releaseCommandLease(ctx)
 
 		return err
 	}
@@ -230,6 +228,12 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	)
 
 	return nil
+}
+
+func (md *machineDeployment) releaseCommandLease(ctx context.Context) {
+	if releaseErr := md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx)); releaseErr != nil {
+		tracing.RecordError(ctx, trace.SpanFromContext(ctx), releaseErr, "failed to release release command machine lease")
+	}
 }
 
 func (md *machineDeployment) printReleaseLine(line string) {
@@ -333,7 +337,7 @@ func dedicatedHostIdMismatch(m *fly.Machine, ac *appconfig.Config) bool {
 	return strings.TrimSpace(ac.HostDedicationID) != "" && machineHostDedicationID(m) != ac.HostDedicationID
 }
 
-func (md *machineDeployment) createOrUpdateReleaseCmdMachine(ctx context.Context) (func(context.Context) error, error) {
+func (md *machineDeployment) createOrUpdateReleaseCmdMachine(ctx context.Context, commandType string) (func(context.Context) error, error) {
 	span := trace.SpanFromContext(ctx)
 
 	// Existent release command machines must be destroyed if not already, are set to auto-destroy anyways
@@ -351,7 +355,7 @@ func (md *machineDeployment) createOrUpdateReleaseCmdMachine(ctx context.Context
 		}
 	}
 
-	return md.createReleaseCommandMachine(ctx)
+	return md.createReleaseCommandMachine(ctx, commandType)
 }
 
 func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context, m machine.LeasableMachine) error {
@@ -390,7 +394,7 @@ func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context
 	}
 }
 
-func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (func(context.Context) error, error) {
+func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context, commandType string) (func(context.Context) error, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "create_release_cmd_machine")
 	defer span.End()
 
@@ -406,6 +410,7 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 	launchInput.LeaseTTL = max(1, int(leaseTTL.Seconds()))
 	// A failed response can arrive after create commits. Issue a single write
 	// so the attempt marker identifies only one create request.
+	sent := leaseSent()
 	releaseCmdMachine, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, *launchInput)
 	var recoveredStart func(context.Context) error
 	if err != nil {
@@ -454,8 +459,15 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 	md.releaseCommandMachine.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ctx), leaseDuration, md.releaseCommandLeaseRefreshDelay())
 
 	lm := md.releaseCommandMachine.GetMachines()[0]
+	waiting := time.Now()
 	if err := lm.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithJustCreated()); err != nil {
-		return nil, suggestChangeWaitTimeout(err, "wait-timeout")
+		timeoutErr := suggestChangeWaitTimeout(err, "wait-timeout")
+		var timeout machine.WaitTimeoutErr
+		if commandType == "release" && md.defaultWait && md.waitTimeout == DefaultWaitTimeout && errors.As(err, &timeout) {
+			return md.waitForLateReleaseMachine(ctx, lm, attempt, sent, waiting.Add(md.waitTimeout+30*time.Second), timeoutErr)
+		}
+
+		return nil, timeoutErr
 	}
 
 	return nil, nil
@@ -858,18 +870,23 @@ func (md *machineDeployment) waitForReleaseCommandDestroyed(ctx context.Context,
 }
 
 func hasOnlyCreationEvents(events []*fly.MachineEvent) bool {
-	expected := [][2]string{{"update", "stopped"}, {"launch", "created"}, {"launch", "pending"}}
-	if len(events) == 4 {
+	return len(events) >= 2 && events[0] != nil && events[0].ID != "" &&
+		events[0].Type == "update" && events[0].Status == "stopped" && hasOnlyLaunchEvents(events[1:], events[0].ID)
+}
+
+func hasOnlyLaunchEvents(events []*fly.MachineEvent, stoppedID string) bool {
+	expected := [][2]string{{"launch", "created"}, {"launch", "pending"}}
+	if len(events) == 3 {
 		// flyd can promote the pending launch before reporting it created.
-		expected = [][2]string{{"update", "stopped"}, {"launch", "created"}, {"promote", "pending"}, {"launch", "pending"}}
-		if events[2] == nil || events[2].Source != "flyd" {
+		expected = [][2]string{{"launch", "created"}, {"promote", "pending"}, {"launch", "pending"}}
+		if events[1] == nil || events[1].Source != "flyd" {
 			return false
 		}
 	}
-	if len(events) < 2 || len(events) > len(expected) {
+	if len(events) < 1 || len(events) > len(expected) {
 		return false
 	}
-	ids := map[string]bool{}
+	ids := map[string]bool{stoppedID: true}
 	for i, e := range events {
 		if e == nil || e.ID == "" || ids[e.ID] || e.Type != expected[i][0] || e.Status != expected[i][1] {
 			return false
