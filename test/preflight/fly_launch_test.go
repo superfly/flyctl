@@ -133,7 +133,7 @@ func TestFlyLaunchWithInvalidTOML(t *testing.T) {
 	runIsolatedLaunchTestInParallel(t)
 
 	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName()
+	appName := f.RandomAppName()
 
 	f.WriteFlyToml(`
 app = "foo"
@@ -143,7 +143,8 @@ app = "foo"
 	protocol = "tcp"
 	`)
 
-	x := f.FlyAllowExitFailure("launch --no-deploy --org %s --name %s --region %s --ha=false --copy-config", f.OrgSlug(), appName, f.PrimaryRegion())
+	x := f.LaunchApp("--no-deploy --org %s --name %s --region %s --ha=false --copy-config", f.OrgSlug(), appName, f.PrimaryRegion())
+	require.NotZero(t, x.ExitCode())
 	require.Contains(f, x.StdErrString(), `can not use configuration for Fly Launch, check fly.toml`)
 }
 
@@ -153,31 +154,30 @@ func TestFlyLaunchReuseName(t *testing.T) {
 
 	f := testlib.NewTestEnvFromEnv(t)
 
-	// V2 app forced as V1
-	appName1 := f.CreateRandomAppName()
-	appName2 := f.CreateRandomAppName()
-	appName3 := f.CreateRandomAppName()
+	// The first name only appears in the input config.
+	appName1 := f.RandomAppName()
+	appName2 := f.RandomAppName()
+	appName3 := f.RandomAppName()
 
 	f.WriteFlyToml(`
 app = "%s"
 primary_region = "%s"
 `, appName1, f.PrimaryRegion())
 
-	f.Fly("launch --no-deploy --copy-config --name %s -o %s", appName2, f.OrgSlug())
+	f.LaunchApp("--no-deploy --copy-config --name %s -o %s", appName2, f.OrgSlug()).AssertSuccessfulExit()
 	toml := f.UnmarshalFlyToml()
 	require.EqualValues(f, appName2, toml["app"])
 
-	f.Fly("launch --no-deploy --copy-config=false --name %s --region %s -o %s", appName3, f.PrimaryRegion(), f.OrgSlug())
+	f.LaunchApp("--no-deploy --copy-config=false --name %s --region %s -o %s", appName3, f.PrimaryRegion(), f.OrgSlug()).AssertSuccessfulExit()
 	toml = f.UnmarshalFlyToml()
 	require.EqualValues(f, appName3, toml["app"])
 
-	f.Fly("launch --no-deploy --copy-config --generate-name -o %s", f.OrgSlug())
+	f.LaunchApp("--no-deploy --copy-config --generate-name -o %s", f.OrgSlug()).AssertSuccessfulExit()
 	toml = f.UnmarshalFlyToml()
 	generatedName, ok := toml["app"].(string)
 	require.True(f, ok)
 	require.NotEmpty(f, generatedName)
 	require.NotEqual(f, appName3, generatedName)
-	f.CleanupApp(generatedName)
 }
 
 // test --vm-size sets the machine guest on first deploy
