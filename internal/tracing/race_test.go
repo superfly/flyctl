@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"testing"
@@ -84,10 +85,13 @@ func TestLosingWaitResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		status    int
+		dnsErr    *net.DNSError
 		dialErr   error
 		retryConn bool
 	}{
 		{name: "canceled"},
+		{name: "canceled DNS", dnsErr: &net.DNSError{Err: context.Canceled.Error(), UnwrapErr: context.Canceled}},
+		{name: "failed DNS", dnsErr: &net.DNSError{Err: "no such host", IsNotFound: true}},
 		{name: "failed dial", dialErr: errors.New("dial failed")},
 		{name: "stale connection", retryConn: true},
 		{name: "forbidden", status: http.StatusForbidden},
@@ -108,6 +112,13 @@ func TestLosingWaitResponse(t *testing.T) {
 				if tc.status == 0 {
 					hooks := httptrace.ContextClientTrace(req.Context())
 					hooks.GetConn("flaps.test:80")
+					if tc.dnsErr != nil {
+						hooks.DNSStart(httptrace.DNSStartInfo{Host: req.URL.Hostname()})
+						decided()
+						hooks.DNSDone(httptrace.DNSDoneInfo{Err: tc.dnsErr})
+
+						return nil, &net.OpError{Op: "dial", Net: "tcp", Err: tc.dnsErr}
+					}
 					if tc.retryConn {
 						hooks.GetConn("flaps.test:80")
 					}
@@ -131,6 +142,10 @@ func TestLosingWaitResponse(t *testing.T) {
 			require.NoError(t, provider.ForceFlush(t.Context()))
 			spans := exporter.GetSpans()
 			switch {
+			case tc.dnsErr != nil && tc.dnsErr.IsNotFound:
+				require.Len(t, spans, 2)
+				require.Equal(t, "GET", spans[0].Name)
+				require.Contains(t, spans[0].Attributes, attribute.String("http.client.failure.kind", "dns_not_found"))
 			case tc.retryConn || tc.dialErr != nil:
 				require.Len(t, spans, 1)
 				require.Equal(t, "GET", spans[0].Name)

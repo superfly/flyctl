@@ -103,7 +103,8 @@ func canceledWaitRequest(span sdktrace.ReadOnlySpan) bool {
 				return false
 			}
 		case "http.client.failure.kind":
-			canceled = attr.Value.AsString() == "canceled"
+			kind := attr.Value.AsString()
+			canceled = kind == "canceled" || kind == "dns_canceled"
 		}
 	}
 	for _, event := range span.Events() {
