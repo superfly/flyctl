@@ -119,6 +119,9 @@ func command(a *analysis, ctx scope, argv []string) {
 		return
 	}
 	exe, args := argv[0], argv[1:]
+	if exe == "[" || exe == ":" {
+		return
+	}
 	if !literal(exe) || exe == "eval" || strings.HasPrefix(exe, "-") {
 		a.partial("dynamic_command")
 		return
@@ -262,7 +265,9 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 			_, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, args[0]))
 			if compiled == "typescript" || strings.HasSuffix(args[0], ".ts") || strings.HasSuffix(args[0], ".tsx") {
 				a.infer("typescript", runtime, 3)
-				add(&a.Evidence, "ts_compile_output")
+				if compiled == "typescript" {
+					add(&a.Evidence, "ts_compile_output")
+				}
 				return true
 			}
 		}

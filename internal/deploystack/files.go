@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/moby/patternmatcher"
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -86,7 +87,7 @@ type exclusions struct {
 }
 
 func foldPath(name string) string {
-	return strings.ToLower(norm.NFC.String(name))
+	return cases.Fold().String(norm.NFC.String(name))
 }
 
 func newExclusions(patterns []string) (*exclusions, error) {
@@ -182,9 +183,14 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 			return "", "", true
 		}
 		if current.compiled != "" {
-			if name == current.dst || current.compiled == "typescript" {
+			// An outDir describes possible JavaScript artifacts, not a
+			// replacement for unrelated scripts or manifests in that tree.
+			ext := path.Ext(name)
+			js := ext == "" || ext == ".js" || ext == ".mjs" || ext == ".cjs" || ext == ".jsx"
+			if name == current.dst || current.compiled == "typescript" && js {
 				return "", current.compiled, true
 			}
+
 			continue
 		}
 		rel := ""
@@ -260,16 +266,9 @@ func (f *files) info(name string) fs.FileInfo {
 		denied, err := f.ignore.denied.MatchesOrParentMatches(foldPath(name))
 		checkAliases = checkAliases || denied || err != nil
 	}
-	cost := len(parts)
-	if checkAliases {
-		cost *= 2
-	}
-	// Reserve path probes as well as reads for startup analysis.
-	if f.probes+cost > 128 || !f.startup && f.probes+cost > 96 {
-		f.a.partial("limit")
+	if !f.reserve(len(parts)) {
 		return nil
 	}
-	f.probes += cost
 	f.stats[name] = nil
 	for i := range parts {
 		info, err := f.root.Lstat(strings.Join(parts[:i+1], "/"))
@@ -295,6 +294,17 @@ func (f *files) info(name string) fs.FileInfo {
 	return nil
 }
 
+// Reserve path probes as well as reads for startup analysis.
+func (f *files) reserve(cost int) bool {
+	if f.probes+cost > 128 || !f.startup && f.probes+cost > 96 {
+		f.a.partial("limit")
+		return false
+	}
+	f.probes += cost
+
+	return true
+}
+
 // A negative pattern like !Public can re-include a spelling that the
 // builder never received. If the host accepts an alternate case for this
 // component, decline the read instead of widening the exception. Lstat
@@ -306,13 +316,23 @@ func (f *files) ambiguous(parts []string, info fs.FileInfo) bool {
 		if other == r {
 			continue
 		}
-		alt := component[:i] + string(other) + component[i+utf8.RuneLen(r):]
-		probe, err := f.root.Lstat(path.Join(strings.Join(parts[:len(parts)-1], "/"), alt))
-		if errors.Is(err, fs.ErrNotExist) {
-			return false
+		// A fold cycle may have more than two members. A filesystem
+		// can accept S for s while treating the long s as distinct.
+		for ; other != r; other = unicode.SimpleFold(other) {
+			if !f.reserve(1) {
+				return true
+			}
+			alt := component[:i] + string(other) + component[i+utf8.RuneLen(r):]
+			probe, err := f.root.Lstat(path.Join(strings.Join(parts[:len(parts)-1], "/"), alt))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil || os.SameFile(info, probe) {
+				return true
+			}
 		}
 
-		return err != nil || os.SameFile(info, probe)
+		return false
 	}
 
 	return false

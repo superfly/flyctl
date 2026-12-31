@@ -475,14 +475,42 @@ func TestIgnoredAliasOnHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if err := root.WriteFile("public", []byte("curl SENTINEL"), 0600); err != nil {
-		t.Fatal(err)
+	for actual, requested := range map[string]string{"public": "Public", "Start.sh": "start.sh", "Keep": "keep"} {
+		if err := root.WriteFile(actual, []byte("curl SENTINEL"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s := analyze(t, Input{Dockerfile: []byte("FROM alpine\nCOPY . .\nRUN sh " + requested), Context: root.FS(), Excludes: []string{"*", "!" + requested}})
+		if slices.Contains(s.Evidence, "script") {
+			t.Fatalf("opened excluded file %q", actual)
+		}
+		if _, err := root.Stat(requested); err == nil && !slices.Contains(s.Reasons, "ignored_file") {
+			t.Fatalf("alias %q not identified: %+v", requested, s)
+		}
 	}
-	s := analyze(t, Input{Dockerfile: []byte("FROM alpine\nCOPY . .\nRUN sh Public"), Context: root.FS(), Excludes: []string{"*", "!Public"}})
-	if slices.Contains(s.Evidence, "script") {
-		t.Fatal("opened an excluded file")
+}
+
+// Ensure copying emitted JavaScript into the workdir preserves its manifest
+// and shell wrapper. Direct TS execution must not claim compiler evidence.
+func TestEmittedFiles(t *testing.T) {
+	in := Input{Dockerfile: []byte(`FROM node AS build
+WORKDIR /app
+COPY . .
+RUN npx tsc
+FROM node
+WORKDIR /app
+COPY package.json start.sh ./
+COPY --from=build /app/dist ./
+ENTRYPOINT ["./start.sh"]`), Context: fixture(map[string]string{
+		"package.json":  `{"scripts":{"start":"node main.js"},"dependencies":{"express":"1"}}`,
+		"tsconfig.json": `{"compilerOptions":{"outDir":"dist"}}`,
+		"start.sh":      "#!/bin/sh\nif [ -f x ]; then :; fi\nexec npm start",
+	})}
+	s := analyze(t, in)
+	if s.Analysis != "complete" || s.Language != "typescript" || !slices.Contains(s.Evidence, "ts_compile_output") || !slices.Contains(s.Frameworks, "express") {
+		t.Errorf("copied output: %+v", s)
 	}
-	if _, err := root.Stat("Public"); err == nil && !slices.Contains(s.Reasons, "ignored_file") {
-		t.Fatalf("alias not identified: %+v", s)
+	in.Processes = [][]string{{"deno", "run", "main.ts"}}
+	if s := analyze(t, in); s.Language != "typescript" || slices.Contains(s.Evidence, "ts_compile_output") {
+		t.Errorf("direct TypeScript: %+v", s)
 	}
 }
