@@ -322,7 +322,7 @@ func TestValidateBuilderKind(t *testing.T) {
 }
 
 func TestDepotFallbackPreservesInvalidSharedBuilder(t *testing.T) {
-	for _, recreate := range []bool{false, true} {
+	for _, replacement := range []*BuilderReplacement{nil, NewBuilderReplacement(&flaps.App{})} {
 		recorder := recordBuilderSpans(t)
 		ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
 			ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
@@ -333,7 +333,7 @@ func TestDepotFallbackPreservesInvalidSharedBuilder(t *testing.T) {
 		})
 		p := NewProvisionerUiexOrg(&uiex.Organization{})
 		p.preserveExisting = true
-		_, _, err := p.EnsureBuilder(ctx, "iad", recreate)
+		_, _, err := p.EnsureBuilder(ctx, "iad", replacement)
 		require.ErrorIs(t, err, NoBuilderVolume)
 		assert.Equal(t, codes.Error, builderSpan(t, recorder, "ensure_builder").Status().Code)
 	}
@@ -353,11 +353,12 @@ func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := testingContext(t)
 			org := &uiex.Organization{Slug: "test-org", InternalNumericID: 7}
+			owner := flaps.AppOrganizationInfo{InternalNumericID: 7}
 			deleted := false
 			created := false
 			flapsClient := mock.FlapsClient{
 				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
-					return []flaps.App{{Name: "old-builder"}}, nil
+					return []flaps.App{{Name: "old-builder", ID: "old", Organization: owner}}, nil
 				},
 				GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
 					return []fly.Volume{{ID: "vol"}}, nil
@@ -374,7 +375,7 @@ func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T)
 				CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
 					created = true
 
-					return &flaps.App{Name: req.Name}, nil
+					return &flaps.App{Name: req.Name, ID: "new", Organization: owner}, nil
 				},
 				AssignIPFunc: func(context.Context, string, flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
 					return &flaps.AssignIPResponse{}, nil
@@ -383,15 +384,19 @@ func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T)
 				CreateVolumeFunc: func(_ context.Context, _ string, req fly.CreateVolumeRequest) (*fly.Volume, error) {
 					return &fly.Volume{ID: "new-volume", Region: req.Region}, nil
 				},
-				LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
-					return &fly.Machine{ID: "new-machine", State: "started"}, nil
+				LaunchFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					return &fly.Machine{ID: "new-machine", State: "started", Config: in.Config}, nil
 				},
 				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
 			}
 			ctx = flapsutil.NewContextWithClient(ctx, &flapsClient)
 			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{})
 
-			machine, app, err := NewProvisionerUiexOrg(org).EnsureBuilder(ctx, "iad", tc.recreate)
+			var replacement *BuilderReplacement
+			if tc.recreate {
+				replacement = NewBuilderReplacement(&flaps.App{Organization: owner})
+			}
+			machine, app, err := NewProvisionerUiexOrg(org).EnsureBuilder(ctx, "iad", replacement)
 			require.True(t, deleted)
 			if tc.wantError {
 				require.ErrorContains(t, err, tc.deleteError)
@@ -467,7 +472,7 @@ func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testin
 			ctx = flapsutil.NewContextWithClient(ctx, &flapsClient)
 
 			provisioner := NewBuildkitProvisioner(org, "", DefaultBuildkitImage)
-			machine, app, err := provisioner.EnsureBuilder(ctx, "iad", false)
+			machine, app, err := provisioner.EnsureBuilder(ctx, "iad", nil)
 
 			require.False(t, deleted)
 			if tc.wantCreated {

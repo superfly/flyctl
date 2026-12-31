@@ -208,7 +208,11 @@ func (b *nixpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	dockerHost := docker.DaemonHost()
 
 	if dockerFactory.IsRemote() {
-		machine, app, err := b.provisioner.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), false)
+		var replacement *BuilderReplacement
+		if dockerFactory.usesRecreatableBuilder() {
+			replacement = dockerFactory.session.replacement
+		}
+		machine, app, err := b.provisioner.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), replacement)
 		if err != nil {
 			return nil, "", err
 		}

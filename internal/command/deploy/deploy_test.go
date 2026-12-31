@@ -984,3 +984,108 @@ func TestDeployTaggedDigest(t *testing.T) {
 		})
 	}
 }
+
+func TestRecreateBuilderOnHTTPSFailover(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	t.Setenv("BUILDKIT_ADDR", "")
+	t.Setenv("BUILDKIT_IMAGE", "")
+	t.Setenv("FLY_RCHAB_OVERRIDE_HOST", "tcp://[fd00::1]:2375")
+	dir := t.TempDir()
+	files, err := fs.Sub(testdata, "testdata/basic")
+	require.NoError(t, err)
+	require.NoError(t, copyFS(files, dir))
+	cfg, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+	require.NoError(t, err)
+	cmd := New()
+	require.NoError(t, cmd.ParseFlags([]string{"--depot=false", "--builder-pool=false", "--remote-only", "--wg=true", "--build-only", "--recreate-builder"}))
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("fixture")})
+	ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+	ctx = flagctx.NewContext(ctx, cmd.Flags())
+	ctx = appconfig.WithName(ctx, cfg.AppName)
+	ctx = state.WithWorkingDirectory(ctx, dir)
+	ctx = state.WithConfigDirectory(ctx, dir)
+	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{})
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
+			return &uiex.Organization{Slug: "org", InternalNumericID: 7}, nil
+		},
+	})
+
+	// Fail WireGuard after provisioning. HTTPS settings then return a
+	// 404, which would normally trigger a separate automatic recreation.
+	t.Setenv("FLY_REMOTE_BUILDER_HOST_WG", "")
+	previous := http.DefaultTransport
+	http.DefaultTransport = stalledDepotTransport{}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	org := flaps.AppOrganizationInfo{Slug: "org", InternalNumericID: 7}
+	target := &flaps.App{Name: cfg.AppName, ID: "target", Organization: org}
+	builder := flaps.App{Name: "old-builder", ID: "old", Organization: org}
+	var machine *fly.Machine
+	var deleted []string
+	var lookups, creates int
+	wgErr := errors.New("WireGuard lookup failed")
+	client := &mock.FlapsClient{
+		GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+			lookups++
+			if lookups == 2 {
+				return nil, wgErr
+			}
+			return target, nil
+		},
+		ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+			return []flaps.App{builder}, nil
+		},
+		DeleteAppFunc: func(_ context.Context, name string) error {
+			deleted = append(deleted, name)
+			return nil
+		},
+		CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+			creates++
+			if creates > 1 {
+				return nil, errors.New("no capacity for another builder")
+			}
+			builder = flaps.App{ID: "new", Name: req.Name, Organization: org}
+
+			return &builder, nil
+		},
+		AssignIPFunc: func(context.Context, string, flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
+			return &flaps.AssignIPResponse{}, nil
+		},
+		WaitForAppFunc: func(context.Context, string) error { return nil },
+		CreateVolumeFunc: func(context.Context, string, fly.CreateVolumeRequest) (*fly.Volume, error) {
+			return &fly.Volume{ID: "vol"}, nil
+		},
+		LaunchFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+			machine = &fly.Machine{ID: "machine", PrivateIP: "fd00::1", Config: in.Config, State: "started"}
+			return machine, nil
+		},
+		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+		GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
+			return []fly.Volume{{ID: "vol"}}, nil
+		},
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			return []*fly.Machine{machine}, nil
+		},
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, client)
+	_, err = prepareDeploymentImage(ctx, target, cfg)
+	require.Equal(t, []string{"old-builder"}, deleted)
+	require.Equal(t, 1, creates)
+	require.ErrorIs(t, err, wgErr)
+	require.ErrorContains(t, err, "builder does not support HTTPS")
+
+	// A separate deploy can replace the builder again. If that delete
+	// loses its response, a transport retry could hide the original error.
+	lookups = 0
+	lost := errors.New("lost delete response")
+	client.DeleteAppFunc = func(_ context.Context, name string) error {
+		require.Equal(t, builder.Name, name)
+		return lost
+	}
+	_, err = prepareDeploymentImage(ctx, target, cfg)
+	require.ErrorIs(t, err, lost)
+	require.Equal(t, 1, lookups)
+	require.Equal(t, 1, creates)
+}
