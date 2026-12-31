@@ -384,9 +384,17 @@ func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App
 
 			return nil, err
 		}
-		if replacement != nil && (volume.ID != replacement.volumeID ||
-			(volume.AttachedMachine != nil && *volume.AttachedMachine != replacement.machineID)) {
-			return nil, errors.New("the replacement builder volume changed, retry the deploy")
+		if replacement != nil {
+			if volume.ID != replacement.volumeID {
+				return nil, errors.New("the replacement builder volume changed, retry the deploy")
+			}
+			// Attachment can lag the Machine's mount in the volume listing.
+			if volume.AttachedMachine == nil {
+				return nil, errBuilderVolumeUnattached
+			}
+			if *volume.AttachedMachine != replacement.machineID {
+				return nil, errors.New("the replacement builder volume is attached to a different Machine, retry the deploy")
+			}
 		}
 	}
 	machine, err := validateBuilderMachines(ctx, flapsClient, app.Name)
@@ -530,30 +538,19 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 	if replacement != nil && (!replacement.owns(app) || app.Name != builderName || app.ID == replacement.previousAppID) {
 		return nil, nil, identityErr
 	}
-	createdID := app.ID
+	created := *app // The named result is cleared on failure.
 	var volumeID string
 	defer func() {
 		if retErr == nil {
 			return
 		}
-		if retErr == identityErr {
-			// A malformed response may mean the builder changed hands.
-			// Confirm ownership before either cleanup call.
-			current, err := flapsClient.GetApp(ctx, builderName)
-			if err != nil || !replacement.owns(current) || current.Name != builderName || current.ID != createdID {
-				span.AddEvent("skipping cleanup of unconfirmed builder")
-
-				return
+		retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
+		if err := p.cleanupBuilder(ctx, builderName, created, volumeID); err != nil {
+			tracing.RecordErrorEvent(ctx, span, err)
+			if !errors.Is(retErr, ErrBuilderIdentity) {
+				retErr = fmt.Errorf("%w (cleanup incomplete: %w)", retErr, identityErr)
 			}
 		}
-		if volumeID != "" {
-			span.AddEvent("cleaning up new volume due to error")
-			flapsClient.DeleteVolume(ctx, builderName, volumeID)
-		}
-		span.AddEvent("cleaning up new builder app due to error")
-		flapsClient.DeleteApp(ctx, builderName)
-		_ = appsecrets.DeleteMinvers(ctx, builderName)
-		retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
 	}()
 
 	ipType := flaps.IPAssignmentTypeSharedV4
@@ -737,6 +734,39 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 	}
 
 	return
+}
+
+// The name may change hands during provisioning or even during volume cleanup.
+// Check the original identity before each delete and never replay a delete.
+func (p *Provisioner) cleanupBuilder(ctx context.Context, name string, created flaps.App, volumeID string) error {
+	client := flapsutil.ClientFromContext(ctx)
+	orgID := created.Organization.InternalNumericID
+	if created.Name != name || created.ID == "" || orgID <= 0 || uint64(orgID) != p.orgID {
+		return ErrBuilderIdentity
+	}
+	confirmed := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		current, err := client.GetApp(ctx, name)
+		return err == nil && ctx.Err() == nil && current != nil && current.Name == name &&
+			current.ID == created.ID && current.Organization.InternalNumericID == orgID
+	}
+	if volumeID != "" {
+		if !confirmed() {
+			return ErrBuilderIdentity
+		}
+		client.DeleteVolume(fly.WithoutHTTPRetries(ctx), name, volumeID)
+	}
+	if !confirmed() {
+		return ErrBuilderIdentity
+	}
+	if err := flapsutil.DeleteApp(ctx, name); err != nil {
+		return err
+	}
+	_ = appsecrets.DeleteMinvers(ctx, name)
+
+	return nil
 }
 
 func createFlyManagedBuilder(ctx context.Context, orgSlug string, region string) (app *flaps.App, mach *fly.Machine, retErr error) {

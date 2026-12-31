@@ -63,6 +63,7 @@ func TestBuilderReplacement(t *testing.T) {
 
 						return &app, nil
 					},
+					GetAppFunc: func(context.Context, string) (*flaps.App, error) { return &app, nil },
 					AssignIPFunc: func(context.Context, string, flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
 						return &flaps.AssignIPResponse{}, nil
 					},
@@ -85,7 +86,7 @@ func TestBuilderReplacement(t *testing.T) {
 					},
 					WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
 					GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
-						return []fly.Volume{{ID: "vol"}}, nil
+						return []fly.Volume{{ID: "vol", AttachedMachine: new("m")}}, nil
 					},
 					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
 						return []*fly.Machine{machine}, nil
@@ -213,12 +214,12 @@ func TestBuilderReplacementConfirmsDelete(t *testing.T) {
 }
 
 func TestReplacementBuilderValidation(t *testing.T) {
-	for _, scenario := range []string{"delayed", "app 404", "absent", "app ID", "org", "volume", "attachment", "mount", "machine", "stopped", "starting", "kind", "old first", "old last", "another builder"} {
+	for _, scenario := range []string{"delayed", "app 404", "absent", "app ID", "org", "volume", "attachment", "detached", "mount", "machine", "stopped", "starting", "kind", "old first", "old last", "another builder"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7})
 				app := flaps.App{ID: "id", Name: "replacement", Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}}
-				volume := fly.Volume{ID: "vol"}
+				volume := fly.Volume{ID: "vol", AttachedMachine: new("m")}
 				machine := &fly.Machine{ID: "m", State: "started", Config: &fly.MachineConfig{Mounts: []fly.MachineMount{{Volume: "vol"}}}}
 				r := NewBuilderReplacement(&app)
 				r.started.Store(true)
@@ -236,6 +237,8 @@ func TestReplacementBuilderValidation(t *testing.T) {
 					volume.ID = "other"
 				case "attachment":
 					volume.AttachedMachine = new("other")
+				case "detached":
+					volume.AttachedMachine = nil
 				case "mount":
 					machine.Config.Mounts[0].Volume = "other"
 				case "machine":
@@ -269,8 +272,13 @@ func TestReplacementBuilderValidation(t *testing.T) {
 					},
 					GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
 						volumes++
-						if scenario == "app 404" && volumes == 1 {
-							return nil, &flaps.FlapsError{ResponseStatusCode: 404}
+						if scenario == "app 404" {
+							switch volumes {
+							case 1:
+								return nil, &flaps.FlapsError{ResponseStatusCode: 404}
+							case 2:
+								return []fly.Volume{{ID: volume.ID}}, nil
+							}
 						}
 						if scenario == "delayed" && volumes == 1 {
 							return nil, nil
@@ -292,6 +300,12 @@ func TestReplacementBuilderValidation(t *testing.T) {
 					DeleteAppFunc: func(context.Context, string) error { t.Fatal("deleted the replacement"); return nil },
 				})
 				m, a, err := p.EnsureBuilder(ctx, "iad", r)
+				if scenario == "app 404" {
+					require.Equal(t, 3, volumes, "wait for the volume attachment to become visible")
+				}
+				if scenario == "detached" {
+					require.Zero(t, machines)
+				}
 				if scenario == "delayed" || scenario == "app 404" || scenario == "starting" || scenario == "old first" || scenario == "old last" {
 					require.NoError(t, err)
 					require.Equal(t, "m", m.ID)
@@ -323,6 +337,9 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 		{"changed org", []string{"ip", "volume", "launch"}},
 		{"missing app during cleanup", []string{"ip", "volume", "launch"}},
 		{"lookup failed", []string{"ip", "volume", "launch"}},
+		{"changed before volume", []string{"ip"}},
+		{"changed during wait", []string{"ip", "volume", "launch", "wait"}},
+		{"changed during volume cleanup", []string{"ip", "volume", "launch", "wait", "delete vol"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			owner := flaps.AppOrganizationInfo{InternalNumericID: 7}
@@ -330,6 +347,7 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 			p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7})
 			var calls []string
 			var name string
+			currentID := "new"
 			creates := 0
 			ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
 				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) { return nil, nil },
@@ -355,7 +373,14 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 
 					return &flaps.AssignIPResponse{}, nil
 				},
-				WaitForAppFunc: func(context.Context, string) error { return nil },
+				WaitForAppFunc: func(context.Context, string) error {
+					if tc.name == "changed before volume" {
+						currentID = "other"
+						return errors.New("app wait failed")
+					}
+
+					return nil
+				},
 				CreateVolumeFunc: func(context.Context, string, fly.CreateVolumeRequest) (*fly.Volume, error) {
 					calls = append(calls, "volume")
 					if tc.name == "missing volume ID" {
@@ -372,6 +397,8 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 						m.ID = ""
 					case "wrong mount":
 						m.Config.Mounts[0].Volume = "other"
+					case "changed during wait", "changed during volume cleanup":
+						return m, nil
 					default:
 						m.Config = nil
 					}
@@ -380,8 +407,11 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 				},
 				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
 					calls = append(calls, "wait")
+					if tc.name == "changed during wait" {
+						currentID = "other"
+					}
 
-					return nil
+					return errors.New("machine wait failed")
 				},
 				GetAppFunc: func(_ context.Context, n string) (*flaps.App, error) {
 					require.Equal(t, name, n)
@@ -391,7 +421,7 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 					if tc.name == "lookup failed" {
 						return nil, errors.New("lookup failed")
 					}
-					a := &flaps.App{Name: name, ID: "new", Organization: owner}
+					a := &flaps.App{Name: name, ID: currentID, Organization: owner}
 					if tc.name == "changed org" {
 						a.Organization.InternalNumericID++
 					}
@@ -404,6 +434,9 @@ func TestReplacementProvisioningIdentity(t *testing.T) {
 				DeleteVolumeFunc: func(_ context.Context, n, id string) (*fly.Volume, error) {
 					require.Equal(t, name, n)
 					calls = append(calls, "delete "+id)
+					if tc.name == "changed during volume cleanup" {
+						currentID = "other"
+					}
 
 					return nil, nil
 				},

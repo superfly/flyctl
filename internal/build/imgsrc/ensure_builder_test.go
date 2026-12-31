@@ -534,6 +534,8 @@ func testCreateBuilder(t *testing.T) {
 	maxCreateVolumeAttempts := 3
 	createVolumeAttempts := 0
 
+	builder := flaps.App{Name: "builder", ID: "created", Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}}
+	current := builder
 	flapsClient := mock.FlapsClient{
 		CreateAppFunc: func(ctx context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
 			assertOrg(ctx)
@@ -541,9 +543,15 @@ func testCreateBuilder(t *testing.T) {
 				return nil, createAppErr
 			}
 
-			return &flaps.App{
-				Name: req.Name,
-			}, nil
+			require.Equal(t, builder.Name, req.Name)
+
+			return &builder, nil
+		},
+		GetAppFunc: func(ctx context.Context, name string) (*flaps.App, error) {
+			assertOrg(ctx)
+			require.Equal(t, builder.Name, name)
+
+			return &current, nil
 		},
 		AssignIPFunc: func(ctx context.Context, appName string, req flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
 			assertOrg(ctx)
@@ -686,6 +694,14 @@ func testCreateBuilder(t *testing.T) {
 	require.ErrorIs(t, err, waitForAppErr)
 	require.Equal(t, before+1, deleted)
 	require.Contains(t, flyerr.GetErrorSuggestion(err), `"builder" (remote builder)`)
+
+	current.ID = "reused"
+	_, _, err = p.createBuilder(ctx, "ord", "builder", nil)
+	require.ErrorIs(t, err, waitForAppErr)
+	require.ErrorIs(t, err, ErrBuilderIdentity)
+	require.Equal(t, before+1, deleted)
+	require.Contains(t, flyerr.GetErrorSuggestion(err), `"builder" (remote builder)`)
+	current = builder
 
 	waitForAppErr = nil
 	createVolumeShouldFail = true

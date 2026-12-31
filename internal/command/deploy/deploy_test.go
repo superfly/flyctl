@@ -1058,7 +1058,7 @@ func TestRecreateBuilderOnHTTPSFailover(t *testing.T) {
 		},
 		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
 		GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
-			return []fly.Volume{{ID: "vol"}}, nil
+			return []fly.Volume{{ID: "vol", AttachedMachine: new("machine")}}, nil
 		},
 		ListFunc: func(_ context.Context, name, _ string) ([]*fly.Machine, error) {
 			require.Equal(t, builder.Name, name)

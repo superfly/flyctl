@@ -70,6 +70,8 @@ func (r *BuilderReplacement) matchesTarget(app *flaps.App) bool {
 // transports cannot resolve it and could hide the original error.
 var ErrBuilderReplacement = errors.New("remote builder replacement failed")
 
+var errBuilderVolumeUnattached = errors.New("the replacement builder volume is not attached to a Machine")
+
 // During replacement a deleted app can still appear alongside its successor.
 // Ignore only that ID. Never choose between other builders by listing order.
 func (p *Provisioner) singleBuilder(ctx context.Context, deletedID string) (*flaps.App, error) {
@@ -152,7 +154,8 @@ func (r *BuilderReplacement) reuse(ctx context.Context, p *Provisioner) (*fly.Ma
 		if err == nil || errors.Is(err, ErrBuilderReplacement) {
 			return m, app, err
 		}
-		incomplete := err == NoBuilderApp || err == NoBuilderMachine || err == NoBuilderVolume || isAppNotFound(err)
+		incomplete := err == NoBuilderApp || err == NoBuilderMachine || err == NoBuilderVolume ||
+			err == errBuilderVolumeUnattached || isAppNotFound(err)
 		if err == BuilderMachineNotStarted && m != nil && m.ID == r.machineID {
 			incomplete = m.State == fly.MachineStateCreated || m.State == "starting"
 		}
