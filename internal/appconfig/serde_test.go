@@ -851,6 +851,72 @@ checks:
 	assert.Equal(t, fly.MustParseDuration("5s"), cfg.Checks["status"].GracePeriod)
 }
 
+func TestHTTPServiceCheckDurations(t *testing.T) {
+	for format, input := range map[string]string{
+		"toml": `[http_service]
+internal_port = 8080
+[[http_service.checks]]
+interval = 15000
+timeout = 2000
+grace_period = 5000`,
+		"json": `{"http_service":{"internal_port":8080,"checks":[{"interval":15000,"timeout":2000,"grace_period":5000}]}}`,
+		"yaml": `http_service:
+  internal_port: 8080
+  checks:
+    - interval: 15000
+      timeout: 2000
+      grace_period: 5000`,
+	} {
+		t.Run(format, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "fly."+format)
+			require.NoError(t, os.WriteFile(path, []byte(input), 0o600))
+			cfg, err := LoadConfig(path)
+			require.NoError(t, err)
+			err, info := cfg.Validate(t.Context())
+			require.NoError(t, err, info)
+			machine, err := cfg.ToMachineConfig("app", nil)
+			require.NoError(t, err)
+			require.Len(t, machine.Services, 1)
+			require.Len(t, machine.Services[0].Checks, 1)
+			check := machine.Services[0].Checks[0]
+			assert.Equal(t, fly.MustParseDuration("15s"), check.Interval)
+			assert.Equal(t, fly.MustParseDuration("2s"), check.Timeout)
+			assert.Equal(t, fly.MustParseDuration("5s"), check.GracePeriod)
+		})
+	}
+}
+
+func TestHTTPServiceCheckDurationCompatibility(t *testing.T) {
+	cfg, err := unmarshalTOML([]byte(`
+[[http_service.checks]]
+interval = 999999
+timeout = 500
+grace_period = 0
+[[http_service.checks]]
+interval = 15000000000
+timeout = 1000000
+grace_period = "15us"
+`))
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetMachinesPlatform())
+	require.Len(t, cfg.HTTPService.HTTPChecks, 2)
+	first, second := cfg.HTTPService.HTTPChecks[0], cfg.HTTPService.HTTPChecks[1]
+	assert.Equal(t, fly.MustParseDuration("999999ms"), first.Interval)
+	assert.Equal(t, fly.MustParseDuration("500ms"), first.Timeout)
+	assert.Equal(t, fly.MustParseDuration("0s"), first.GracePeriod)
+	assert.Equal(t, fly.MustParseDuration("15s"), second.Interval)
+	assert.Equal(t, fly.MustParseDuration("1ms"), second.Timeout)
+	assert.Equal(t, fly.MustParseDuration("15us"), second.GracePeriod)
+}
+
+func TestInvalidHTTPServiceChecks(t *testing.T) {
+	for _, check := range []string{`null`, `{"timeout":true}`, `{"interval":""}`} {
+		cfg, err := unmarshalJSON([]byte(`{"http_service":{"checks":[` + check + `]}}`))
+		require.NoError(t, err)
+		require.Error(t, cfg.SetMachinesPlatform(), check)
+	}
+}
+
 func TestNormalizeNestedYAMLMaps(t *testing.T) {
 	input := map[any]any{
 		"items": []any{map[any]any{"name": "worker", "enabled": true}},
