@@ -75,7 +75,7 @@ func (md *machineDeployment) stageGroup(ctx context.Context, name string, origin
 	if lease.Status != "success" || lease.Data.Version != old.Version {
 		return lm, fmt.Errorf("original Machine %s changed during deploy", old.ID)
 	}
-	if _, err := md.renewGroupLease(ctx, m); err != nil {
+	if _, err := md.renewGroupLease(ctx, m, lm.clock); err != nil {
 		return lm, err
 	}
 	deadline := time.Unix(lease.Data.ExpiresAt-1, 0)
@@ -100,13 +100,13 @@ func (md *machineDeployment) stageGroup(ctx context.Context, name string, origin
 	}
 	activate, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	if _, err := md.renewGroupLease(activate, m); err != nil {
+	if _, err := md.renewGroupLease(activate, m, lm.clock); err != nil {
 		return lm, err
 	}
 	if _, err := md.flapsClient.Start(activate, md.app.Name, m.ID, m.LeaseNonce); err != nil {
 		return lm, fmt.Errorf("starting staged Machine %s: %w", m.ID, err)
 	}
-	if _, err := md.renewGroupLease(activate, m); err != nil {
+	if _, err := md.renewGroupLease(activate, m, lm.clock); err != nil {
 		return lm, err
 	}
 	if err := md.flapsClient.Uncordon(activate, md.app.Name, m.ID, m.LeaseNonce); err != nil {

@@ -174,12 +174,17 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 		go gossh.DiscardRequests(requests)
 
 		for newChannel := range channels {
-			_, channelRequests, err := newChannel.Accept()
+			channel, channelRequests, err := newChannel.Accept()
 			if err != nil {
 				return
 			}
 			go func() {
 				for req := range channelRequests {
+					if req.Type == "exec" && strings.Contains(string(req.Payload), "close-before-reply") {
+						_ = channel.Close()
+
+						return
+					}
 					if req.Type == "exec" && strings.Contains(string(req.Payload), "wait-for-cancel") {
 						close(pending)
 						continue
@@ -199,6 +204,21 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { client.Close() })
+
+	t.Run("exec closes before reply", func(t *testing.T) {
+		sess, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		err = (&SessionIO{}).attach(t.Context(), sess, "close-before-reply")
+		if !errors.Is(err, io.EOF) || tracing.WorkflowErrorCodeFor(err) != tracing.WorkflowErrorSSHExecStart {
+			t.Fatalf("want an exec start failure wrapping EOF, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "may still have run") {
+			t.Fatalf("want a warning that the command may still have run, got %v", err)
+		}
+	})
 
 	for _, tc := range []struct {
 		name, command string
@@ -220,7 +240,14 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			recorder := tracetest.NewSpanRecorder()
 			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 			ctx, span := provider.Tracer("test").Start(ctx, "open_session")
-			err = (&SessionIO{AllocPTY: tc.pty}).attach(ctx, sess, tc.command)
+			// The server leaves rejected channels open. With output attached,
+			// waiting for it to close first would hang even past the deadline.
+			sessionIO := &SessionIO{AllocPTY: tc.pty, Stdout: testWriteCloser{io.Discard}, Stderr: testWriteCloser{io.Discard}}
+			timer := time.AfterFunc(5*time.Second, func() { _ = client.Close() })
+			err = sessionIO.attach(ctx, sess, tc.command)
+			if !timer.Stop() {
+				t.Fatal("timed out draining a rejected request")
+			}
 			span.End()
 			attrs := recorder.Ended()[0].Attributes()
 			if tc.name == "PTY" {

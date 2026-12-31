@@ -45,6 +45,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/terminal"
 	"github.com/superfly/macaroon/flyio/machinesapi"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -303,7 +304,34 @@ func newDockerClient(opts ...dockerclient.Opt) (*dockerclient.Client, error) {
 		}
 	})
 
-	return dockerclient.New(append(opts, fillVersion)...)
+	// waitForDaemon summarizes its pings on its caller's span instead.
+	skipWaitPings := dockerclient.WithTraceOptions(otelhttp.WithFilter(func(req *http.Request) bool {
+		return daemonWaitPingFrom(req.Context()) == nil
+	}))
+	recordWaitPing := dockerclient.WithHTTPResponseHook(func(resp *http.Response) {
+		if resp.Request == nil {
+			return
+		}
+		if ping := daemonWaitPingFrom(resp.Request.Context()); ping != nil {
+			ping.status = resp.StatusCode
+		}
+	})
+
+	return dockerclient.New(append(opts, fillVersion, skipWaitPings, recordWaitPing)...)
+}
+
+// daemonWaitPing marks the context of a ping that waitForDaemon repeats until
+// the daemon is ready. A span for each one would bury the rest of the trace.
+type daemonWaitPing struct {
+	status int // of the last response, 0 if there was none
+}
+
+type daemonWaitPingKey struct{}
+
+func daemonWaitPingFrom(ctx context.Context) *daemonWaitPing {
+	ping, _ := ctx.Value(daemonWaitPingKey{}).(*daemonWaitPing)
+
+	return ping
 }
 
 func dockerVersionForPing(ping *http.Request, opts []dockerclient.Opt) string {
@@ -544,11 +572,11 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 		if err != nil {
 			streams.StopProgressIndicator()
 			err = fmt.Errorf("failed building options: %w", err)
-			// The agent reports startup and probe failures. Keep reporting
+			// The agent reports startup, dialer and probe failures. Keep reporting
 			// other setup failures here, such as looking up the app.
 			code := tracing.WorkflowErrorCodeFor(err)
 			reportedProbe := code == tracing.WorkflowErrorWireGuardTunnelProbe || code == tracing.WorkflowErrorWireGuardTunnelUnavailable
-			if !reportedProbe && !agent.IsReportedStartError(err) {
+			if !reportedProbe && !agent.IsReportedStartError(err) && !agent.IsReportedTunnelError(err) {
 				captureError(err)
 			}
 
@@ -872,7 +900,27 @@ func buildRemoteClientOpts(ctx context.Context, apiClient flyutil.Client, appNam
 func waitForDaemon(parent context.Context, client *dockerclient.Client) (up bool, err error) {
 	ctx, cancel := context.WithTimeoutCause(parent, 5*time.Minute, fmt.Errorf("waiting for Docker daemon: %w", context.DeadlineExceeded)) // 5 minutes for daemon to become responsive (includes DNS propagation time)
 	defer cancel()
-	defer func() { tracing.RecordCancellation(ctx, trace.SpanFromContext(ctx)) }()
+
+	var (
+		pings, failedPings int
+		lastPingErr        error
+		lastPingStatus     int
+	)
+	defer func() {
+		span := trace.SpanFromContext(ctx)
+		tracing.RecordCancellation(ctx, span)
+		span.SetAttributes(
+			attribute.Int("docker.ping.count", pings),
+			attribute.Int("docker.ping.failed_count", failedPings),
+		)
+		if lastPingErr != nil {
+			// The error text can contain a proxy's whole response body.
+			span.SetAttributes(attribute.String("docker.ping.last_error_kind", builderRequestResult(lastPingErr)))
+			if lastPingStatus != 0 {
+				span.SetAttributes(attribute.Int("docker.ping.last_error_status_code", lastPingStatus))
+			}
+		}
+	}()
 
 	b := &backoff.Backoff{
 		Min:    50 * time.Millisecond,
@@ -888,8 +936,17 @@ func waitForDaemon(parent context.Context, client *dockerclient.Client) (up bool
 	)
 
 	for ctx.Err() == nil {
-		switch _, err := clientPing(parent, client); err {
+		pings++
+		ping := &daemonWaitPing{}
+		switch _, err := clientPing(context.WithValue(parent, daemonWaitPingKey{}, ping), client); err {
 		default:
+			// Interrupting the wait also fails the ping in flight.
+			if parent.Err() == nil {
+				failedPings++
+				lastPingErr = err
+				lastPingStatus = ping.status
+			}
+
 			if errors.Is(err, agent.ErrTunnelUnavailable) {
 				brokenTunnelErrors++
 			}

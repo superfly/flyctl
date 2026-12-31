@@ -15,7 +15,6 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flag/validation"
-	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/state"
 )
 
@@ -35,6 +34,7 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 		c.validateChecksSection,
 		c.validateServicesSection,
 		c.validateProcessesSection,
+		c.validateMountProcesses,
 		func() (string, error) { return c.validateMachineConversion(ctx) },
 		c.validateComputeMemory,
 		c.validateConsoleCommand,
@@ -84,6 +84,9 @@ func (c Config) WithoutLocalSources() *Config {
 		build.Compose = nil
 		c.Build = &build
 	}
+	// Machines keep their existing mount paths. Still validate the other
+	// settings even if a failed deploy stored a mount without a destination.
+	c.reuseMachineMounts = true
 
 	return &c
 }
@@ -91,6 +94,11 @@ func (c Config) WithoutLocalSources() *Config {
 func (c *Config) ValidateGroups(ctx context.Context, groups []string) (err error, extraInfo string) {
 	if len(groups) == 0 {
 		return c.Validate(ctx)
+	}
+	// Flatten drops mounts for unknown groups. A typo would look like
+	// an intentional volume removal to a deploy using --yes.
+	if info, err := c.validateMountProcesses(); err != nil {
+		return err, info
 	}
 	var config *Config
 	for _, group := range groups {
@@ -110,10 +118,8 @@ func (c *Config) ValidateGroups(ctx context.Context, groups []string) (err error
 func (c *Config) validateBuildStrategies() (extraInfo string, err error) {
 	buildStrats := c.BuildStrategies()
 	if len(buildStrats) > 1 {
-		// TODO: validate that most users are not affected by this and/or fixing this, then make it fail validation
-		msg := fmt.Sprintf("%s more than one build configuration found: [%s]", aurora.Yellow("WARN"), strings.Join(buildStrats, ", "))
-		extraInfo += msg + "\n"
-		sentry.CaptureException(errors.New(msg))
+		// This is for the user to resolve in fly.toml, so it's not sent to Sentry.
+		extraInfo += fmt.Sprintf("%s more than one build configuration found: [%s]\n", aurora.Yellow("WARN"), strings.Join(buildStrats, ", "))
 	}
 
 	return
@@ -259,6 +265,25 @@ func validateSingleServiceCheckDuration(d *fly.Duration, zeroOK bool, proto, des
 	return
 }
 
+func (c *Config) validateMountProcesses() (extraInfo string, err error) {
+	if c.reuseMachineMounts || c.flattened {
+		return
+	}
+
+	groups := c.ProcessNames()
+	for _, mount := range c.Mounts {
+		for _, group := range mount.Processes {
+			// An empty name selects the default process group.
+			if group != "" && !slices.Contains(groups, group) {
+				extraInfo += fmt.Sprintf("mount %q references unknown process group %q\n", mount.Source, group)
+				err = ErrInvalidApplicationConfig
+			}
+		}
+	}
+
+	return
+}
+
 func (c *Config) validateProcessesSection() (extraInfo string, err error) {
 	for processName, cmdStr := range c.Processes {
 		if cmdStr == "" {
@@ -298,8 +323,12 @@ func (c Config) PreviewMachineConfig(ctx context.Context, group string) (*fly.Ma
 
 func (c *Config) validateMachineConversion(ctx context.Context) (extraInfo string, err error) {
 	for _, name := range c.ProcessNames() {
-		if _, vErr := c.PreviewMachineConfig(ctx, name); vErr != nil {
+		machine, vErr := c.PreviewMachineConfig(ctx, name)
+		if vErr != nil {
 			extraInfo += fmt.Sprintf("Converting to machine in process group '%s' will fail because of: %s\n", name, vErr)
+			err = ErrInvalidApplicationConfig
+		} else if !c.flattened && !c.reuseMachineMounts && len(machine.Mounts) > 1 {
+			extraInfo += fmt.Sprintf("group '%s' has more than one [[mounts]] section defined\n", name)
 			err = ErrInvalidApplicationConfig
 		}
 	}
@@ -352,6 +381,18 @@ func (c *Config) validateMounts() (extraInfo string, err error) {
 	}
 
 	for _, m := range c.Mounts {
+		if !c.reuseMachineMounts && strings.TrimSpace(m.Source) == "" {
+			extraInfo += fmt.Sprintf("mount at %q has no source. Set source to the volume name in fly.toml\n", m.Destination)
+			err = ErrInvalidApplicationConfig
+		}
+
+		// The Machines API rejects this too, but only once a deploy creates or
+		// updates a Machine, and it calls the field "path".
+		if m.Destination == "" && !c.reuseMachineMounts {
+			extraInfo += fmt.Sprintf("mount '%s' has no destination; set it to the path to mount the volume at, such as destination = \"/data\"\n", m.Source)
+			err = ErrInvalidApplicationConfig
+		}
+
 		if m.InitialSize != "" {
 			v, vErr := helpers.ParseSize(m.InitialSize, units.FromHumanSize, units.GB)
 			switch {

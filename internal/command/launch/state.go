@@ -46,10 +46,20 @@ func newDefaultPlanSource(source string) *launchPlanSource {
 	}
 }
 
+// Keep Dockerfile scan inputs separate from [build]. Setting a build
+// strategy before the rescan would skip framework detection.
+type dockerfilePlan struct {
+	Target       string `json:"target,omitempty"`
+	CopiedConfig bool   `json:"copied_config,omitempty"`
+	ScannedPort  int    `json:"scanned_port,omitempty"`
+	Volume       string `json:"volume,omitempty"`
+}
+
 type LaunchManifest struct {
 	Plan       *plan.LaunchPlan  `json:"plan,omitempty"`
 	PlanSource *launchPlanSource `json:"plan_source,omitempty"`
 	Config     *appconfig.Config `json:"config,omitempty"`
+	Dockerfile *dockerfilePlan   `json:"dockerfile,omitempty"`
 }
 
 type launchState struct {

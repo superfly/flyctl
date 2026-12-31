@@ -154,7 +154,7 @@ const rollingStrategyMaxConcurrentGroups = 16
 // Each intended recovery-enabled update gets a fresh ID that its retries share.
 const deployUpdateIDMetadataKey = "fly_flyctl_deploy_update_id"
 
-func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, originalAppState, oldAppState, newAppState *AppState, statusLogger statuslogger.StatusLogger, settings updateMachineSettings) error {
+func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, originalAppState, oldAppState, newAppState *AppState, statusLogger statuslogger.StatusLogger, settings updateMachineSettings) (resultErr error) {
 	ctx, span := tracing.GetTracer().Start(
 		ctx, "update_machines_w_recovery",
 		trace.WithAttributes(attribute.Bool("push_forward", settings.pushForward)),
@@ -342,6 +342,14 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			if err != nil {
 				fmt.Fprintln(md.io.ErrOut, "Failed to release leases:", err)
 				tracing.RecordErrorEvent(ctx, span, err)
+
+				return
+			}
+			// Only the first serial grant can prove that no sibling failure
+			// was lost. Keep retries and failed cleanup visible too.
+			var conflict *leaseVersionConflict
+			if attempts == 1 && ctx.Err() == nil && errors.As(resultErr, &conflict) && conflict.isolated {
+				resultErr = flyerr.Expected(resultErr)
 			}
 		}()
 
@@ -759,8 +767,11 @@ func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []ma
 			if lease == nil || lease.Data == nil || m.LeaseNonce == "" || lease.Data.Nonce != m.LeaseNonce {
 				return fmt.Errorf("lost lease for Machine %s, rerun the deploy", m.ID)
 			}
+			if m.Version != "" && lease.Data.Version == "" {
+				return fmt.Errorf("missing lease version for Machine %s", m.ID)
+			}
 			if lease.Data.Version != m.Version || (m.Version != pair.newMachine.Version && !hasDeployUpdate(m.Config, pair.newMachine.Config)) {
-				return fmt.Errorf("Machine %s changed while acquiring leases, rerun the deploy", m.ID)
+				return &leaseVersionConflict{machineID: m.ID}
 			}
 
 			return nil
@@ -773,6 +784,15 @@ func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []ma
 
 	// Only an existing recovery loop can retry. Never write on a failed check.
 	return transientErr
+}
+
+type leaseVersionConflict struct {
+	machineID string
+	isolated  bool
+}
+
+func (e *leaseVersionConflict) Error() string {
+	return fmt.Sprintf("Machine %s changed while acquiring leases, rerun the deploy", e.machineID)
 }
 
 // Rolling deploys of the same set must agree on one lease before acquiring
@@ -854,8 +874,14 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 		}
 
 		machine.LeaseNonce = lease.Data.Nonce
+		if first >= 0 && lease.Data.Version == "" {
+			return &unrecoverableError{err: fmt.Errorf("missing lease version for Machine %s", machine.ID)}
+		}
 		if first >= 0 && (lease.Data.Version != machine.Version || machineTuple.newMachine.Version != machine.Version) {
-			return &unrecoverableError{err: fmt.Errorf("Machine %s changed while acquiring leases, rerun the deploy", machine.ID)}
+			return &unrecoverableError{err: &leaseVersionConflict{
+				machineID: machine.ID,
+				isolated:  machineTuple == &machineTuples[first] && machineTuple.newMachine.Version == machine.Version,
+			}}
 		}
 		lm := mach.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, machine, false, time.Unix(lease.Data.ExpiresAt, 0))
 		machineTuple.leaseOwner = lm
@@ -1235,6 +1261,7 @@ func (md *machineDeployment) destroyMachine(ctx context.Context, machineID strin
 func (md *machineDeployment) clearMachineLease(ctx context.Context, machID, leaseNonce string, owner mach.LeasableMachine) error {
 	// TODO: remove this when the flaps retry work is done
 	attempts := 0
+	missing := 0
 	for {
 		var err error
 		if attempts == 0 && owner != nil {
@@ -1248,6 +1275,15 @@ func (md *machineDeployment) clearMachineLease(ctx context.Context, machID, leas
 		}
 		if err == nil {
 			return nil
+		}
+		// The lease is already gone when we destroyed the Machine, or when an
+		// earlier attempt went through but its reply was lost. A single 404 can
+		// be wrong, so ask twice.
+		if strings.Contains(err.Error(), "lease not found") {
+			missing++
+			if missing == 2 {
+				return nil
+			}
 		}
 		attempts += 1
 		if attempts > 5 {

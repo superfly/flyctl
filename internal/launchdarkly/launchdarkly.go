@@ -97,11 +97,12 @@ func NewClient(ctx context.Context, userInfo UserInfo) (*Client, error) {
 	timeoutCtx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, fmt.Errorf("initializing user feature flags: %w", context.DeadlineExceeded))
 	defer cancel()
 	// we don't really care if this errors or not, but it's good to at least try
-	if err := ldClient.updateFeatureFlags(timeoutCtx); err != nil {
-		logger.Debugf("update feature flags failed: %s", err)
+	fetchErr := ldClient.updateFeatureFlags(timeoutCtx)
+	if fetchErr != nil {
+		logger.Debugf("update feature flags failed: %s", fetchErr)
 	}
 
-	go ldClient.monitor(ctx)
+	go ldClient.monitor(ctx, fetchErr == nil)
 
 	return ldClient, nil
 }
@@ -139,26 +140,36 @@ func NewServiceClient() (*Client, error) {
 	timeoutCtx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, fmt.Errorf("initializing service feature flags: %w", context.DeadlineExceeded))
 	defer cancel()
 	// we don't really care if this errors or not, but it's good to at least try
-	if err := ldClient.updateFeatureFlags(timeoutCtx); err != nil {
-		logger.Debugf("update feature flags failed: %s", err)
+	fetchErr := ldClient.updateFeatureFlags(timeoutCtx)
+	if fetchErr != nil {
+		logger.Debugf("update feature flags failed: %s", fetchErr)
 	}
 
-	go ldClient.monitor(ctx)
+	go ldClient.monitor(ctx, fetchErr == nil)
 
 	return ldClient, nil
 }
 
-func (ldClient *Client) monitor(ctx context.Context) {
+// monitor polls for flag changes until ctx ends. fetched says the caller has
+// just fetched the flags, so the first poll can wait; if not, it runs at once.
+func (ldClient *Client) monitor(ctx context.Context, fetched bool) {
 	logger := logger.MaybeFromContext(ctx)
 
 	for {
-		err := ldClient.updateFeatureFlags(ctx)
-		if err != nil && logger != nil {
-			logger.Debug("Failed to update feature flags from LaunchDarkly: ", err)
+		if !fetched {
+			err := ldClient.updateFeatureFlags(ctx)
+			if err != nil && logger != nil {
+				logger.Debug("Failed to update feature flags from LaunchDarkly: ", err)
+			}
 		}
+		fetched = false
 
 		// the launchdarkly docs recommend polling every 30 seconds
-		time.Sleep(30 * time.Second)
+		select {
+		case <-time.After(30 * time.Second):
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -209,6 +220,13 @@ func (ldClient *Client) updateFeatureFlags(ctx context.Context) error {
 		return err
 	}
 	defer response.Body.Close()
+
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		err := fmt.Errorf("fetching feature flags: unexpected HTTP status %d", response.StatusCode)
+		tracing.RecordErrorEvent(ctx, span, err)
+
+		return err
+	}
 
 	var flags map[string]FeatureFlag
 	if err := json.NewDecoder(response.Body).Decode(&flags); err != nil {

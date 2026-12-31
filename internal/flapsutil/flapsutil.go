@@ -3,6 +3,7 @@ package flapsutil
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 
 	fly "github.com/superfly/fly-go"
@@ -38,7 +39,7 @@ func NewClientWithOptions(ctx context.Context, opts flaps.NewClientOpts) (*flaps
 	if opts.Transport == nil {
 		opts.Transport = http.DefaultTransport
 	}
-	opts.Transport = tracing.NewTransport(startTransport{requestauth.Transport(appLookupTransport{opts.Transport})})
+	opts.Transport = tracing.NewTransport(singleAttemptTransport{requestauth.Transport(appLookupTransport{opts.Transport})})
 
 	return flaps.NewWithOptions(ctx, opts)
 }
@@ -52,23 +53,51 @@ func WithSingleStart(ctx context.Context, event string) context.Context {
 	return context.WithValue(fly.WithoutHTTPRetries(ctx), startEventKey{}, event)
 }
 
-type startTransport struct{ next http.RoundTripper }
+type launchRenewalKey struct{}
 
-func (t startTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if event, ok := req.Context().Value(startEventKey{}).(string); ok {
-		if req.Response != nil {
-			if req.Body != nil {
-				_ = req.Body.Close()
-			}
-			return nil, errors.New("refusing to redirect a Machine start")
+// WithLaunchRenewal requires a fresh grant. A redirect can turn the POST
+// into a GET that returns the old lease with the same nonce and version.
+func WithLaunchRenewal(ctx context.Context) context.Context {
+	return context.WithValue(ctx, launchRenewalKey{}, true)
+}
+
+type singleAttemptTransport struct{ next http.RoundTripper }
+
+func (t singleAttemptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	event, start := req.Context().Value(startEventKey{}).(string)
+	delay, deleting := req.Context().Value(appDeleteKey{}).(*string)
+	if req.Response != nil && (start || deleting) {
+		if req.Body != nil {
+			_ = req.Body.Close()
 		}
-		if event != "" {
-			req = req.Clone(req.Context())
-			req.Header.Set("Fly-Machine-Start-From-Event", event)
+		if deleting {
+			return nil, errors.New("refusing to redirect an app deletion")
+		}
+
+		return nil, errors.New("refusing to redirect a Machine start")
+	}
+	if event != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Fly-Machine-Start-From-Event", event)
+	}
+
+	resp, err := t.next.RoundTrip(req)
+	if err == nil && req.Context().Value(launchRenewalKey{}) == true && resp.StatusCode < http.StatusBadRequest {
+		if (req.Method == http.MethodPost && resp.StatusCode == http.StatusCreated) ||
+			(req.Method == http.MethodGet && resp.StatusCode == http.StatusOK) {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+
+		return nil, fmt.Errorf("unexpected status %d renewing a Machine launch lease", resp.StatusCode)
+	}
+	if deleting && err == nil && resp.StatusCode == http.StatusTooManyRequests {
+		if values := resp.Header.Values("Retry-After"); len(values) == 1 {
+			*delay = values[0]
 		}
 	}
 
-	return t.next.RoundTrip(req)
+	return resp, err
 }
 
 func Launch(ctx context.Context, client FlapsClient, appName string, builder fly.LaunchMachineInput) (out *fly.Machine, err error) {

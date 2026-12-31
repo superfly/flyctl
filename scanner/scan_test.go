@@ -133,11 +133,63 @@ func TestScanDockerfilePort(t *testing.T) {
 		{name: "first EXPOSE wins", dockerfile: "FROM alpine\nEXPOSE 4000\nEXPOSE 5000\n", want: 4000},
 		{name: "no EXPOSE", dockerfile: "FROM alpine\n", want: 8080},
 		{name: "commented out", dockerfile: "FROM alpine\n# EXPOSE 3000\n", want: 8080},
+		{name: "lowercase", dockerfile: "from alpine\nexpose 3000\n", want: 3000},
+		{name: "indented", dockerfile: "FROM alpine\n \tEXPOSE\t3000 \n", want: 3000},
+		{name: "continuation", dockerfile: "FROM alpine\nEXPOSE \\\n  3000\n", want: 3000},
+		{name: "variable", dockerfile: "FROM alpine\nEXPOSE $PORT\n", want: 8080},
+		{name: "inside a heredoc", dockerfile: "FROM alpine\nRUN <<EOF\n  expose 3000\nEOF\n", want: 8080},
+		{name: "port range", dockerfile: "FROM alpine\nexpose 3000-3005\n", want: 3000},
+		{name: "UDP port", dockerfile: "FROM alpine\nexpose 5353/udp 3000\n", want: 3000},
+		{name: "uppercase after lowercase", dockerfile: "FROM alpine\nexpose 4000\nEXPOSE 3000\n", want: 3000},
+		{name: "uppercase in a Dockerfile that doesn't parse", dockerfile: "FROM alpine\nENV broken\nEXPOSE 3000\n", want: 3000},
+		{name: "discarded stage", dockerfile: "FROM node AS build\nEXPOSE 5173\nFROM nginxinc/nginx-unprivileged\n", want: 8080},
+		{name: "inherited stage", dockerfile: "FROM node AS base\nexpose 3000\nFROM node AS build\nexpose 5173\nFROM Base\n", want: 3000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			si := scanFiles(t, map[string]string{"Dockerfile": tc.dockerfile})
 			require.NotNil(t, si)
 			assert.Equal(t, tc.want, si.Port)
+		})
+	}
+}
+
+func TestScanDockerfileVolume(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dockerfile string
+		wantName   string
+		wantPath   string
+	}{
+		{name: "plain", dockerfile: "VOLUME /var/data", wantName: "data", wantPath: "/var/data"},
+		{name: "JSON", dockerfile: `VOLUME [ "/data" ]`, wantName: "data", wantPath: "/data"},
+		{name: "first VOLUME wins", dockerfile: "VOLUME /one\nVOLUME /two", wantName: "one", wantPath: "/one"},
+		{name: "lowercase", dockerfile: "volume /data", wantName: "data", wantPath: "/data"},
+		{name: "hyphen", dockerfile: "VOLUME /var/lib/my-data", wantName: "my_data", wantPath: "/var/lib/my-data"},
+		{name: "hyphen in JSON", dockerfile: `VOLUME ["/var/lib/my-data"]`, wantName: "my_data", wantPath: "/var/lib/my-data"},
+		{name: "dots", dockerfile: "VOLUME /app/.data.d", wantName: "data_d", wantPath: "/app/.data.d"},
+		{name: "trailing slash", dockerfile: "VOLUME /data/", wantName: "data", wantPath: "/data"},
+		{name: "uppercase path", dockerfile: "VOLUME /My-Data", wantName: "my_data", wantPath: "/My-Data"},
+		{name: "long name", dockerfile: "VOLUME /a-23456789b123456789c123456789d", wantName: "a_23456789b123456789c123456789", wantPath: "/a-23456789b123456789c123456789d"},
+		{name: "uppercase after lowercase", dockerfile: "volume /one\nVOLUME /two", wantName: "two", wantPath: "/two"},
+		{name: "inherited stage", dockerfile: "VOLUME /tmp/.cache\nFROM alpine AS base\nvolume /data\nFROM base", wantName: "data", wantPath: "/data"},
+		{name: "discarded stage", dockerfile: "VOLUME /cache\nFROM alpine"},
+		{name: "no usable name", dockerfile: "VOLUME /app/-_"},
+		{name: "root", dockerfile: "VOLUME /"},
+		{name: "relative path", dockerfile: "VOLUME data"},
+		{name: "variable", dockerfile: "VOLUME /app/$DATA_DIR"},
+		{name: "two paths", dockerfile: "VOLUME /one /two"},
+		{name: "two paths in JSON", dockerfile: `VOLUME ["/one", "/two"]`},
+		{name: "inside a heredoc", dockerfile: "RUN <<EOF\n  volume /data\nEOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			si := scanFiles(t, map[string]string{"Dockerfile": "FROM alpine\n" + tc.dockerfile + "\n"})
+			require.NotNil(t, si)
+			if tc.wantPath == "" {
+				assert.Empty(t, si.Volumes)
+
+				return
+			}
+			assert.Equal(t, []Volume{{Source: tc.wantName, Destination: tc.wantPath}}, si.Volumes)
 		})
 	}
 }

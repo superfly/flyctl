@@ -2,15 +2,21 @@ package agent_test
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	getsentry "github.com/getsentry/sentry-go"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/superfly/flyctl/agent"
+	"github.com/superfly/flyctl/agent/internal/proto"
+	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/filemu"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -59,4 +65,55 @@ func TestAgentLockReportedOnce(t *testing.T) {
 	require.NoError(t, err)
 	defer unlock()
 	bringUp(context.DeadlineExceeded)
+}
+
+func TestAgentReadyDuringStartLockContention(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix socket")
+	}
+	t.Chdir(t.TempDir())
+	t.Setenv(agent.SocketPathEnvKey, "test.sock")
+	t.Setenv(agent.IsolatedEnvKey, "0")
+	t.Setenv(agent.TokenModeEnvKey, "1")
+	ios, _, _, _ := iostreams.Test()
+	ctx, cancel := context.WithTimeout(testBringUpContext(t, ios), 5*time.Second)
+	defer cancel()
+	unlock, err := filemu.Lock(ctx, "test.sock.start.lock")
+	require.NoError(t, err)
+	defer unlock()
+
+	listener, err := net.Listen("unix", "test.sock")
+	require.NoError(t, err)
+	defer listener.Close()
+	ready, err := json.Marshal(agent.PingResponse{Version: buildinfo.Version().String(), TokenMode: true})
+	require.NoError(t, err)
+	go func() {
+		for _, reply := range []string{"err starting", "ok " + string(ready)} {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			request, err := proto.Read(conn)
+			if err == nil && string(request) == "ping" {
+				_ = proto.Write(conn, reply)
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	reports := 0
+	client, err := getsentry.NewClient(getsentry.ClientOptions{BeforeSend: func(*getsentry.Event, *getsentry.EventHint) *getsentry.Event {
+		reports++
+		return nil
+	}})
+	require.NoError(t, err)
+	hub := getsentry.CurrentHub()
+	previous := hub.Client()
+	hub.BindClient(client)
+	defer hub.BindClient(previous)
+
+	c, err := agent.Establish(ctx, nil)
+	require.NoError(t, err)
+	require.NotNil(t, c)
+	require.Zero(t, reports)
 }

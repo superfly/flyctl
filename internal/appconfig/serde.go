@@ -113,7 +113,7 @@ func (c *Config) WriteTo(w io.Writer, format string) (int64, error) {
 }
 
 func (c *Config) WriteToFile(filename string) (err error) {
-	if err = helpers.MkdirAll(filename); err != nil {
+	if err = os.MkdirAll(filepath.Dir(filename), 0o777); err != nil {
 		return
 	}
 
@@ -127,7 +127,11 @@ func (c *Config) WriteToFile(filename string) (err error) {
 		}
 	}()
 
-	_, err = c.WriteTo(file, strings.TrimLeft(strings.ToLower(filepath.Ext(filename)), "."))
+	format := strings.TrimPrefix(strings.ToLower(filepath.Ext(filename)), ".")
+	if format == "" {
+		format = "toml"
+	}
+	_, err = c.WriteTo(file, format)
 
 	return
 }

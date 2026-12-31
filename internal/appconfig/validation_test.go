@@ -39,16 +39,12 @@ func TestConfigValidateRedactsMalformedDockerfileURL(t *testing.T) {
 	err, output := cfg.Validate(context.Background())
 
 	require.NoError(t, err)
+	assert.Contains(t, output, "more than one build configuration found")
 	assert.Contains(t, output, `the "invalid URL" dockerfile`)
 	assert.NotContains(t, output, "user:pass@")
 	assert.NotContains(t, output, "token=secret")
 	assert.NotContains(t, output, "#fragment")
-	require.NotNil(t, captured)
-	require.NotEmpty(t, captured.Exception)
-	assert.Contains(t, captured.Exception[0].Value, "invalid URL")
-	assert.NotContains(t, captured.Exception[0].Value, "user:pass@")
-	assert.NotContains(t, captured.Exception[0].Value, "token=secret")
-	assert.NotContains(t, captured.Exception[0].Value, "#fragment")
+	assert.Nil(t, captured, "a warning the user resolves in fly.toml is not a Sentry event")
 }
 
 func _getValidationContext(t *testing.T) context.Context {
@@ -74,6 +70,28 @@ func TestValidateMachineConversionReportsGuestError(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidApplicationConfig)
 	require.Contains(t, extra, "process group 'app'")
 	require.Contains(t, extra, "not-a-size")
+}
+
+func TestValidateMountProcesses(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Processes = map[string]string{"worker": "run", "web": "serve"}
+	cfg.Mounts = []Mount{{Source: "data", Destination: "/data", Processes: []string{"workre"}}}
+
+	for _, groups := range [][]string{nil, {"worker"}} {
+		err, info := cfg.ValidateGroups(t.Context(), groups)
+		require.Error(t, err)
+		require.Contains(t, info, "workre")
+		require.Contains(t, info, "data")
+
+		err, info = cfg.WithoutLocalSources().ValidateGroups(t.Context(), groups)
+		require.NoError(t, err, info)
+	}
+
+	for _, processes := range [][]string{nil, {""}, {"web", "worker"}} {
+		cfg.Mounts[0].Processes = processes
+		err, info := cfg.Validate(t.Context())
+		require.NoError(t, err, info)
+	}
 }
 
 func TestConfig_ValidateGroups(t *testing.T) {
@@ -107,6 +125,82 @@ func TestConfig_ValidateMounts(t *testing.T) {
 	err, x = cfg.ValidateGroups(ctx, []string{"app"})
 	require.Error(t, err, x)
 	require.Contains(t, x, "group 'app' has more than one [[mounts]] section defined")
+}
+
+func TestValidateOneMountPerProcessGroup(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{
+		{Source: "data", Destination: "/data"},
+		{Source: "logs", Destination: "/logs"},
+	}
+	err, info := cfg.Validate(t.Context())
+	require.Error(t, err)
+	require.Contains(t, info, "group 'app' has more than one [[mounts]]")
+
+	cfg.Processes = map[string]string{"web": "serve", "worker": "run"}
+	cfg.Mounts[0].Processes = []string{"web", "worker"}
+	cfg.Mounts[1].Processes = []string{"worker"}
+	err, info = cfg.Validate(t.Context())
+	require.Error(t, err)
+	require.Contains(t, info, "group 'worker' has more than one [[mounts]]")
+	err, info = cfg.ValidateGroups(t.Context(), []string{"web"})
+	require.NoError(t, err, info)
+	err, info = cfg.WithoutLocalSources().Validate(t.Context())
+	require.NoError(t, err, info)
+
+	cfg.Mounts[0].Processes = []string{"web"}
+	err, info = cfg.Validate(t.Context())
+	require.NoError(t, err, info)
+}
+
+func TestConfigValidateMountDestination(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{{Source: "data", Destination: "/data"}}
+	info, err := cfg.validateMounts()
+	require.NoError(t, err)
+	require.Empty(t, info)
+
+	cfg.Mounts = []Mount{{Source: "data"}}
+	info, err = cfg.validateMounts()
+	require.ErrorIs(t, err, ErrInvalidApplicationConfig)
+	require.Contains(t, info, "mount 'data' has no destination")
+
+	restart := cfg.WithoutLocalSources()
+	err, info = restart.ValidateGroups(t.Context(), []string{"app"})
+	require.NoError(t, err, info)
+	require.Equal(t, []Mount{{Source: "data"}}, cfg.Mounts)
+	require.Equal(t, cfg.Mounts, restart.Mounts)
+}
+
+func TestValidateMountSource(t *testing.T) {
+	cfg := NewConfig()
+	for _, source := range []string{"", "  "} {
+		cfg.Mounts = []Mount{{Source: source, Destination: "/data"}}
+		for _, groups := range [][]string{nil, {"app"}} {
+			err, info := cfg.ValidateGroups(t.Context(), groups)
+			require.Error(t, err)
+			require.Contains(t, info, "has no source")
+			require.Contains(t, info, "/data")
+
+			err, info = cfg.WithoutLocalSources().ValidateGroups(t.Context(), groups)
+			require.NoError(t, err, info)
+		}
+	}
+
+	cfg.Mounts[0].Source = "data"
+	err, info := cfg.Validate(t.Context())
+	require.NoError(t, err, info)
+}
+
+func TestStoredMountStillValidatesSizeAndRetention(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Mounts = []Mount{{Source: "data", InitialSize: "bogus", SnapshotRetention: new(61)}}
+
+	err, info := cfg.WithoutLocalSources().Validate(t.Context())
+	require.Error(t, err)
+	require.Contains(t, info, "initial_size")
+	require.Contains(t, info, "snapshot_retention")
+	require.NotContains(t, info, "has no destination")
 }
 
 func TestConfigValidateServiceChecksWithoutPort(t *testing.T) {

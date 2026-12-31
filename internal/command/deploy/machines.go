@@ -26,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -69,6 +70,8 @@ type MachineDeploymentArgs struct {
 	SkipReleaseCommand bool
 	MaxUnavailable     *float64
 	RestartOnly        bool
+	// SawLaunchMachine records a Launch Machine seen before planning a restart.
+	SawLaunchMachine bool
 	// IgnoreYesFlag stops a --yes on the running command from answering the
 	// deployment's prompts, for commands that take --yes for other reasons.
 	IgnoreYesFlag         bool
@@ -165,6 +168,8 @@ type machineDeployment struct {
 	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
+	sawLaunchEarlier      bool
+	noLaunchMachines      bool
 	releaseCommandMachine machine.MachineSet
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
 	availableVolumeCounts map[string]map[string]int
@@ -184,6 +189,7 @@ type machineDeployment struct {
 	restartOnly           bool
 	ignoreYesFlag         bool
 	waitTimeout           time.Duration
+	defaultWait           bool
 	stopSignal            string
 	leaseTimeout          time.Duration
 	leaseDelayBetween     time.Duration
@@ -288,6 +294,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	}
 
 	var waitTimeout time.Duration
+	var defaultWait bool
 	switch {
 	case args.WaitTimeout != nil:
 		waitTimeout = *args.WaitTimeout
@@ -295,6 +302,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		waitTimeout = appConfig.Deploy.WaitTimeout.Duration
 	default:
 		waitTimeout = DefaultWaitTimeout
+		defaultWait = true
 	}
 
 	var releaseCmdTimeout time.Duration
@@ -339,9 +347,11 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		skipDNSChecks:         args.SkipDNSChecks,
 		skipReleaseCommand:    args.SkipReleaseCommand,
 		restartOnly:           args.RestartOnly,
+		sawLaunchEarlier:      args.SawLaunchMachine,
 		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
+		defaultWait:           defaultWait,
 		stopSignal:            args.StopSignal,
 		leaseTimeout:          leaseTimeout,
 		leaseDelayBetween:     leaseDelayBetween,
@@ -378,7 +388,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 
 		return nil, err
 	}
-	if err := md.setImg(ctx); err != nil {
+	// Compose image recovery can still find a Launch Machine.
+	err = md.setImg(ctx)
+	if md.restartOnly && md.isFirstDeploy && !md.updateOnly && md.noLaunchMachines {
+		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so there are none to update. Learn more at \nhttps://docs.fly.io/launch\n\n", md.colorize.Yellow("[WARNING]"))
+	}
+	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to set img")
 
 		return nil, err
@@ -439,6 +454,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		return err
 	}
 
+	initiallyEmpty := !md.sawLaunchEarlier && len(machines) == 0
 	missingGroups := md.missingProcessGroups(machines)
 	if md.strategy == "bluegreen" && len(missingGroups) > 0 && (md.app.Deployed() || md.app.MachineCount > 0 || len(machines) > 0) {
 		terminal.Debugf("Machine list omitted configured process groups %s; refreshing before deploy\n", strings.Join(missingGroups, ", "))
@@ -531,8 +547,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		md.retainFilteredMachine(m)
 	}
 
+	// The refresh or the active list can find a Launch Machine missing
+	// from an earlier read. Only claim there are none if the lists agree.
+	md.noLaunchMachines = initiallyEmpty && nMachines == 0 && !slices.ContainsFunc(activeMachines, (*fly.Machine).IsFlyAppsPlatform)
 	if nMachines == 0 && len(activeMachines) > 0 {
-		if !md.updateOnly {
+		if !md.updateOnly && !md.restartOnly {
 			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
 		}
 		md.isFirstDeploy = true
@@ -819,11 +838,11 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 						switch confirmed, err := prompt.Confirm(ctx, "Do you still want to continue and detach the volume? This will replace the machine."); {
 						case err == nil:
 							if !confirmed {
-								return fmt.Errorf(
+								return flyerr.Expected(fmt.Errorf(
 									"deployment cancelled: machine %s [%s] has a volume mounted but app config does not specify a volume; "+
 										"remove the volume from the machine or add a [mounts] section to fly.toml",
 									m.ID, groupName,
-								)
+								))
 							}
 						case prompt.IsNonInteractive(err):
 							return prompt.NonInteractiveError(fmt.Sprintf(
@@ -846,11 +865,12 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				if mms := mConfig.Mounts; len(mms) > 0 && mntSrc != "" && mms[0].Name != "" && mntSrc != mms[0].Name {
 					// TODO: Changed the attached volume to an existing machine is not possible, but it could replace the machine
 					// by another running on the same zone than the new volume.
-					return fmt.Errorf(
+					// This is for the user to resolve in fly.toml, so it's not sent to Sentry.
+					return flyerr.Expected(fmt.Errorf(
 						"machine %s [%s] has volume %s named %q attached, but fly.toml specifies mount source %q; "+
 							"deploy cannot switch volumes on an existing Machine. To keep using this volume, set the mount source to %q",
 						m.ID, groupName, mms[0].Volume, mms[0].Name, mntSrc, mms[0].Name,
-					)
+					))
 				}
 			}
 
@@ -872,6 +892,7 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				}
 				if len(missing) > 0 {
 					// TODO: May change this by a prompt to create new volumes right away (?)
+					// A matching volume may be on an unreachable host.
 					return fmt.Errorf(
 						"Process group '%s' needs volumes with name '%s' to fulfill mounts defined in fly.toml; "+
 							"Run `fly volume create %s -r REGION -n COUNT` for the following regions and counts: %s",
@@ -881,6 +902,10 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 			}
 
 		case false:
+			// --update-only leaves groups without Machines empty.
+			if md.updateOnly {
+				continue
+			}
 			// Check if there are unattached volumes for new groups with mounts
 			for _, m := range groupConfig.Mounts {
 				region := md.appConfig.PrimaryRegion
@@ -896,6 +921,13 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 	return nil
 }
 
+// NoCurrentReleaseError records whether all lookups agreed there were no Launch Machines.
+type NoCurrentReleaseError struct {
+	NoLaunchMachines bool
+}
+
+func (*NoCurrentReleaseError) Error() string { return "app has no current release" }
+
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
 		return md.setComposeImageRole(ctx)
@@ -903,7 +935,11 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
 	if err == nil && release != nil {
-		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
+		recovery := composeRecovery{appName: md.app.Name}
+		md.img, md.composeProjectImage, err = md.restartImage(ctx, release, &recovery)
+		if recovery.sawLaunchMachine {
+			md.noLaunchMachines = false
+		}
 		if err != nil || md.img != "" {
 			return err
 		}
@@ -912,7 +948,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if err == nil {
-		err = errors.New("app has no current release")
+		err = &NoCurrentReleaseError{NoLaunchMachines: md.noLaunchMachines}
 	}
 	var image string
 	var fallback []*fly.MachineConfig

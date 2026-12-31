@@ -31,8 +31,13 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 	scannerConfig := &scanner.ScannerConfig{
 		ExistingPort: existingPort,
 		HasStatics:   len(appConfig.Statics) > 0,
+		CopiedConfig: copyConfig,
+		BuildTarget:  appConfig.DockerBuildTarget(),
 		Mode:         "launch",
 		Colorize:     io.ColorScheme(),
+	}
+	if flag.IsSpecified(ctx, "build-target") {
+		scannerConfig.BuildTarget = flag.GetString(ctx, "build-target")
 	}
 	if flag.IsSpecified(ctx, "internal-port") {
 		if port := flag.GetInt(ctx, "internal-port"); port > 0 {
@@ -86,6 +91,13 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 		}
 
 		return srcInfo, build, nil
+	}
+
+	// A saved local Dockerfile path also counts as a build strategy.
+	if flag.GetString(ctx, "from-manifest") != "" && plan.GetPlanStep(ctx) == "" && filepath.IsLocal(appConfig.Dockerfile()) {
+		srcInfo, err = scanner.ScanDockerfile(filepath.Join(workingDir, appConfig.Dockerfile()), scannerConfig)
+
+		return srcInfo, appConfig.Build, err
 	}
 
 	if strategies := appConfig.BuildStrategies(); len(strategies) > 0 {

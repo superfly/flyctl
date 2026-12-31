@@ -20,6 +20,11 @@ import (
 	"github.com/superfly/flyctl/internal/requestauth/authtest"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/uiex"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.uber.org/mock/gomock"
 )
 
@@ -190,6 +195,82 @@ func TestValidateBuilderNotStarted(t *testing.T) {
 	assert.NotNil(t, machine, "Go functions usually return either a value or an error, but this is not")
 }
 
+func recordBuilderSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	return recorder
+}
+
+func builderSpan(t *testing.T, recorder *tracetest.SpanRecorder, name string) sdktrace.ReadOnlySpan {
+	t.Helper()
+
+	for _, span := range recorder.Ended() {
+		if span.Name() == name {
+			return span
+		}
+	}
+	require.Failf(t, "span not recorded", "no span named %q", name)
+
+	return nil
+}
+
+// A missing or stopped builder is a normal start to a remote build, so it must
+// not mark the validate_builder span as failed.
+func TestValidateBuilderTrace(t *testing.T) {
+	started := &fly.Machine{ID: "started", State: "started"}
+	stopped := &fly.Machine{ID: "stopped", State: "stopped"}
+
+	tests := []struct {
+		name       string
+		app        *flaps.App
+		machines   []*fly.Machine
+		wantErr    error
+		wantState  string
+		wantStatus codes.Code
+		wantEvents []string
+	}{
+		{"no app", nil, nil, NoBuilderApp, "", codes.Unset, []string{"no builder app"}},
+		{"started machine", &flaps.App{}, []*fly.Machine{started}, nil, "started", codes.Unset, nil},
+		{"stopped machine", &flaps.App{}, []*fly.Machine{stopped}, BuilderMachineNotStarted, "stopped", codes.Unset, nil},
+		{"two machines", &flaps.App{}, []*fly.Machine{stopped, stopped}, InvalidMachineCount, "", codes.Error, []string{"exception"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := recordBuilderSpans(t)
+			ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
+				ListFunc: func(ctx context.Context, appName, state string) ([]*fly.Machine, error) {
+					return tt.machines, nil
+				},
+			})
+			p := NewProvisionerUiexOrg(&uiex.Organization{})
+			p.useVolume = false
+
+			_, err := p.validateBuilder(ctx, tt.app)
+			require.ErrorIs(t, err, tt.wantErr)
+
+			span := builderSpan(t, recorder, "validate_builder")
+			assert.Equal(t, tt.wantStatus, span.Status().Code)
+			var events []string
+			for _, event := range span.Events() {
+				events = append(events, event.Name)
+			}
+			assert.Equal(t, tt.wantEvents, events)
+			if tt.wantState != "" {
+				assert.Contains(t, span.Attributes(), attribute.String("builder_machine_state", tt.wantState))
+			}
+		})
+	}
+}
+
 func TestValidateBuilderKind(t *testing.T) {
 	buildkitMachine := &fly.Machine{ID: "buildkit", State: "started", Config: &fly.MachineConfig{
 		Services: []fly.MachineService{{InternalPort: buildkitGRPCPort}},
@@ -242,6 +323,7 @@ func TestValidateBuilderKind(t *testing.T) {
 
 func TestDepotFallbackPreservesInvalidSharedBuilder(t *testing.T) {
 	for _, recreate := range []bool{false, true} {
+		recorder := recordBuilderSpans(t)
 		ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
 			ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
 				return []flaps.App{{Name: "shared-builder"}}, nil
@@ -253,6 +335,7 @@ func TestDepotFallbackPreservesInvalidSharedBuilder(t *testing.T) {
 		p.preserveExisting = true
 		_, _, err := p.EnsureBuilder(ctx, "iad", recreate)
 		require.ErrorIs(t, err, NoBuilderVolume)
+		assert.Equal(t, codes.Error, builderSpan(t, recorder, "ensure_builder").Status().Code)
 	}
 }
 

@@ -45,23 +45,29 @@ func TestRemoteBuilderSetupReportedOnce(t *testing.T) {
 	app := &flaps.App{Name: "builder", Organization: flaps.AppOrganizationInfo{Slug: "personal"}}
 	machine := &fly.Machine{PrivateIP: "fd00::1"}
 	unavailable := tracing.WithWorkflowErrorCode(agent.ErrTunnelUnavailable, tracing.WorkflowErrorWireGuardTunnelUnavailable)
+	// A workflow code alone doesn't mean the agent reported the error.
+	lookup := tracing.WithWorkflowErrorCode(errors.New("lookup failed"), tracing.WorkflowErrorWireGuardTunnelSetup)
 	for _, tc := range []struct {
 		name           string
 		lookupErr      error
 		wantFeature    string
 		wantError      string
 		missingLockDir bool
+		establishErr   string
 	}{
-		{"probe", nil, "agent-remote", probe, false},
-		{"unavailable", unavailable, "agent-remote", agent.ErrTunnelUnavailable.Error(), false},
-		{"app lookup", errors.New("lookup failed"), "remote-build", "lookup failed", false},
-		{"agent start lock", nil, "", "failed to acquire agent start lock", true},
+		{"establish", nil, "agent-remote", "can't build tunnel for personal: setup failed", false, "setup failed"},
+		{"probe", nil, "agent-remote", probe, false, ""},
+		{"unavailable", unavailable, "agent-remote", agent.ErrTunnelUnavailable.Error(), false, ""},
+		{"app lookup", lookup, "remote-build", "lookup failed", false, ""},
+		{"agent start lock", nil, "", "failed to acquire agent start lock", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			features = nil
 			if tc.missingLockDir {
 				t.Setenv(agent.TokenModeEnvKey, "1")
 				t.Setenv(agent.SocketPathEnvKey, filepath.Join(t.TempDir(), "missing", "agent.sock"))
+			} else if tc.establishErr != "" {
+				agenttest.StartWithEstablishError(t, "establish personal ", tc.establishErr)
 			} else if tc.lookupErr == nil {
 				agenttest.Start(t, "establish personal ", probe)
 			}
@@ -84,6 +90,10 @@ func TestRemoteBuilderSetupReportedOnce(t *testing.T) {
 				require.ErrorIs(t, err, tc.lookupErr)
 			}
 			require.Equal(t, []string{tc.wantFeature}, features)
+			if tc.establishErr != "" {
+				require.Equal(t, tracing.WorkflowErrorWireGuardTunnelSetup, tracing.WorkflowErrorCodeFor(err))
+				require.False(t, agent.IsReportedTunnelError(errors.Join(err, lookup)))
+			}
 		})
 	}
 }

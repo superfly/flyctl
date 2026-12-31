@@ -151,6 +151,11 @@ func (c *Client) FinishBuild(ctx context.Context, in FinishBuildRequest) (*Build
 
 		return &response, nil
 
+	case http.StatusNotFound:
+		// A missing build returns the same 404 as a deleted app. Keep the
+		// error reportable and leave the HTML error page out of the warning.
+		return nil, fmt.Errorf("finish build failed (status %d): app or build not found", res.StatusCode)
+
 	default:
 		return nil, fmt.Errorf("finish build failed (status %d): %s", res.StatusCode, string(body))
 	}

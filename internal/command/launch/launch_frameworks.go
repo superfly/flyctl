@@ -367,7 +367,9 @@ func (state *launchState) scannerRunCallback(ctx context.Context) error {
 					}
 				}
 
-				if len(state.sourceInfo.Volumes) == 0 && len(cfg.Mounts) > 0 {
+				// A framework's generated mount (e.g. SQLite) takes precedence
+				// over a default inferred from an existing Dockerfile.
+				if len(cfg.Mounts) > 0 && (len(state.sourceInfo.Volumes) == 0 || state.sourceInfo.DockerfilePath != "") {
 					state.sourceInfo.Volumes = []scanner.Volume{cfg.Mounts[0]}
 				}
 
@@ -472,7 +474,8 @@ func (state *launchState) scannerSetAppconfig(ctx context.Context) error {
 		appConfig.SetStatics(appStatics)
 	}
 
-	if len(srcInfo.Volumes) > 0 {
+	// A copied or edited mount takes precedence over Dockerfile defaults.
+	if len(srcInfo.Volumes) > 0 && (srcInfo.DockerfilePath == "" || len(appConfig.Mounts) == 0) {
 		var appVolumes []appconfig.Mount
 		for _, v := range srcInfo.Volumes {
 			appVolumes = append(appVolumes, appconfig.Mount{

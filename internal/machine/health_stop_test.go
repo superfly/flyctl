@@ -80,6 +80,7 @@ func TestStoppedHealthEvidence(t *testing.T) {
 			// Conflicting evidence must only suppress the CLI explanation.
 			if name == "conflicting instance" {
 				require.Empty(t, suggestion)
+				require.Nil(t, evidence.confirmedExit(target, current, 0))
 			} else if want != "newer_than_target_history" || name == "late exit record" {
 				require.Equal(t, healthLogs, suggestion)
 			}
@@ -100,15 +101,24 @@ func TestWaitForHealthchecksToPass_StoppedExit(t *testing.T) {
 	for _, tc := range []struct {
 		name, request, detail string
 		start                 int64
+		expected              bool // kept out of Sentry
 	}{
-		{"restarting", `{"exit_event":{"exit_code":17,"restarting":true},"restart_count":3}`, "exit code 17", 10},
-		{"monitor", `{"MonitorEvent":{"exit_event":{"oom_killed":true,"exit_code":137}}}`, "an OOM kill (out of memory), exit code 137", 10},
-		{"requested", `{"exit_event":{"requested_stop":true}}`, "a requested stop", 10},
-		{"signal", `{"exit_event":{"signal":9,"exit_code":-1}}`, "signal 9", 10},
-		{"no code", `{"exit_event":{"restarting":true,"signal":-1,"guest_exit_code":17,"guest_signal":9}}`, "", 10},
-		{"zero", `{"exit_event":{"exit_code":0}}`, "", 10},
-		{"exit before observed start", `{"exit_event":{"exit_code":1,"exited_at":"1970-01-01T00:00:00.005Z"}}`, "", 10},
-		{"newer start already seen", `{"exit_event":{"exit_code":1}}`, "", 30},
+		{"restarting", `{"exit_event":{"exit_code":17,"restarting":true},"restart_count":3}`, "exit code 17", 10, true},
+		{"monitor", `{"MonitorEvent":{"exit_event":{"oom_killed":true,"exit_code":137}}}`, "an OOM kill (out of memory), exit code 137", 10, false},
+		{"requested", `{"exit_event":{"requested_stop":true}}`, "a requested stop", 10, false},
+		{"signal", `{"exit_event":{"signal":9,"exit_code":-1}}`, "signal 9", 10, false},
+		{"no code", `{"exit_event":{"restarting":true,"signal":-1,"guest_exit_code":17,"guest_signal":9}}`, "", 10, false},
+		{"zero", `{"exit_event":{"exit_code":0}}`, "", 10, false},
+		{"exit before observed start", `{"exit_event":{"exit_code":1,"exited_at":"1970-01-01T00:00:00.005Z"}}`, "", 10, false},
+		{"newer start already seen", `{"exit_event":{"exit_code":1}}`, "", 30, false},
+		{"last code before signals", `{"exit_event":{"exit_code":128}}`, "exit code 128", 10, true},
+		{"signal as exit code", `{"exit_event":{"exit_code":134,"signal":-1}}`, "exit code 134", 10, false},
+		{"requested with a code", `{"exit_event":{"requested_stop":true,"exit_code":1}}`, "a requested stop, exit code 1", 10, false},
+		{"OOM with a code", `{"exit_event":{"oom_killed":true,"exit_code":1}}`, "an OOM kill (out of memory), exit code 1", 10, false},
+		{"clean VM exit", `{"exit_event":{"exit_code":7,"guest_exit_code":0,"signal":-1,"guest_signal":-1}}`, "exit code 7", 10, true},
+		{"unknown VM exit", `{"exit_event":{"exit_code":7,"guest_exit_code":-1,"signal":-1,"guest_signal":-1}}`, "exit code 7", 10, false},
+		{"VM failure", `{"exit_event":{"exit_code":1,"guest_exit_code":1}}`, "exit code 1", 10, false},
+		{"VM signal", `{"exit_event":{"exit_code":1,"guest_signal":9}}`, "exit code 1", 10, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target := &fly.Machine{
@@ -142,6 +152,7 @@ func TestWaitForHealthchecksToPass_StoppedExit(t *testing.T) {
 				want = "The Machine reported " + tc.detail + ".\n" + want
 			}
 			require.Equal(t, want, flyerr.GetErrorSuggestion(err))
+			require.Equal(t, tc.expected, flyerr.IsExpected(err))
 		})
 	}
 }

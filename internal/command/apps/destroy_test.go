@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,10 +15,12 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
@@ -127,23 +131,25 @@ func (f appDeleteTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return f(req)
 }
 
-func TestRunDestroyReportsUnconfirmedDeletion(t *testing.T) {
+func testDestroyFailure(t *testing.T, roundTrip appDeleteTransport) error {
+	t.Helper()
+	var result error
 	synctest.Test(t, func(t *testing.T) {
 		cmd := newDestroy()
 		require.NoError(t, cmd.ParseFlags([]string{"--yes", "fixture", "second"}))
 		ios, _, out, _ := iostreams.Test()
 		ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
 		var attempts []string
-		client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{
+		client, err := flapsutil.NewClientWithOptions(ctx, flaps.NewClientOpts{
+			Tokens: tokens.Parse("test-token"),
 			Transport: appDeleteTransport(func(req *http.Request) (*http.Response, error) {
 				require.Equal(t, http.MethodDelete, req.Method)
 				attempts = append(attempts, req.URL.Path)
 				deadline, ok := req.Context().Deadline()
 				require.True(t, ok, "the delete request needs a deadline")
 				require.Equal(t, 2*time.Minute, time.Until(deadline))
-				<-req.Context().Done()
 
-				return nil, req.Context().Err()
+				return roundTrip(req)
 			}),
 		})
 		require.NoError(t, err)
@@ -166,10 +172,69 @@ func TestRunDestroyReportsUnconfirmedDeletion(t *testing.T) {
 			},
 		})
 
-		err = RunDestroy(ctx)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.ErrorContains(t, err, "waiting for the Machines API to confirm deletion of app fixture")
+		result = RunDestroy(ctx)
+		require.Error(t, result)
 		require.Equal(t, []string{"/v1/apps/fixture"}, attempts)
 		require.Empty(t, out.String())
 	})
+
+	return result
+}
+
+func TestRunDestroyReportsUnconfirmedDeletion(t *testing.T) {
+	err := testDestroyFailure(t, func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+
+		return nil, req.Context().Err()
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "waiting for the Machines API to confirm deletion of app fixture")
+}
+
+func TestRunDestroyRefused(t *testing.T) {
+	const quota = `{"error":"app deletions limited to 100/minute"}`
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body, delay string
+		hint        bool
+	}{
+		{"shared limit", 429, quota, "17", true},
+		{"no reset", 429, quota, "", false},
+		{"invalid reset", 429, quota, "1.5", false},
+		{"zero", 429, quota, "0", false},
+		{"other limit", 429, `{"error":"another limit"}`, "17", false},
+		{"validation", 422, quota, "17", false},
+		{"unavailable", 503, quota, "17", false},
+		{"redirect", 307, "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := testDestroyFailure(t, func(req *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				if tc.delay != "" {
+					h.Set("Retry-After", tc.delay)
+				}
+				if tc.status == 307 {
+					h.Set("Location", req.URL.Path)
+				}
+
+				return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(tc.body)), Request: req}, nil
+			})
+			if tc.status == 307 {
+				require.ErrorContains(t, err, "refusing to redirect")
+				return
+			}
+			var apiErr *flaps.FlapsError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, tc.status, apiErr.ResponseStatusCode)
+			require.Equal(t, tc.body, apiErr.ResponseBodyString())
+			if tc.hint {
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "17s")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "organization")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fixture")
+			} else {
+				require.Empty(t, flyerr.GetErrorSuggestion(err))
+			}
+		})
+	}
 }

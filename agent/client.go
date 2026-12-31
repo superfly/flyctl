@@ -59,7 +59,27 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 			}
 		}
 
-		return StartDaemon(ctx)
+		if Isolated() {
+			return StartDaemon(ctx)
+		}
+		started, startErr := startDaemon(ctx)
+		if _, busy := startErr.(alreadyStartingError); !busy {
+			return started, startErr
+		}
+
+		// Another command can still hold the lock after its agent is ready.
+		// Check once, then use the usual peer and version checks below.
+		probe, cancel := context.WithTimeout(ctx, time.Second)
+		res, err = c.Ping(probe)
+		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || res.Version != buildinfo.Version().String() {
+			sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
+
+			return nil, startErr
+		}
 	}
 
 	// A running agent keeps its own copy of the saved peers, so pruning the
@@ -370,18 +390,34 @@ func tunnelOrg(state *wg.WireGuardState, fallback string) string {
 	return fallback
 }
 
-// Either the closing goroutine or the interrupted read/write can finish first.
-func canceledAgentSocket(ctx context.Context, err error) bool {
-	// A custom cause can include both cancellation and a real failure.
-	if ctx.Err() != context.Canceled || context.Cause(ctx) != context.Canceled {
-		return false
-	}
-
+// doNoTokens closes the socket to interrupt an exchange. Either the closing
+// goroutine or the interrupted read/write can finish first.
+func tunnelCommandError(ctx context.Context, err error) error {
 	if op, ok := err.(*net.OpError); ok && (op.Op == "read" || op.Op == "write") {
-		return op.Err == net.ErrClosed
+		if op.Err != net.ErrClosed {
+			return err
+		}
+	} else if err != net.ErrClosed {
+		return err
 	}
 
-	return err == net.ErrClosed
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return context.DeadlineExceeded
+	case context.Canceled:
+		cause := context.Cause(ctx)
+		if cause == context.Canceled {
+			return flyerr.Expected(err)
+		}
+		// main uses signal.NotifyContext. Other causes can include both
+		// cancellation and a real failure, so keep the socket error for those.
+		if errors.Is(cause, context.Canceled) &&
+			(cause.Error() == os.Interrupt.String()+" signal received" || cause.Error() == syscall.SIGTERM.String()+" signal received") {
+			return cause
+		}
+	}
+
+	return err
 }
 
 // Traced commands extend the diagnostic protocol. Retry an older verb only
@@ -416,13 +452,7 @@ func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) 
 			return readErr
 		})
 		if err != nil {
-			// doNoTokens closes our socket to interrupt a canceled exchange.
-			// Keep the transport error for callers and report timeouts as before.
-			if canceledAgentSocket(ctx, err) {
-				return nil, flyerr.Expected(err)
-			}
-
-			return nil, err
+			return nil, tunnelCommandError(ctx, err)
 		}
 
 		switch {
@@ -787,6 +817,11 @@ func captureError(ctx context.Context, err error, feature, orgSlug, appName stri
 		return
 	}
 	terminal.Debugf("error: %v\n", err)
+	// A caller with a fallback marks its own time limit as expected. Failures
+	// the agent reports are plain text, so they never match DeadlineExceeded.
+	if errors.Is(err, context.DeadlineExceeded) && flyerr.IsExpected(context.Cause(ctx)) {
+		return
+	}
 	sentry.CaptureException(err,
 		sentry.WithTraceID(ctx),
 		sentry.WithTag("feature", feature),

@@ -13,6 +13,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/projectfile"
@@ -100,9 +101,14 @@ type Config struct {
 	configFilePath string
 	flattened      bool
 
+	reuseMachineMounts bool
+
 	// Pin the file selected for this deploy without changing fly.toml or the
 	// stored release. A deploy manifest carries this path separately.
 	DetectedComposeFile string `toml:"-" json:"-"`
+
+	// Config reconstruction may see a Launch Machine missing from a later deployment plan.
+	SawLaunchMachine bool `toml:"-" json:"-"`
 
 	// Set when it fails to unmarshal fly.toml into Config
 	v2UnmarshalError error
@@ -152,6 +158,10 @@ func (f File) toMachineFile(root projectfile.Directory) (*fly.File, error) {
 		// deploy changes into the selected working directory before loading --config.
 		content, err := root.Read(".", f.LocalPath)
 		if err != nil {
+			if projectfile.IsOutsideProject(err) {
+				err = flyerr.Expected(err)
+			}
+
 			return nil, fmt.Errorf("could not read file %s: %w", f.LocalPath, err)
 		}
 		rawValue := base64.StdEncoding.EncodeToString(content)

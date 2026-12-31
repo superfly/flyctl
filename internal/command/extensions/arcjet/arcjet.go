@@ -22,5 +22,9 @@ Arcjet's console with ` + "`fly ext arcjet dashboard`" + `.`
 	cmd.AddCommand(destroy())
 	cmd.AddCommand(status())
 
+	// Being retired. Hidden rather than removed so existing installs can still be
+	// managed and destroyed.
+	cmd.Hidden = true
+
 	return cmd
 }

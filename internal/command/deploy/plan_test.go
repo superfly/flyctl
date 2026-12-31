@@ -1232,6 +1232,45 @@ func TestClearMachineLeaseBoundsEachAttempt(t *testing.T) {
 	})
 }
 
+func TestClearMachineLeaseAcceptsMissingLease(t *testing.T) {
+	notFound := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("lease not found")}
+	unauthorized := &flaps.FlapsError{ResponseStatusCode: http.StatusUnauthorized, OriginalError: errors.New("unauthorized")}
+
+	tests := []struct {
+		name    string
+		replies []error // The last one repeats.
+		calls   int
+		wantErr error
+	}{
+		{name: "already gone", replies: []error{notFound}, calls: 2},
+		{name: "gone after a lost reply", replies: []error{context.DeadlineExceeded, notFound}, calls: 3},
+		{name: "released after a wrong 404", replies: []error{notFound, nil}, calls: 2},
+		{name: "other failures still use every attempt", replies: []error{unauthorized}, calls: 6, wantErr: unauthorized},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				client := &mock.FlapsClient{
+					ReleaseLeaseFunc: func(context.Context, string, string, string) error {
+						reply := tt.replies[min(calls, len(tt.replies)-1)]
+						calls++
+
+						return reply
+					},
+				}
+				ios, _, _, _ := iostreams.Test()
+				md := &machineDeployment{flapsClient: client, app: &flaps.App{Name: "app"}}
+				m := &fly.Machine{ID: "m1", LeaseNonce: "held"}
+				owner := machine.NewLeasableMachine(client, ios, md.app.Name, m, false)
+
+				require.ErrorIs(t, md.clearMachineLease(t.Context(), m.ID, m.LeaseNonce, owner), tt.wantErr)
+				require.Equal(t, tt.calls, calls)
+			})
+		})
+	}
+}
+
 func TestVerifyRollingLeasesKeepsFractionalTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		requested := 2900 * time.Millisecond
@@ -1315,6 +1354,9 @@ func TestRollingLeaseOrder(t *testing.T) {
 		{"unreachable first", []string{a, b}, "replacement denied"},
 		{"stale plan", []string{a}, "changed"},
 		{"changed first", []string{a}, "changed"},
+		{"changed first with failed release", []string{a}, "changed"},
+		{"missing grant version", []string{a}, "missing lease version"},
+		{"missing lookup version", []string{a, b}, "missing lease version"},
 		{"changed second", []string{a, b}, "changed"},
 		{"changed before grant", []string{a, b}, "changed"},
 		{"lost lease", []string{a, b}, "lost lease"},
@@ -1359,8 +1401,11 @@ func TestRollingLeaseOrder(t *testing.T) {
 					}
 					acquired = append(acquired, id)
 					version := "old"
-					if tt.name == "changed first" && id == a || tt.name == "changed second" && id == b {
+					if (tt.name == "changed first" || tt.name == "changed first with failed release") && id == a || tt.name == "changed second" && id == b {
 						version = "new"
+					}
+					if tt.name == "missing grant version" {
+						version = ""
 					}
 
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id, Version: version}}, nil
@@ -1378,6 +1423,8 @@ func TestRollingLeaseOrder(t *testing.T) {
 						return nil, ctx.Err()
 					case "lost lease":
 						data.Nonce = "other"
+					case "missing lookup version":
+						data.Version = ""
 					case "lease lookup 404":
 						return nil, missing
 					case "changed before grant", "changed after 404":
@@ -1398,6 +1445,9 @@ func TestRollingLeaseOrder(t *testing.T) {
 					defer mu.Unlock()
 					assert.Equal(t, id, nonce)
 					released = append(released, id)
+					if tt.name == "changed first with failed release" {
+						return errors.New("release failed")
+					}
 
 					return nil
 				},
@@ -1429,12 +1479,18 @@ func TestRollingLeaseOrder(t *testing.T) {
 				require.Equal(t, []string{b, a}, writes)
 			} else {
 				require.ErrorContains(t, err, tt.wantErr)
+				require.Equal(t, tt.name == "changed first", flyerr.IsExpected(err))
 				require.Empty(t, writes)
 			}
 			if tt.name == "unreachable first" {
 				require.ElementsMatch(t, []string{a, b}, verified)
 			}
 			require.Equal(t, tt.want, acquired)
+			if tt.name == "changed first with failed release" {
+				require.Equal(t, []string{a, a, a, a, a, a}, released)
+
+				return
+			}
 			require.ElementsMatch(t, acquired, released)
 		})
 	}

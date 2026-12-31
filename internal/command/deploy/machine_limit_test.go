@@ -130,12 +130,12 @@ func TestMachineLimitHintWiring(t *testing.T) {
 	})
 
 	t.Run("release command Machine", func(t *testing.T) {
-		_, err := newDeployment(group("web"), group("web"), group("worker")).createReleaseCommandMachine(ctx)
+		_, err := newDeployment(group("web"), group("web"), group("worker")).createReleaseCommandMachine(ctx, "release")
 		require.ErrorIs(t, err, limit)
 		assert.Contains(t, err.Error(), "\n"+releaseCommandLimitNote)
 		assert.Contains(t, err.Error(), "fly scale count web=1 --yes -a "+appName)
 
-		_, err = newDeployment().createReleaseCommandMachine(ctx)
+		_, err = newDeployment().createReleaseCommandMachine(ctx, "release")
 		require.ErrorIs(t, err, limit)
 		assert.Contains(t, err.Error(), orgWideLimitNote)
 		assert.NotContains(t, err.Error(), "fly scale count")

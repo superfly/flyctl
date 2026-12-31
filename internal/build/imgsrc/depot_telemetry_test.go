@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -297,6 +299,51 @@ func TestDepotFinishLiveParent(t *testing.T) {
 	}
 }
 
+func TestDepotWorkerTLSWithoutTempFiles(t *testing.T) {
+	serverPEM, serverKey := depotTestCert(t)
+	serverCert, err := tls.X509KeyPair([]byte(serverPEM), []byte(serverKey))
+	require.NoError(t, err)
+	clientPEM, clientKey := depotTestCertWithSubject(t, "client")
+	clients := x509.NewCertPool()
+	require.True(t, clients.AppendCertsFromPEM([]byte(clientPEM)))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clients,
+	})))
+	control.RegisterControlServer(server, &namedDepotWorker{})
+	go server.Serve(listener)
+	defer server.Stop()
+	conn := activeConnection("tcp://"+listener.Addr().String(), "builder.test", clientPEM, clientKey)
+	conn.GetActive().CaCert.Cert = serverPEM
+	fakeDepotAPI(t, conn)
+
+	for _, name := range []string{"missing", "writable"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if name == "missing" {
+				setTempDir(t, filepath.Join(dir, "missing"))
+			} else {
+				setTempDir(t, dir)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			worker, err := acquireDepotWorker(ctx, "local-build", "local-token")
+			require.NoError(t, err)
+			defer func() { require.NoError(t, worker.release()) }()
+			c, err := worker.buildkitClient(ctx)
+			require.NoError(t, err)
+			_, err = c.ListWorkers(ctx)
+			require.NoError(t, err)
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
+	}
+}
+
 // Let the client timeout cancel the stalled RPC through Done. Forwarding the
 // deadline to gRPC starts a separate server timer that can fire first and
 // trigger another retry before the client context expires.
@@ -306,8 +353,8 @@ func (depotClientOnlyDeadline) Deadline() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// Ensure a retry reuses the SDK client with Release as the sole connection owner, and a
-// completed readiness error survives the later deadline.
+// Readiness retries reuse the worker's client. A completed readiness error
+// must survive a later deadline.
 func TestDepotSDKReadinessRetry(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
@@ -472,6 +519,21 @@ func TestDepotUnknownAuthorityHandshake(t *testing.T) {
 	}
 }
 
+func TestDirectUnknownAuthority(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	const message = `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`
+	worker := &depotWorker{client: new(client.Client), attempts: 1}
+	worker.machine.Cert = "configured"
+	err := status.Error(codes.Unavailable, message)
+	require.True(t, worker.directUnknownAuthority(fmt.Errorf("failed to list workers: %w", err)))
+	require.False(t, worker.directUnknownAuthority(errors.New(message)))
+	require.False(t, worker.directUnknownAuthority(status.Error(codes.PermissionDenied, message)))
+	require.False(t, worker.directUnknownAuthority(status.Error(codes.Unavailable, message+" additional detail")))
+	worker.attempts++
+	require.False(t, worker.directUnknownAuthority(err))
+}
+
 func TestDepotTLSHandshakeEOFLimit(t *testing.T) {
 	fakeDepotAPI(t, serveDepotHandshakeEOF(t, "builder.test"))
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -551,7 +613,7 @@ func activeConnection(endpoint, serverName, certPEM, keyPEM string) *cliv1.GetBu
 }
 
 // fakeDepotAPI answers the SDK's acquisition and reporting RPCs from loopback and
-// points the SDK at it. The SDK writes key material to TMPDIR, so keep that per test.
+// points the SDK at it.
 func fakeDepotAPI(t *testing.T, connection *cliv1.GetBuildKitConnectionResponse) {
 	t.Helper()
 	t.Setenv("TMPDIR", t.TempDir())
@@ -575,9 +637,14 @@ func fakeDepotAPI(t *testing.T, connection *cliv1.GetBuildKitConnectionResponse)
 
 func depotTestCert(t *testing.T, serverNames ...string) (string, string) {
 	t.Helper()
+	return depotTestCertWithSubject(t, "depot test", serverNames...)
+}
+
+func depotTestCertWithSubject(t *testing.T, subject string, serverNames ...string) (string, string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "depot test"}, DNSNames: append([]string{"builder.test"}, serverNames...), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: subject}, DNSNames: append([]string{"builder.test"}, serverNames...), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	require.NoError(t, err)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})

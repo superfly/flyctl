@@ -117,6 +117,8 @@ type ScannerConfig struct {
 	Mode         string
 	ExistingPort int
 	HasStatics   bool
+	CopiedConfig bool // keep newly detected defaults out of copied configs
+	BuildTarget  string
 	Colorize     *iostreams.ColorScheme
 }
 

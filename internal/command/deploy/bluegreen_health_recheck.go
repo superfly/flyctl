@@ -155,10 +155,13 @@ func (checks *greenHealthChecks) status(want, got *fly.Machine, history func() [
 		pending = &fly.HealthCheckStatus{}
 	}
 
+	// A deploy script can uncordon a green to test it through Fly Proxy before
+	// its checks pass. That doesn't make the results stale, so the regular poll
+	// accepts them. Only the early recheck needs the green to be cordoned.
 	version := blueStopVersion(want)
 	if want.Version != "" || want.InstanceID != "" {
 		if version == "" || blueStopVersion(got) != version || got.ID != want.ID ||
-			!hostIsOk(got) || !got.Cordoned || got.State != fly.MachineStateStarted {
+			!hostIsOk(got) || got.State != fly.MachineStateStarted {
 			return pending, false
 		}
 	} else if (got.ID != "" && got.ID != want.ID) || (got.State != "" && got.State != fly.MachineStateStarted) ||
@@ -213,7 +216,7 @@ func (checks *greenHealthChecks) status(want, got *fly.Machine, history func() [
 	}
 
 	// Legacy or ambiguous results can only satisfy the regular poll.
-	verified := checks.exact && version != "" && got.ID != "" && start != nil &&
+	verified := checks.exact && version != "" && got.ID != "" && got.Cordoned && start != nil &&
 		start == got.Events[0] && oldest >= start.Timestamp
 
 	return status, verified

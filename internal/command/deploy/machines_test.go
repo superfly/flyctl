@@ -295,6 +295,23 @@ func TestSetMachinesForDeploymentAllowsDetachedProcessGroupMachinesForRolling(t 
 	assert.True(t, md.isFirstDeploy)
 }
 
+func TestSetMachinesForDeploymentOnlyPromisesAMachineWhenDeploying(t *testing.T) {
+	for _, restartOnly := range []bool{false, true} {
+		detachedMachine := testProcessGroupMachine("detached-app", "", nil)
+		md := testMachineDeploymentForSetMachines(t, "rolling", nil, []*fly.Machine{detachedMachine})
+		ios, _, _, errOut := iostreams.Test()
+		md.io = ios
+		md.restartOnly = restartOnly
+
+		require.NoError(t, md.setMachinesForDeployment(t.Context()))
+		if restartOnly {
+			require.Empty(t, errOut.String(), "image recovery can still find a Launch Machine")
+		} else {
+			require.Contains(t, errOut.String(), "so we'll create one now.")
+		}
+	}
+}
+
 func TestSetMachinesForDeploymentDoesNotReportFilteredFlyLaunchMachinesAsDetached(t *testing.T) {
 	managedMachine := testFlyLaunchMachine("managed-app")
 	managedMachine.Region = "ord"
@@ -780,6 +797,7 @@ func TestValidateVolumeConfigVolumeNotInConfig(t *testing.T) {
 		err := run(t, false)
 		require.ErrorIs(t, err, prompt.ErrNonInteractive)
 		require.ErrorContains(t, err, "[mounts]")
+		require.False(t, flyerr.IsExpected(err))
 	})
 
 	t.Run("--yes confirms", func(t *testing.T) {
@@ -811,6 +829,7 @@ func TestValidateVolumeConfigChangedMountSource(t *testing.T) {
 	err = md.validateVolumeConfig(context.Background())
 	require.ErrorContains(t, err, `volume vol_old named "original" attached, but fly.toml specifies mount source "small"`)
 	require.ErrorContains(t, err, `set the mount source to "original"`)
+	require.True(t, flyerr.IsExpected(err))
 }
 
 func TestValidateVolumeConfigNewGroupRequiresVolumeInPrimaryRegion(t *testing.T) {
@@ -899,6 +918,14 @@ func TestValidateVolumeConfigReservesSharedVolumesAcrossExistingAndNewGroups(t *
 
 	md.availableVolumeCounts["shared_data"]["qmx"] = 2
 	require.NoError(t, md.validateVolumeConfig(context.Background()))
+
+	// An update-only deploy skips beta but still needs a volume for alpha.
+	md.updateOnly = true
+	md.availableVolumeCounts["shared_data"]["qmx"] = 1
+	require.NoError(t, md.validateVolumeConfig(t.Context()))
+
+	md.availableVolumeCounts["shared_data"]["qmx"] = 0
+	require.ErrorContains(t, md.validateVolumeConfig(t.Context()), "Process group 'alpha' needs volumes")
 }
 
 func TestSetVolumesOnlyCountsResolvableVolumes(t *testing.T) {
@@ -972,6 +999,7 @@ func TestValidateVolumeConfigReplacementChecksCountByRegion(t *testing.T) {
 	err = md.validateVolumeConfig(context.Background())
 	require.ErrorContains(t, err, "Process group 'worker' needs volumes with name 'data'")
 	require.ErrorContains(t, err, "qmx=1")
+	require.False(t, flyerr.IsExpected(err))
 
 	md.availableVolumeCounts["data"]["qmx"] = 2
 	require.NoError(t, md.validateVolumeConfig(context.Background()))
@@ -1104,6 +1132,14 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		reloaded.Processes = map[string]string{"app": "unclosed '"}
 		_, err = NewMachineDeployment(restartCtx, args)
 		require.ErrorContains(t, err, "not valid")
+	})
+	t.Run("restart with a stored mount without a destination", func(t *testing.T) {
+		cfg := &appconfig.Config{AppName: app.Name, Mounts: []appconfig.Mount{{Source: "data"}}}
+		mountCtx := appconfig.WithConfig(ctx, cfg)
+		_, err := NewMachineDeployment(mountCtx, MachineDeploymentArgs{App: app, DeploymentImage: "example"})
+		require.ErrorContains(t, err, "not valid")
+		_, err = NewMachineDeployment(mountCtx, MachineDeploymentArgs{App: app, RestartOnly: true})
+		require.NoError(t, err)
 	})
 }
 

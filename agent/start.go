@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/azazeal/pause"
@@ -66,6 +67,16 @@ func agentCommand(ctx context.Context, executable, logFile string) *exec.Cmd {
 }
 
 func StartDaemon(ctx context.Context) (*Client, error) {
+	c, err := startDaemon(ctx)
+	if _, busy := err.(alreadyStartingError); busy {
+		sentry.CaptureException(err, sentry.WithTraceID(ctx))
+	}
+
+	return c, err
+}
+
+// The caller reports lock contention only if it can't reuse the other agent.
+func startDaemon(ctx context.Context) (*Client, error) {
 	unlock, err := lock(ctx)
 	if err != nil {
 		return nil, err
@@ -125,7 +136,7 @@ func StartDaemon(ctx context.Context) (*Client, error) {
 		logger.Debugf("started agent process (pid: %d, log: %s)", cmd.Process.Pid, logFile)
 	}
 
-	switch client, err := waitForClient(ctx); {
+	switch client, err := waitForClient(ctx, DefaultClient); {
 	case err == nil:
 		return client, nil
 	case ctx.Err() != nil:
@@ -164,6 +175,15 @@ func expectedIfSocketPathTooLong(err error, socket string) error {
 	}
 
 	return err
+}
+
+// UnixSocketsBlocked reports whether err means the system refused to create a
+// unix socket at all, as some sandboxes do. No socket path works there, unlike
+// a refusal to bind or connect to one path.
+func UnixSocketsBlocked(err error) bool {
+	var se *os.SyscallError
+
+	return errors.As(err, &se) && se.Syscall == "socket" && errors.Is(se.Err, syscall.EPERM)
 }
 
 type alreadyStartingError struct{ error }
@@ -208,11 +228,9 @@ func lock(ctx context.Context) (unlock filemu.UnlockFunc, err error) {
 		err = ctx.Err() // parent canceled or deadlined
 	default:
 		if errors.Is(err, context.DeadlineExceeded) {
-			err = alreadyStartingError{err}
-		} else {
-			err = startLockError{err}
+			return nil, alreadyStartingError{err}
 		}
-
+		err = startLockError{err}
 		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 	}
 
@@ -257,16 +275,32 @@ func (se *startError) Description() string {
 	return sb.String()
 }
 
-func waitForClient(ctx context.Context) (*Client, error) {
+func waitForClient(ctx context.Context, dial func(context.Context) (*Client, error)) (*Client, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("waiting for agent client: %w", context.DeadlineExceeded))
 	defer cancel()
 
-	for ctx.Err() == nil {
+	var blocked, otherFailure bool
+	for {
 		pause.For(ctx, 50*time.Millisecond)
+		if ctx.Err() != nil {
+			break
+		}
 
-		if c, err := DefaultClient(ctx); err == nil {
+		c, err := dial(ctx)
+		if err == nil {
 			return c, nil
 		}
+		if UnixSocketsBlocked(err) {
+			blocked = true
+		} else {
+			otherFailure = true
+		}
+	}
+
+	// A sandbox explains the timeout only if every dial failed to create
+	// a socket. Keep mixed failures visible even if the last dial was blocked.
+	if blocked && !otherFailure {
+		return nil, flyerr.Expected(ctx.Err())
 	}
 
 	return nil, ctx.Err()

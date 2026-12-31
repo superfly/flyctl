@@ -43,21 +43,22 @@ func FromRemoteAppForGroups(ctx context.Context, appName string, groups []string
 }
 
 func fallbackConfigForGroups(ctx context.Context, client flyutil.Client, appName string, groups []string, releaseErr error) (*Config, error) {
-	activeMachines, err := machine.ListActive(ctx, appName)
+	inventory, err := machine.ListActiveInventory(ctx, appName)
 	if err != nil {
 		return nil, tracing.MachineFailureSite(ctx, "config.list", fmt.Errorf("error listing active machines for %s app: %w", appName, err))
 	}
-	if len(groups) > 0 && len(activeMachines) == 0 && transientReleaseError(releaseErr) {
+	if len(groups) > 0 && len(inventory.WithConfig) == 0 && transientReleaseError(releaseErr) {
 		return recoverReleaseConfig(ctx, client, appName, groups[0], "there are no active Machines", releaseErr)
 	}
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	io := iostreams.FromContext(ctx)
-	machines := machine.NewMachineSet(flapsClient, io, appName, activeMachines, true)
+	machines := machine.NewMachineSet(flapsClient, io, appName, inventory.WithConfig, true)
 	cfg, warnings, err := FromAppAndMachineSet(ctx, appName, machines)
 	if err != nil {
 		return nil, tracing.MachineFailureSite(ctx, "config.rebuild", fmt.Errorf("failed to grab app config from existing machines, error: %w", err))
 	}
+	cfg.SawLaunchMachine = inventory.HasLaunchMachines
 	names := cfg.ProcessNames()
 	for _, group := range groups {
 		if !slices.Contains(names, group) {

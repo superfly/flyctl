@@ -8,7 +8,12 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-type buildkitTransportSpan struct{ trace.Span }
+type buildkitTransportSpan struct {
+	trace.Span
+	// readinessProbe is set for the ListWorkers calls that connectDepotSDK
+	// retries until a new worker is up.
+	readinessProbe bool
+}
 
 // otelgrpc supplies the status description immediately before the final RPC
 // code. Keep the hint on that attempt, never on a potentially recovered build.
@@ -16,6 +21,11 @@ func (s buildkitTransportSpan) SetStatus(code codes.Code, description string) {
 	if code == codes.Error {
 		if stage, reason := buildkitTransportHint(description); stage != "" {
 			s.SetAttributes(attribute.String("buildkit.rpc.transport_stage", stage), attribute.String("buildkit.rpc.transport_reason", reason))
+			// A starting worker can close before replying. The "eof" hint
+			// also covers unexpected EOF during a partial handshake.
+			if s.readinessProbe && description == `connection error: desc = "transport: authentication handshake failed: EOF"` {
+				return
+			}
 		}
 	}
 	s.Span.SetStatus(code, description)
