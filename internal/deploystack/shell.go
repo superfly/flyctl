@@ -175,6 +175,10 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 				s.a.partial("dynamic_path")
 			}
 		default:
+			// An unconditional exec replaces the wrapper and earlier helpers.
+			if argv[0] == "exec" && len(argv) > 1 && ctx.phase == "startup" && !ctx.conditional {
+				s.a.prediction = s.a.base
+			}
 			command(s.a, *ctx, argv)
 		}
 
@@ -188,6 +192,9 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 			s.stmt(ctx, c.X)
 			branch.dir = ctx.dir
 			s.stmt(&branch, c.Y)
+			if c.Op == syntax.AndStmt {
+				ctx.dir = branch.dir
+			}
 		} else {
 			left, right := *ctx, *ctx
 			s.stmt(&left, c.X)

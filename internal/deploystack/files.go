@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/moby/patternmatcher"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -22,7 +23,8 @@ const (
 type layer struct {
 	prev, from *layer
 	src, dst   string
-	excluded   *patternmatcher.PatternMatcher
+	excluded   *exclusions
+	mount      bool
 	compiled   string
 	external   bool
 }
@@ -30,7 +32,9 @@ type layer struct {
 type files struct {
 	a             *analysis
 	root          fs.ReadLinkFS
-	ignore        *patternmatcher.PatternMatcher
+	ignore        *exclusions
+	startup       bool
+	stats         map[string]fs.FileInfo
 	cache         map[string][]byte
 	probes, count int
 }
@@ -38,10 +42,11 @@ type files struct {
 func (f *files) init(a *analysis, in Input) {
 	f.a = a
 	f.cache = make(map[string][]byte)
+	f.stats = make(map[string]fs.FileInfo)
 	if in.Context == nil {
 		return
 	}
-	ignore, err := patternmatcher.New(in.Excludes)
+	ignore, err := newExclusions(in.Excludes)
 	if err != nil {
 		a.partial("ignored_file")
 		return
@@ -71,12 +76,69 @@ func absolute(dir, name string) string {
 	return path.Join(dir, name)
 }
 
-func excluded(pm *patternmatcher.PatternMatcher, name string) bool {
+// Check the original pattern list and a conservative folded spelling.
+// A host filesystem can resolve aliases the builder never received.
+type exclusions struct {
+	exact, folded *patternmatcher.PatternMatcher
+}
+
+func foldPath(name string) string {
+	return strings.ToLower(norm.NFC.String(name))
+}
+
+func newExclusions(patterns []string) (*exclusions, error) {
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	exact, err := patternmatcher.New(patterns)
+	if err != nil {
+		return nil, err
+	}
+	normalized := make([]string, len(patterns))
+	for i, p := range patterns {
+		normalized[i] = foldPath(p)
+	}
+	folded, err := patternmatcher.New(normalized)
+	if err != nil {
+		return nil, err
+	}
+
+	return &exclusions{exact, folded}, nil
+}
+
+func excluded(pm *exclusions, name string) bool {
 	if pm == nil {
 		return false
 	}
-	match, err := pm.MatchesOrParentMatches(name)
-	return err != nil || match
+	if match, err := pm.exact.MatchesOrParentMatches(name); match || err != nil {
+		return true
+	}
+	match, err := pm.folded.MatchesOrParentMatches(foldPath(name))
+
+	return match || err != nil
+}
+
+// A stage source can be a directory without a trailing slash. Its own
+// contents or known compiled descendants identify this case.
+func (f *files) directory(l *layer, name string) bool {
+	for p := l; p != nil && f.a.step(); p = p.prev {
+		if strings.HasPrefix(p.dst, name+"/") {
+			return true
+		}
+		if p.dst == name && p.compiled != "" {
+			return p.compiled == "typescript"
+		}
+	}
+	src, compiled := f.resolve(l, name)
+	if compiled == "typescript" {
+		return true
+	}
+	if src != "" {
+		info := f.info(src)
+		return info != nil && info.IsDir()
+	}
+
+	return false
 }
 
 // Resolve only a specific container path. In particular COPY . . must never
@@ -85,6 +147,13 @@ func (f *files) resolve(l *layer, name string) (source, compiled string) {
 	if name == "" {
 		return "", ""
 	}
+	src, lang, _ := f.lookup(l, name)
+	return src, lang
+}
+
+// COPY merges directories, so a later missing path can fall back to an
+// earlier layer. Mounts and opaque inputs shadow everything underneath.
+func (f *files) lookup(l *layer, name string) (string, string, bool) {
 	for l != nil && f.a.step() {
 		current := l
 		l = l.prev
@@ -93,11 +162,11 @@ func (f *files) resolve(l *layer, name string) (source, compiled string) {
 			continue
 		}
 		if current.external {
-			return "", ""
+			return "", "", true
 		}
 		if current.compiled != "" {
 			if name == current.dst || current.compiled == "typescript" {
-				return "", current.compiled
+				return "", current.compiled, true
 			}
 			continue
 		}
@@ -108,19 +177,31 @@ func (f *files) resolve(l *layer, name string) (source, compiled string) {
 		if excluded(current.excluded, rel) || excluded(current.excluded, path.Join(current.src, rel)) {
 			continue
 		}
-		name = path.Join(current.src, rel)
+		candidate := path.Join(current.src, rel)
 		if current.from != nil {
-			l = current.from
+			src, lang, found := f.lookup(current.from, candidate)
+			if found || current.mount {
+				return src, lang, true
+			}
 			continue
 		}
-		if fs.ValidPath(name) && name != "." {
-			return name, ""
+		if fs.ValidPath(candidate) && candidate != "." && f.root != nil {
+			if excluded(f.ignore, candidate) {
+				if current.mount {
+					return "", "", true
+				}
+				continue
+			}
+			if f.info(candidate) != nil {
+				return candidate, "", true
+			}
 		}
-
-		return "", ""
+		if current.mount {
+			return "", "", true
+		}
 	}
 
-	return "", ""
+	return "", "", false
 }
 
 func (f *files) read(l *layer, name string, required bool) []byte {
@@ -131,14 +212,12 @@ func (f *files) read(l *layer, name string, required bool) []byte {
 		}
 		return nil
 	}
-	if excluded(f.ignore, src) {
-		if required {
-			f.a.partial("ignored_file")
-		}
-		return nil
-	}
 	data, ok := f.cache[src]
 	if !ok {
+		if !f.startup && f.count >= maxFiles-2 {
+			f.a.partial("limit")
+			return nil
+		}
 		data = f.open(src)
 		f.cache[src] = data
 	}
@@ -153,6 +232,9 @@ func (f *files) info(name string) fs.FileInfo {
 	if f.root == nil || !fs.ValidPath(name) || excluded(f.ignore, name) {
 		return nil
 	}
+	if info, ok := f.stats[name]; ok {
+		return info
+	}
 	// os.Root confines traversal. Check every component too, so even
 	// an in-tree symlink cannot redirect a read into an ignored file.
 	parts := strings.Split(name, "/")
@@ -161,6 +243,7 @@ func (f *files) info(name string) fs.FileInfo {
 		f.a.partial("limit")
 		return nil
 	}
+	f.stats[name] = nil
 	for i := range parts {
 		info, err := f.root.Lstat(strings.Join(parts[:i+1], "/"))
 		if errors.Is(err, fs.ErrNotExist) {
@@ -176,6 +259,8 @@ func (f *files) info(name string) fs.FileInfo {
 			}
 			continue
 		}
+
+		f.stats[name] = info
 
 		return info
 	}

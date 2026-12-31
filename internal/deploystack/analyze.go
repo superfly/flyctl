@@ -16,6 +16,7 @@ import (
 type Input struct {
 	Dockerfile []byte
 	Target     string
+	BuildArgs  map[string]string // Effective overrides for global FROM arguments only.
 	Context    fs.FS
 	Excludes   []string
 	Processes  [][]string
@@ -24,15 +25,20 @@ type Input struct {
 
 // Only this closed vocabulary crosses the analysis boundary. No command,
 // path, image name, package string or diagnostic belongs in the result.
+type prediction struct {
+	Language   string `json:"language"`
+	Confidence string `json:"confidence"`
+	Runtime    string `json:"runtime"`
+	Major      uint8  `json:"runtime_major,omitempty"`
+	strength   int
+}
+
 type summary struct {
-	Schema     int      `json:"schema"`
-	Rules      int      `json:"rules"`
-	Source     string   `json:"source"`
-	Analysis   string   `json:"analysis"`
-	Language   string   `json:"language"`
-	Confidence string   `json:"confidence"`
-	Runtime    string   `json:"runtime"`
-	Major      uint8    `json:"runtime_major,omitempty"`
+	Schema   int    `json:"schema"`
+	Rules    int    `json:"rules"`
+	Source   string `json:"source"`
+	Analysis string `json:"analysis"`
+	prediction
 	Base       string   `json:"base,omitempty"`
 	Workload   string   `json:"workload,omitempty"`
 	Frameworks []string `json:"frameworks,omitempty"`
@@ -54,7 +60,7 @@ type analysis struct {
 	files     files
 	steps     int
 	bytesLeft int
-	strength  int
+	base      prediction
 }
 
 const maxSummary = 2048
@@ -62,9 +68,16 @@ const maxSummary = 2048
 // Analyze returns one compact versioned JSON summary, including on incomplete
 // inputs. The caller decides whether analysis is appropriate for this build.
 func Analyze(in Input) string {
-	a := &analysis{steps: 2048, bytesLeft: 1 << 20, summary: summary{Schema: 1, Rules: 1, Source: "dockerfile", Analysis: "complete", Language: "unknown", Runtime: "unknown", Confidence: "unknown"}}
+	a := &analysis{
+		steps: 2048, bytesLeft: 1 << 20,
+		summary: summary{
+			Schema: 1, Rules: 1, Source: "dockerfile", Analysis: "complete",
+			prediction: prediction{Language: "unknown", Runtime: "unknown", Confidence: "unknown"},
+		},
+	}
 	a.files.init(a, in)
 	dockerfile(a, in)
+
 	return a.encode()
 }
 
@@ -107,11 +120,34 @@ func (a *analysis) observe(t tool) {
 	if slices.Contains(a.Tools, t) {
 		return
 	}
-	if len(a.Tools) >= 16 {
-		a.partial("truncated")
-		return
-	}
 	a.Tools = append(a.Tools, t)
+	if len(a.Tools) > 16 {
+		a.trimTool()
+	}
+}
+
+// Prefer runtime observations over build helpers at either output limit.
+func (a *analysis) trimTool() {
+	a.partial("truncated")
+	rank := func(t tool) int {
+		switch t.Phase {
+		case "startup", "release":
+			return 3
+		case "healthcheck":
+			return 2
+		case "final_stage", "project":
+			return 1
+		}
+
+		return 0
+	}
+	drop := len(a.Tools) - 1
+	for i, t := range a.Tools {
+		if rank(t) < rank(a.Tools[drop]) {
+			drop = i
+		}
+	}
+	a.Tools = slices.Delete(a.Tools, drop, drop+1)
 }
 
 func (a *analysis) infer(lang, runtime string, strength int) {
@@ -135,6 +171,9 @@ func (a *analysis) infer(lang, runtime string, strength int) {
 	}
 	a.Language, a.Runtime, a.strength = lang, runtime, strength
 	a.Confidence = []string{"unknown", "low", "medium", "high"}[strength]
+	if lang == "unknown" {
+		a.Confidence = "unknown"
+	}
 }
 
 func (a *analysis) encode() string {
@@ -161,7 +200,6 @@ func (a *analysis) encode() string {
 		if len(a.Tools) == 0 {
 			return ""
 		}
-		a.partial("truncated")
-		a.Tools = a.Tools[:len(a.Tools)-1]
+		a.trimTool()
 	}
 }

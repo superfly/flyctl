@@ -272,9 +272,132 @@ func TestReadBudget(t *testing.T) {
 		files.MapFS[name] = &fstest.MapFile{Data: []byte("echo ok")}
 		dockerfile += "RUN sh " + name + "\n"
 	}
-	s := analyze(t, Input{Dockerfile: []byte(dockerfile + "CMD sh run"), Context: files})
-	if len(files.opened) != maxFiles || !slices.Contains(s.Reasons, "limit") {
+	s := analyze(t, Input{Dockerfile: []byte(dockerfile + "CMD sh run && sh f && sh g && sh h"), Context: files})
+	if len(files.opened) != maxFiles || !slices.Equal(files.opened[maxFiles-2:], []string{"f", "g"}) || !slices.Contains(s.Reasons, "limit") {
 		t.Fatalf("opened %v: %+v", files.opened, s)
 	}
 	checkTools(t, s, tool{"ffmpeg", "final_stage", "invoke", false}, tool{"ffmpeg", "startup", "start", false})
+}
+
+// Ensure a stage directory is merged at its destination, including generated
+// files, and a later copy preserves an earlier manifest unless it replaces it.
+func TestMergedDirectories(t *testing.T) {
+	in := Input{Dockerfile: []byte(`FROM node AS build
+WORKDIR /app
+COPY package.json tsconfig.json ./
+COPY src/ ./
+RUN npm run build
+FROM node
+WORKDIR /app
+COPY --from=build /app .
+COPY --from=build /app/dist ./dist/
+CMD ["node","--enable-source-maps","dist/main.js"]`),
+		Context: fixture(map[string]string{
+			"package.json":  `{"scripts":{"build":"tsc"},"dependencies":{"express":"1"}}`,
+			"tsconfig.json": "{ // generated\n \"compilerOptions\":{\"outDir\":\"dist\",},}",
+			"src/index.ts":  "// app",
+		})}
+	s := analyze(t, in)
+	if s.Language != "typescript" || !slices.Equal(s.Frameworks, []string{"express"}) {
+		t.Fatalf("merged directory: %+v", s)
+	}
+	in.Context.(fstest.MapFS)["src/package.json"] = &fstest.MapFile{Data: []byte(`{"dependencies":{"next":"1"}}`)}
+	s = analyze(t, in)
+	if s.Language != "javascript" || !slices.Equal(s.Frameworks, []string{"nextjs"}) {
+		t.Fatalf("replacement: %+v", s)
+	}
+}
+
+// Ensure mounts mask older sources for just one instruction and a copied
+// binary can be recognized by its installed name in the final search path.
+func TestMountAndBinary(t *testing.T) {
+	s := analyze(t, Input{Dockerfile: []byte(`FROM golang AS build
+WORKDIR /app
+COPY helper .
+RUN --mount=type=bind,source=empty,target=/app sh helper
+RUN go build -o /run-app .
+FROM debian
+COPY --from=build /run-app /usr/local/bin/
+CMD ["run-app"]`), Context: fixture(map[string]string{"helper": "apt install chromium"})})
+	if s.Language != "go" || s.Confidence != "high" || !slices.Contains(s.Reasons, "missing_file") {
+		t.Fatalf("compiler output: %+v", s)
+	}
+	for _, v := range s.Tools {
+		if v.ID == "chromium" {
+			t.Fatal("read hidden script")
+		}
+	}
+}
+
+// Ensure shell option operands are skipped, chained cd changes the selected
+// project, and trailing selectors cannot attribute the root to a workspace.
+func TestProjectSelection(t *testing.T) {
+	files := fixture(map[string]string{
+		"package.json":     `{"scripts":{"start":"chromium"},"dependencies":{"next":"1"}}`,
+		"web/package.json": `{"scripts":{"start":"node index.js"},"dependencies":{"express":"1"}}`,
+	})
+	for _, cmd := range []string{"true && cd web && npm start", "npm start --prefix web", "npm run start --workspace=./web", "pnpm --filter=./web start", "npm run start --workspace=web", "pnpm --filter=api start"} {
+		s := analyze(t, Input{Dockerfile: []byte("FROM node\nCOPY . .\nSHELL [\"/bin/bash\",\"-euo\",\"pipefail\",\"-c\"]\nCMD " + cmd), Context: files})
+		if strings.Contains(cmd, "=web") || strings.Contains(cmd, "=api") {
+			if len(s.Frameworks) != 0 || !slices.Contains(s.Reasons, "dynamic_path") {
+				t.Errorf("%s: %+v", cmd, s)
+			}
+		} else if !slices.Equal(s.Frameworks, []string{"express"}) {
+			t.Errorf("%s: %+v", cmd, s)
+		}
+	}
+}
+
+// Ensure multiple processes get equal weight and an explicit final exec
+// supersedes helpers and image defaults even without a known source language.
+func TestProcessLanguages(t *testing.T) {
+	in := Input{Dockerfile: []byte("ARG BASE=python:3\nFROM $BASE\nCOPY . ."),
+		Context:   fixture(map[string]string{"requirements.txt": "flask", "Gemfile": "group :development, :test do\n gem 'sqlite3'\nend\ngem 'rails'\ngem 'redis', group: :test"}),
+		Processes: [][]string{{"python", "worker.py"}, {"bundle", "exec", "puma"}}}
+	s := analyze(t, in)
+	if s.Language != "mixed" || s.Runtime != "unknown" || !slices.Contains(s.Frameworks, "rails") {
+		t.Fatalf("mixed: %+v", s)
+	}
+	for _, v := range s.Tools {
+		if v.ID == "sqlite" || v.ID == "redis" {
+			t.Fatal("development gem")
+		}
+	}
+	for _, tc := range []struct{ cmd, lang, runtime string }{
+		{"python migrate.py; exec bundle exec puma", "ruby", "ruby"},
+		{"java -jar app.jar", "unknown", "jvm"}, {"dotnet app.dll", "unknown", "dotnet"},
+		{"deno run --allow-net main.ts", "typescript", "deno"}, {"bun run app.ts", "typescript", "bun"},
+	} {
+		in.Processes = [][]string{{"sh", "-c", tc.cmd}}
+		s = analyze(t, in)
+		if s.Language != tc.lang || s.Runtime != tc.runtime || s.Major != 0 {
+			t.Errorf("%s: %+v", tc.cmd, s)
+		}
+	}
+	in.Processes = nil
+	in.BuildArgs = map[string]string{"BASE": "ruby:3.4"}
+	if s = analyze(t, in); s.Language != "ruby" || s.Major != 3 {
+		t.Fatalf("base override: %+v", s)
+	}
+}
+
+// Ensure startup survives a busy build, inherited installs retain their
+// final image phase, and a local document root is classified as static.
+func TestFinalImageEvidence(t *testing.T) {
+	s := analyze(t, Input{Dockerfile: []byte("FROM alpine AS builder\nRUN apk add " + strings.Join(tools, " ") +
+		"\nFROM nginx AS base\nRUN apk add ffmpeg\nFROM base\nCOPY --from=builder /data /data\nCOPY . /usr/share/nginx/html\nCMD [\"nginx\"]")})
+	if s.Workload != "static" || len(s.Tools) > 16 || !slices.Contains(s.Reasons, "truncated") {
+		t.Fatalf("workload and cap: %+v", s)
+	}
+	checkTools(t, s, tool{"ffmpeg", "final_stage", "install_requested", false}, tool{"nginx", "startup", "start", false})
+}
+
+// Ensure alternate spellings cannot open excluded files on a host that
+// accepts mixed-case names or canonically equivalent Unicode forms.
+func TestSpellingAliases(t *testing.T) {
+	files := &observedFS{MapFS: fixture(map[string]string{"Private/run": "curl SENTINEL", "Public/run": "git version", "Cafe\u0301/run": "curl SENTINEL"})}
+	analyze(t, Input{Dockerfile: []byte("FROM alpine\nCOPY --exclude=public . .\nRUN sh Private/run; sh Public/run; sh Cafe\u0301/run"), Context: files, Excludes: []string{"private", "Café"}})
+	if len(files.opened) != 0 {
+		t.Fatalf("opened %v", files.opened)
+	}
 }

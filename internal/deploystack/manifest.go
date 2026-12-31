@@ -115,8 +115,34 @@ func manifest(a *analysis, ctx scope, name string) *project {
 				}
 			}
 		}
-	case "Gemfile", "mix.exs", "build.gradle":
-		re := map[string]*regexp.Regexp{"Gemfile": gemLine, "mix.exs": mixLine, "build.gradle": gradleLine}[name]
+	case "Gemfile":
+		// Read literal top-level gems and production groups only. Never
+		// evaluate Ruby expressions or load additional files.
+		skip := 0
+		for raw := range strings.SplitSeq(string(data), "\n") {
+			line := strings.TrimSpace(raw)
+			if strings.HasPrefix(line, "#") {
+				continue
+			}
+			if strings.HasSuffix(line, " do") && (skip > 0 || strings.HasPrefix(line, "group ") && !strings.Contains(line, ":production")) {
+				skip++
+				continue
+			}
+			if skip > 0 {
+				if line == "end" {
+					skip--
+				}
+				continue
+			}
+			if match := gemLine.FindStringSubmatch(line); match != nil {
+				if (strings.Contains(line, "group:") || strings.Contains(line, "groups:")) && !strings.Contains(line, ":production") {
+					continue
+				}
+				deps = append(deps, match[1])
+			}
+		}
+	case "mix.exs", "build.gradle":
+		re := map[string]*regexp.Regexp{"mix.exs": mixLine, "build.gradle": gradleLine}[name]
 		for _, match := range re.FindAllSubmatch(data, -1) {
 			deps = append(deps, string(match[1]))
 		}
@@ -199,24 +225,40 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	if len(args) == 0 {
 		return
 	}
-	if len(args) > 1 && (args[0] == "--prefix" || args[0] == "--cwd" || args[0] == "--dir") {
-		ctx.dir = absolute(ctx.dir, args[1])
-		args = args[2:]
-	}
-	if len(args) == 0 {
-		return
-	}
-	// A literal path selector needs no workspace enumeration. Package names
-	// alone would require a scan and are deliberately left unresolved.
-	if args[0] == "--workspace" || args[0] == "-w" || args[0] == "--filter" {
-		if len(args) < 3 || !strings.HasPrefix(args[1], "./") {
+	// Selectors may precede or follow a script name. Do not apply a
+	// selector to the root manifest or parse flags passed to a script.
+	var selected string
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		key, value, inline := strings.Cut(args[i], "=")
+		if key == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		switch key {
+		case "--prefix", "--cwd", "--dir", "-C", "--workspace", "-w", "--filter", "-F":
+			if !inline && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			workspace := key == "--workspace" || key == "-w" || key == "--filter" || key == "-F"
+			if selected != "" || !literal(value) || (workspace && !strings.HasPrefix(value, "./")) {
+				a.partial("dynamic_path")
+				return
+			}
+			selected = value
+		case "--workspaces", "workspace", "-ws":
 			a.partial("dynamic_path")
 			return
+		default:
+			rest = append(rest, args[i])
 		}
-		ctx.dir = absolute(ctx.dir, args[1])
-		args = args[2:]
-	} else if strings.HasPrefix(args[0], "--workspace") || args[0] == "workspace" {
-		a.partial("dynamic_path")
+	}
+	if selected != "" {
+		ctx.dir = absolute(ctx.dir, selected)
+	}
+	args = rest
+	if len(args) == 0 {
 		return
 	}
 	p := manifest(a, ctx, "package.json")
@@ -227,9 +269,7 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 			add(&a.Flags, "lockfile")
 		}
 	}
-	if id == "bun" && strings.HasSuffix(args[0], ".ts") && ctx.phase == "startup" {
-		a.infer("typescript", "bun", 3)
-	}
+
 	if args[0] == "exec" || args[0] == "dlx" {
 		command(a, ctx, args[1:])
 		return
@@ -244,9 +284,14 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	}
 	key := args[0]
 	if p == nil || p.scripts[key] == "" {
+		if id == "bun" && ctx.phase == "startup" && slices.Contains([]string{".ts", ".tsx", ".js", ".jsx", ".mjs"}, path.Ext(key)) {
+			runtimeCommand(a, ctx, id, args)
+			return
+		}
 		if id == "npm" || key == "start" || key == "build" {
 			a.partial("missing_file")
 		}
+
 		return
 	}
 	if !descend(a, &ctx, ctx.dir+"/package.json:"+key) {

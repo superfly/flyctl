@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/tailscale/hujson"
 )
 
 // The catalog is shared by package declarations, installer arguments and
@@ -132,9 +134,20 @@ func command(a *analysis, ctx scope, argv []string) {
 		a.observe(tool{id, ctx.phase, action, ctx.conditional})
 	}
 	if shellName(name) {
-		for i, arg := range args {
-			if strings.HasPrefix(arg, "-") {
-				if !strings.HasSuffix(arg, "c") {
+		for i := 0; i < len(args); i++ {
+			arg := args[i]
+			if arg == "--" {
+				if i+1 < len(args) {
+					follow(a, ctx, args[i+1], args[i+2:], true)
+				}
+				return
+			}
+			if strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+") {
+				if !strings.HasPrefix(arg, "--") && (strings.HasSuffix(arg, "o") || strings.HasSuffix(arg, "O")) || arg == "--rcfile" || arg == "--init-file" {
+					i++
+					continue
+				}
+				if strings.HasPrefix(arg, "--") || !strings.Contains(arg, "c") {
 					continue
 				}
 				if i+1 >= len(args) || strings.Contains(args[i+1], dynamic) {
@@ -192,12 +205,23 @@ func command(a *analysis, ctx scope, argv []string) {
 			return
 		}
 		if strings.HasSuffix(exe, ".wasm") {
-			if a.Language == "unknown" {
-				a.Runtime = "wasm"
-			}
+			a.infer("unknown", "wasm", 2)
 			return
 		}
-		_, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, exe))
+		// Bare names are searched on the conventional Unix executable
+		// path. Only a linked compiler output supplies language evidence.
+		var compiled string
+		if strings.Contains(exe, "/") {
+			_, compiled = a.files.resolve(ctx.root, absolute(ctx.dir, exe))
+		} else if id == "" {
+			for _, dir := range []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"} {
+				src, kind := a.files.resolve(ctx.root, path.Join(dir, exe))
+				if src != "" || kind != "" {
+					compiled = kind
+					break
+				}
+			}
+		}
 		if compiled == "go" || compiled == "rust" {
 			add(&a.Evidence, "compile_output")
 			a.infer(compiled, "native", 3)
@@ -211,16 +235,35 @@ func command(a *analysis, ctx scope, argv []string) {
 
 func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	switch name {
-	case "node", "nodejs", "deno":
+	case "node", "nodejs", "deno", "bun":
 		runtime := toolID(name)
-		if len(args) > 0 {
-			_, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, args[0]))
-			if compiled == "typescript" || strings.HasSuffix(args[0], ".ts") {
-				a.infer("typescript", runtime, 3)
-				add(&a.Evidence, "ts_compile_output")
+		manifest(a, ctx, "package.json")
+		if len(args) > 0 && args[0] == "run" && (name == "deno" || name == "bun") {
+			args = args[1:]
+		}
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			flag := args[0]
+			args = args[1:]
+			switch flag {
+			case "-e", "--eval", "-p", "--print":
+				args = nil
+			case "-r", "--require", "--loader", "--import", "--config", "--env-file":
+				if len(args) > 0 {
+					args = args[1:]
+				}
+			}
+			if flag == "--" {
+				break
 			}
 		}
-		manifest(a, ctx, "package.json")
+		if len(args) > 0 {
+			_, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, args[0]))
+			if compiled == "typescript" || strings.HasSuffix(args[0], ".ts") || strings.HasSuffix(args[0], ".tsx") {
+				a.infer("typescript", runtime, 3)
+				add(&a.Evidence, "ts_compile_output")
+				return true
+			}
+		}
 		a.infer("javascript", runtime, 2)
 	case "python", "python3", "gunicorn", "uvicorn", "flask", "celery":
 		strength := 2
@@ -245,13 +288,9 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	case "cargo":
 		a.infer("rust", "native", 2)
 	case "java":
-		if a.Language == "unknown" {
-			a.Runtime = "jvm"
-		}
+		a.infer("unknown", "jvm", 2)
 	case "dotnet":
-		if a.Language == "unknown" {
-			a.Runtime = "dotnet"
-		}
+		a.infer("unknown", "dotnet", 2)
 	default:
 		return false
 	}
@@ -308,7 +347,8 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 				NoEmit bool
 			}
 		}
-		if err := json.Unmarshal(config, &ts); err != nil {
+		standard, err := hujson.Standardize(config)
+		if err != nil || json.Unmarshal(standard, &ts) != nil {
 			a.partial("parse_error")
 			return
 		}

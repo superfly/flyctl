@@ -1,12 +1,19 @@
 # Local deploy stack analysis
 
-`Analyze` accepts one selected Dockerfile, an optional target, and the effective
-process and release commands as argument arrays. It returns a versioned JSON
-string bounded to 2 KiB. No deploy path calls this package yet.
+`Analyze` accepts one selected Dockerfile, an optional target and overrides
+for global `FROM` arguments. It returns a versioned JSON string bounded to
+2 KiB. No deploy path calls this package yet.
+
+Pass the effective argument arrays for processes and the release command.
+Process arrays replace the entire startup command, so include the entrypoint
+when the caller retains it. Without an override the analyzer combines the
+Dockerfile entrypoint and default command. Different languages across
+explicit processes yield a mixed result.
 
 A caller that can establish which files the builder receives may supply an
 `os.Root.FS()` opened on the build context, together with the builder's
-effective exclude patterns. Keep the root open for the call. Leave the
+effective exclude patterns. Use a stable, eligible view for the entire call.
+Case folding may conservatively exclude additional paths. Leave the
 context nil for remote sources or uncertain exclusions. There is no fallback
 to the current directory.
 
@@ -22,7 +29,8 @@ to the current directory.
   output linked to the startup command over a base image hint. Track the
   runtime separately when the language is uncertain.
 - Limit Dockerfiles to 256 KiB, context reads to eight regular text files
-  of at most 64 KiB each, and nested calls to two. Reject symlink traversal.
+  of at most 64 KiB each, and nested calls to two. Reserve two file reads
+  for runtime commands. Reject symlink traversal.
   The analyzer also bounds path probes, traversed steps and repeated parsing.
   It never walks a directory, contacts a registry or reads build secrets.
 - The output uses catalog IDs, bounded numbers and booleans. It excludes
@@ -31,6 +39,7 @@ to the current directory.
 
 This is a static approximation. Dynamic dispatch, arbitrary shell expansion,
 generated or downloaded files, ambiguous workspaces, external stage contents,
-and defaults from an image's metadata may be unavailable. Treat missing
+custom executable search paths and defaults from an image's metadata may
+be unavailable. Treat missing
 evidence as unknown. A successful parse can still yield an unknown language.
 Run `go test -race ./internal/deploystack` to exercise the synthetic cases.

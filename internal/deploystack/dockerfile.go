@@ -10,7 +10,6 @@ import (
 
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 	"github.com/moby/buildkit/frontend/dockerfile/parser"
-	"github.com/moby/patternmatcher"
 )
 
 type image struct {
@@ -25,6 +24,7 @@ type graph struct {
 	built   map[int]*image
 	aliases map[string]int
 	target  int
+	shipped map[int]bool
 }
 
 // Expand only literal global ARG defaults in FROM. Command substitutions,
@@ -53,6 +53,12 @@ func dockerfile(a *analysis, in Input) {
 	defaults := make(map[string]string)
 	for _, cmd := range args {
 		for _, kv := range cmd.Args {
+			if v, ok := in.BuildArgs[kv.Key]; ok {
+				if len(v) < 256 {
+					defaults[kv.Key] = v
+				}
+				continue
+			}
 			if kv.Value != nil && len(*kv.Value) < 256 {
 				defaults[kv.Key] = *kv.Value
 			}
@@ -82,11 +88,27 @@ func dockerfile(a *analysis, in Input) {
 			return
 		}
 	}
+	// Every ancestor in the final FROM chain contributes its filesystem.
+	g.shipped = map[int]bool{}
+	for i := g.target; ; {
+		g.shipped[i] = true
+		parent, ok := g.aliases[strings.ToLower(stages[i].BaseName)]
+		if !ok || parent >= i {
+			break
+		}
+		i = parent
+	}
 	final := g.build(g.target)
+	a.files.startup = true
 	if len(g.built) > 1 {
 		add(&a.Flags, "multistage")
 	}
-	baseImage(a, final.base)
+	if strings.Contains(final.base, "$") {
+		a.partial("dynamic_path")
+	} else {
+		baseImage(a, final.base)
+	}
+	a.base = a.prediction
 	current := scope{dir: final.dir, root: final.root, phase: "startup"}
 	if len(in.Processes) == 0 {
 		argv := append(slices.Clone(final.entry), final.cmd...)
@@ -96,11 +118,30 @@ func dockerfile(a *analysis, in Input) {
 		}
 	} else {
 		add(&a.Evidence, "process_command")
+		var combined prediction
 		for _, argv := range in.Processes {
 			if !a.step() {
 				break
 			}
+			a.prediction = a.base
 			command(a, current, argv)
+			// Each process has equal weight even if one has a stronger manifest.
+			switch {
+			case combined.strength >= 2 && a.strength >= 2 && combined.Language != a.Language:
+				combined = prediction{Language: "mixed", Runtime: "unknown", Confidence: "low", strength: 3}
+			case combined.strength >= 2 && a.strength >= 2 && combined.Runtime != a.Runtime:
+				combined.Runtime = "unknown"
+				combined.Major = 0
+				if a.strength > combined.strength {
+					combined.strength = a.strength
+					combined.Confidence = a.Confidence
+				}
+			case a.strength > combined.strength || combined.Language == "":
+				combined = a.prediction
+			}
+		}
+		if combined.Language != "" {
+			a.prediction = combined
 		}
 	}
 	if len(in.Release) > 0 {
@@ -194,7 +235,7 @@ func argv(shell []string, c instructions.ShellDependantCmdLine) []string {
 
 func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 	dst := absolute(img.dir, c.DestPath)
-	pm, err := patternmatcher.New(c.ExcludePatterns)
+	pm, err := newExclusions(c.ExcludePatterns)
 	if err != nil || dst == "" || len(c.SourceContents) > 0 || c.Parents {
 		g.a.partial("dynamic_path")
 		img.root = &layer{prev: img.root, dst: dst, external: true}
@@ -231,6 +272,9 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 		}
 		if l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir) {
 			dir := strings.HasSuffix(src, "/")
+			if from != nil {
+				dir = dir || from.dir == l.src || g.a.files.directory(from.root, l.src)
+			}
 			if c.From == "" {
 				if info := g.a.files.info(l.src); info != nil {
 					dir = info.IsDir()
@@ -240,7 +284,7 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 				l.dst = path.Join(dst, path.Base(src))
 			}
 		}
-		if index == g.target && from != nil && (dst == "/usr/share/nginx/html" || dst == "/usr/share/caddy") {
+		if g.shipped[index] && (c.From == "" || from != nil) && (dst == "/usr/share/nginx/html" || dst == "/usr/share/caddy") {
 			g.a.Workload = "static"
 		}
 	}
@@ -248,7 +292,7 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 
 func (g *graph) run(img *image, index int, c *instructions.RunCommand) {
 	ctx := scope{dir: img.dir, root: img.root, phase: "build", output: img}
-	if index == g.target {
+	if g.shipped[index] {
 		ctx.phase = "final_stage"
 	}
 	if err := c.Expand(func(s string) (string, error) { return s, nil }); err != nil {
@@ -262,7 +306,7 @@ func (g *graph) run(img *image, index int, c *instructions.RunCommand) {
 		if mount.Target == "" {
 			continue
 		}
-		l := &layer{prev: ctx.root, dst: absolute(img.dir, mount.Target), src: path.Clean(strings.TrimPrefix(mount.Source, "/"))}
+		l := &layer{prev: ctx.root, mount: true, dst: absolute(img.dir, mount.Target), src: path.Clean(strings.TrimPrefix(mount.Source, "/"))}
 		l.external = mount.Type != instructions.MountTypeBind || !literal(l.src) || strings.HasPrefix(l.src, "..") || l.dst == ""
 		if !l.external && mount.From != "" {
 			from := g.previous(mount.From, index)
