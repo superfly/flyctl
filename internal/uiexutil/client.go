@@ -60,6 +60,23 @@ type Client interface {
 	GetCurrentRelease(ctx context.Context, appName string) (*uiex.Release, error)
 	CreateRelease(ctx context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error)
 	UpdateRelease(ctx context.Context, releaseID, status string, metadata any) (*uiex.Release, error)
+
+	// Pull request previews
+	GetPreviewSettings(ctx context.Context, appName string) (*uiex.PreviewSettings, error)
+	UpdatePreviewSettings(ctx context.Context, appName string, update uiex.PreviewSettingsUpdate) (*uiex.PreviewSettings, error)
+	ListPreviews(ctx context.Context, appName string) ([]uiex.Preview, error)
+	GetPreview(ctx context.Context, appName string, pr int, wait int) (*uiex.Preview, error)
+	RebuildPreview(ctx context.Context, appName string, pr int, freshBaseline bool) (*uiex.Preview, error)
+	ApprovePreview(ctx context.Context, appName string, pr int, sha string) (*uiex.Preview, error)
+	BuildPreview(ctx context.Context, appName string, pr int) (*uiex.Preview, error)
+	RemovePreview(ctx context.Context, appName string, pr int) error
+	RemoveAllPreviews(ctx context.Context, appName string) (int, error)
+	ListPreviewPullRequests(ctx context.Context, appName string) ([]uiex.PreviewPullRequest, error)
+	GetPreviewBuild(ctx context.Context, appName string, id int64) (*uiex.PreviewBuild, error)
+	GetPreviewBaseline(ctx context.Context, appName string) (*uiex.PreviewBaseline, error)
+	RebuildPreviewBaseline(ctx context.Context, appName string) (*uiex.PreviewBuild, error)
+	CleanUpPreviews(ctx context.Context, appName string) error
+	CheckPreviewConfig(ctx context.Context, appName string, in uiex.PreviewConfigCheckRequest) (*uiex.PreviewConfigCheck, error)
 }
 
 type contextKey struct{}

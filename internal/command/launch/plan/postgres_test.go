@@ -450,3 +450,63 @@ func TestCreateManagedPostgresPlan(t *testing.T) {
 		t.Errorf("expected no fly postgres plan but got one")
 	}
 }
+
+func (m *mockUIEXClient) GetPreviewSettings(ctx context.Context, appName string) (*uiex.PreviewSettings, error) {
+	return &uiex.PreviewSettings{}, nil
+}
+
+func (m *mockUIEXClient) UpdatePreviewSettings(ctx context.Context, appName string, update uiex.PreviewSettingsUpdate) (*uiex.PreviewSettings, error) {
+	return &uiex.PreviewSettings{}, nil
+}
+
+func (m *mockUIEXClient) ListPreviews(ctx context.Context, appName string) ([]uiex.Preview, error) {
+	return []uiex.Preview{}, nil
+}
+
+func (m *mockUIEXClient) GetPreview(ctx context.Context, appName string, pr int, wait int) (*uiex.Preview, error) {
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *mockUIEXClient) RebuildPreview(ctx context.Context, appName string, pr int, freshBaseline bool) (*uiex.Preview, error) {
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *mockUIEXClient) ApprovePreview(ctx context.Context, appName string, pr int, sha string) (*uiex.Preview, error) {
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *mockUIEXClient) BuildPreview(ctx context.Context, appName string, pr int) (*uiex.Preview, error) {
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *mockUIEXClient) RemovePreview(ctx context.Context, appName string, pr int) error {
+	return nil
+}
+
+func (m *mockUIEXClient) RemoveAllPreviews(ctx context.Context, appName string) (int, error) {
+	return 0, nil
+}
+
+func (m *mockUIEXClient) ListPreviewPullRequests(ctx context.Context, appName string) ([]uiex.PreviewPullRequest, error) {
+	return []uiex.PreviewPullRequest{}, nil
+}
+
+func (m *mockUIEXClient) GetPreviewBuild(ctx context.Context, appName string, id int64) (*uiex.PreviewBuild, error) {
+	return &uiex.PreviewBuild{ID: id}, nil
+}
+
+func (m *mockUIEXClient) GetPreviewBaseline(ctx context.Context, appName string) (*uiex.PreviewBaseline, error) {
+	return &uiex.PreviewBaseline{}, nil
+}
+
+func (m *mockUIEXClient) RebuildPreviewBaseline(ctx context.Context, appName string) (*uiex.PreviewBuild, error) {
+	return &uiex.PreviewBuild{}, nil
+}
+
+func (m *mockUIEXClient) CleanUpPreviews(ctx context.Context, appName string) error {
+	return nil
+}
+
+func (m *mockUIEXClient) CheckPreviewConfig(ctx context.Context, appName string, in uiex.PreviewConfigCheckRequest) (*uiex.PreviewConfigCheck, error) {
+	return &uiex.PreviewConfigCheck{Valid: true}, nil
+}
