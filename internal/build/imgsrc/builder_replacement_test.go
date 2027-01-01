@@ -191,6 +191,11 @@ func TestDuplicateBuilders(t *testing.T) {
 }
 
 func TestBuilderReplacementConfirmsDelete(t *testing.T) {
+	t.Run("explicit", func(t *testing.T) { testBuilderReplacementConfirmsDelete(t, true) })
+	t.Run("automatic", func(t *testing.T) { testBuilderReplacementConfirmsDelete(t, false) })
+}
+
+func testBuilderReplacementConfirmsDelete(t *testing.T, explicit bool) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://builder.invalid")
 	const (
 		old    = `{"name":"builder","id":"old","organization":{"internal_numeric_id":7}}`
@@ -203,6 +208,8 @@ func TestBuilderReplacementConfirmsDelete(t *testing.T) {
 		listing      string
 	}{
 		{"same name with a new ID", 0, reused},
+		{"different organization", 0, strings.Replace(old, ":7", ":8", 1)},
+		{"missing ID", 0, strings.Replace(old, "old", "", 1)},
 		{"builder disappeared", 0, ""},
 		{"another builder before delete", 0, old + "," + other},
 		{"changed during delete", http.StatusNotFound, reused},
@@ -216,17 +223,20 @@ func TestBuilderReplacementConfirmsDelete(t *testing.T) {
 			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: builderTransport(func(req *http.Request) (*http.Response, error) {
 				status := http.StatusOK
 				var body string
-				switch req.Method {
-				case http.MethodGet:
-					require.Equal(t, "/v1/apps", req.URL.Path)
+				switch req.Method + " " + req.URL.Path {
+				case "GET /v1/apps/builder/volumes":
+					body = `[{"id":"volume"}]`
+				case "GET /v1/apps/builder/machines":
+					// An invalid Machine count triggers automatic replacement.
+					body = `[{"id":"one"},{"id":"two"}]`
+				case "GET /v1/apps":
 					lists++
 					listing := old
 					if lists > 1 && (tc.deleteStatus == 0 || deletes > 0) {
 						listing = tc.listing
 					}
 					body = `{"apps":[` + listing + `]}`
-				case http.MethodDelete:
-					require.Equal(t, "/v1/apps/builder", req.URL.Path)
+				case "DELETE /v1/apps/builder":
 					require.NotZero(t, tc.deleteStatus, "deleted a changed builder")
 					deletes++
 					status, body = tc.deleteStatus, `{"error":"delete failed"}`
@@ -242,8 +252,13 @@ func TestBuilderReplacementConfirmsDelete(t *testing.T) {
 			require.NoError(t, err)
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7})
-			r := NewBuilderReplacement(&flaps.App{Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}})
-			for range 2 {
+			var r *BuilderReplacement
+			if explicit {
+				r = NewBuilderReplacement(&flaps.App{Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}})
+			}
+			_, _, err = p.EnsureBuilder(ctx, "iad", r)
+			require.ErrorIs(t, err, ErrBuilderReplacement)
+			if explicit {
 				_, _, err := p.EnsureBuilder(ctx, "iad", r)
 				require.ErrorIs(t, err, ErrBuilderReplacement)
 			}

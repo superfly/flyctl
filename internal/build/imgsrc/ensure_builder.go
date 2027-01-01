@@ -101,6 +101,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 		replacement = nil
 	}
 	var builderApp *flaps.App
+	var disappeared bool
 	if replacement != nil {
 		if p.orgID == 0 || p.orgID != replacement.orgID {
 			return nil, nil, fmt.Errorf("%w: the builder organization changed, retry the deploy", ErrBuilderReplacement)
@@ -151,6 +152,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 		var validateBuilderErr ValidateBuilderError
 		if isAppNotFound(err) {
 			span.AddEvent("builder app disappeared during validation")
+			disappeared = true
 			validateBuilderErr = NoBuilderApp
 		} else if !errors.As(err, &validateBuilderErr) {
 			return nil, nil, err
@@ -180,46 +182,50 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacem
 				return nil, nil, err
 			}
 			span.AddEvent(fmt.Sprintf("deleting existing invalid builder due to %s", validateBuilderErr))
-			flapsClient := flapsutil.ClientFromContext(ctx)
-			err := flapsClient.DeleteApp(ctx, builderApp.Name)
-			if err != nil && !isAppNotFound(err) {
-				tracing.RecordError(ctx, span, err, "error deleting invalid builder app")
-
-				return nil, nil, err
-			}
-
-			_ = appsecrets.DeleteMinvers(ctx, builderApp.Name)
 		}
-	} else {
+	}
+
+	if builderApp != nil && !builderInOrg(builderApp, p.orgID) {
+		return nil, nil, fmt.Errorf("%w: cannot confirm the builder organization", ErrBuilderReplacement)
+	}
+	if replacement != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
-		}
-		if builderApp != nil && !replacement.owns(builderApp) {
-			return nil, nil, fmt.Errorf("%w: cannot confirm the builder organization", ErrBuilderReplacement)
 		}
 		// A failed lookup can be retried. Once we start a write even a
 		// lost response must not let a transport retry replace another app.
 		if !replacement.started.CompareAndSwap(false, true) {
 			return replacement.reuse(ctx, p)
 		}
+		span.AddEvent("recreating builder")
+		if builderApp != nil {
+			replacement.previousAppID = builderApp.ID
+		}
+	}
+
+	// A transport retry must not repeat an automatic or explicit replacement.
+	if replacement != nil || builderApp != nil {
 		defer func() {
 			if err != nil && !errors.Is(err, ErrBuilderReplacement) {
 				err = fmt.Errorf("%w: %w", ErrBuilderReplacement, err)
 			}
-			replacement.err = err
-			close(replacement.done)
-		}()
-		span.AddEvent("recreating builder")
-		if builderApp != nil {
-			replacement.previousAppID = builderApp.ID
-			if err := replacement.deletePrevious(ctx, p, builderApp.Name); err != nil {
-				tracing.RecordError(ctx, span, err, "error deleting existing builder app")
-
-				return nil, nil, err
+			if replacement != nil {
+				replacement.err = err
+				close(replacement.done)
 			}
-
-			_ = appsecrets.DeleteMinvers(ctx, builderApp.Name)
+		}()
+	}
+	if disappeared {
+		if err := p.checkForSuccessor(ctx, builderApp.ID); err != nil {
+			return nil, nil, err
 		}
+	} else if builderApp != nil {
+		if err := p.deletePrevious(ctx, builderApp); err != nil {
+			tracing.RecordError(ctx, span, err, "error deleting existing builder app")
+
+			return nil, nil, err
+		}
+		_ = appsecrets.DeleteMinvers(ctx, builderApp.Name)
 	}
 
 	builderName := "fly-builder-" + haikunator.Haikunator().Build()
@@ -535,7 +541,7 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 	if app == nil {
 		return nil, nil, identityErr
 	}
-	if replacement != nil && (!replacement.owns(app) || app.Name != builderName || app.ID == replacement.previousAppID) {
+	if replacement != nil && (!builderInOrg(app, replacement.orgID) || app.Name != builderName || app.ID == replacement.previousAppID) {
 		return nil, nil, identityErr
 	}
 	created := *app // The named result is cleared on failure.

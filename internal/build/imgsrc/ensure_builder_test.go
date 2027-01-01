@@ -417,7 +417,9 @@ func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testin
 		name, failureStage string
 		status             int
 		wantCreated        bool
+		successor          bool
 	}{
+		{name: "another deploy replaced the builder during validation", failureStage: "volumes", status: http.StatusNotFound, successor: true},
 		{name: "missing builder app during volume validation", failureStage: "volumes", status: http.StatusNotFound, wantCreated: true},
 		{name: "missing builder app during machine validation", failureStage: "machines", status: http.StatusNotFound, wantCreated: true},
 		{name: "forbidden builder app during volume validation", failureStage: "volumes", status: http.StatusForbidden},
@@ -429,7 +431,11 @@ func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testin
 			created := false
 			deleted := false
 			var launched fly.LaunchMachineInput
+			apps := []flaps.App{{Name: "old-builder", ID: "old", Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}}}
 			validationError := func() error {
+				if tc.successor {
+					apps = []flaps.App{{Name: "new-builder", ID: "new", Organization: apps[0].Organization}}
+				}
 				return &flaps.FlapsError{
 					ResponseStatusCode: tc.status,
 					OriginalError:      errors.New("builder validation failed"),
@@ -437,7 +443,7 @@ func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testin
 			}
 			flapsClient := mock.FlapsClient{
 				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
-					return []flaps.App{{Name: "old-builder"}}, nil
+					return apps, nil
 				},
 				GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
 					if tc.failureStage == "volumes" {
@@ -475,6 +481,12 @@ func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testin
 			machine, app, err := provisioner.EnsureBuilder(ctx, "iad", nil)
 
 			require.False(t, deleted)
+			if tc.successor {
+				require.ErrorIs(t, err, ErrBuilderReplacement)
+				require.False(t, created)
+
+				return
+			}
 			if tc.wantCreated {
 				require.NoError(t, err)
 				require.True(t, created)

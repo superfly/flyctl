@@ -61,13 +61,13 @@ func NewBuilderReplacement(app *flaps.App) *BuilderReplacement {
 	}
 }
 
-func (r *BuilderReplacement) owns(app *flaps.App) bool {
+func builderInOrg(app *flaps.App, orgID uint64) bool {
 	return app != nil && app.ID != "" && app.Name != "" &&
-		app.Organization.InternalNumericID > 0 && uint64(app.Organization.InternalNumericID) == r.orgID
+		app.Organization.InternalNumericID > 0 && uint64(app.Organization.InternalNumericID) == orgID
 }
 
 func (r *BuilderReplacement) matchesTarget(app *flaps.App) bool {
-	return r.owns(app) && app.ID == r.targetID && app.Name == r.targetName && app.Network == r.network
+	return builderInOrg(app, r.orgID) && app.ID == r.targetID && app.Name == r.targetName && app.Network == r.network
 }
 
 // ErrBuilderReplacement marks an unsafe or failed replacement. Switching
@@ -114,21 +114,25 @@ func (p *Provisioner) singleBuilder(ctx context.Context, deletedID string) (*fla
 	return nil, flyerr.WithSuggestion(err, "Wait for active builds to finish. Keep one builder and remove only unused extras with 'fly apps destroy <builder-name>', then retry. Removing a builder permanently deletes its cache.")
 }
 
-func (r *BuilderReplacement) deletePrevious(ctx context.Context, p *Provisioner, name string) error {
+func (p *Provisioner) deletePrevious(ctx context.Context, previous *flaps.App) error {
 	// DeleteApp takes a name. Recheck the selection and send the delete once.
 	current, err := p.singleBuilder(ctx, "")
 	if err != nil {
 		return err
 	}
-	if !r.owns(current) || current.Name != name || current.ID != r.previousAppID {
+	if !builderInOrg(current, p.orgID) || current.Name != previous.Name || current.ID != previous.ID {
 		return errors.New("the shared builder changed during replacement, retry the deploy")
 	}
-	if err := flapsutil.DeleteApp(ctx, name); err != nil && !isAppNotFound(err) {
+	if err := flapsutil.DeleteApp(ctx, previous.Name); err != nil && !isAppNotFound(err) {
 		return err
 	}
 
-	// Another deploy may have installed a builder while the delete was in flight.
-	current, err = p.singleBuilder(ctx, r.previousAppID)
+	return p.checkForSuccessor(ctx, previous.ID)
+}
+
+// Another deploy may have installed a builder during validation or deletion.
+func (p *Provisioner) checkForSuccessor(ctx context.Context, previousID string) error {
+	current, err := p.singleBuilder(ctx, previousID)
 	if err != nil {
 		return err
 	}
@@ -201,7 +205,7 @@ func (r *BuilderReplacement) validate(ctx context.Context, p *Provisioner) (*fly
 	if app == nil || (r.previousAppID != "" && app.ID == r.previousAppID) {
 		return nil, nil, NoBuilderApp
 	}
-	if app.Name != r.appName || app.ID != r.appID || !r.owns(app) {
+	if app.Name != r.appName || app.ID != r.appID || !builderInOrg(app, r.orgID) {
 		return nil, nil, errors.New("the replacement builder changed, retry the deploy")
 	}
 
