@@ -1270,3 +1270,41 @@ func TestSmokeSlowStatus(t *testing.T) {
 		})
 	}
 }
+
+// Ensure a fast recovery error is handled while there is still time to
+// retry. A late 404 must not be erased by an earlier healthy observation.
+func TestSmokeRecoveryErrors(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			var pooled, fresh atomic.Int32
+			client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+				if flapsutil.IsFreshRead(ctx) {
+					n := fresh.Add(1)
+					if missing {
+						return nil, notFoundErr()
+					}
+					if n == 1 {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+					}
+
+					return startedMachine(id), nil
+				}
+				if pooled.Add(1) == 1 && missing {
+					return &fly.Machine{ID: id}, nil
+				}
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			}}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+			lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+			err := lm.waitForSmokeChecks(t.Context())
+			if missing {
+				assert.ErrorContains(t, err, "machine not found")
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.GreaterOrEqual(t, fresh.Load(), int32(2))
+		})
+	}
+}

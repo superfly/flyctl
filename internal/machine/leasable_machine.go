@@ -565,12 +565,9 @@ func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline ti
 		}
 	}
 	go get(flapsutil.WithFreshRead(ctx))
+	// A fast error also wins. Let normal retry and 404 tracking handle
+	// it now instead of waiting for a stalled read to consume the window.
 	r := <-done
-	if r.err != nil || r.m == nil {
-		if other := <-done; other.err == nil || isNotFoundErr(other.err) {
-			r = other
-		}
-	}
 
 	return r.m, r.err, true
 }
