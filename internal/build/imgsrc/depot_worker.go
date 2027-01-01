@@ -31,16 +31,17 @@ import (
 const depotBuilderPlatform = cliv1.BuilderPlatform_BUILDER_PLATFORM_AMD64
 
 type depotWorker struct {
-	machine    depotmachine.Machine
-	client     *client.Client
-	stopHealth context.CancelFunc
-	healthDone chan struct{}
-	proxy      *url.URL
-	attempts   int
+	machine     depotmachine.Machine
+	client      *client.Client
+	stopHealth  context.CancelFunc
+	healthDone  chan struct{}
+	proxy       *url.URL
+	attempts    int
+	startupEOFs int
 }
 
 func (w *depotWorker) connect(ctx context.Context, meta *uiex.BuilderMeta) (*client.Client, string, error) {
-	c, hostname, err := connectDepotSDK(ctx, w.buildkitClient, meta)
+	c, hostname, err := w.connectDepotSDK(ctx, w.buildkitClient, meta)
 	if err != nil && w.proxy != nil && isDepotUnknownAuthorityHandshake(err) {
 		workerHost := (&url.URL{Host: strings.TrimPrefix(w.machine.Addr, "tcp://")}).Hostname()
 		err = fmt.Errorf("the HTTPS proxy may be inspecting TLS to the Depot worker; add %q to NO_PROXY or use --depot=false: %w", workerHost, err)

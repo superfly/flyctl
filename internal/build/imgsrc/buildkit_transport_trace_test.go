@@ -179,7 +179,7 @@ func TestDepotReadinessProbeTrace(t *testing.T) {
 					_ = c.Close()
 				}
 			}()
-			_, _, err := connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
+			_, _, err := new(depotWorker).connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
 				if c != nil {
 					return c, nil
 				}
