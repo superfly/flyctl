@@ -185,7 +185,9 @@ func newTracerProvider(exporter sdktrace.SpanExporter, res *resource.Resource) *
 
 	return sdktrace.NewTracerProvider(
 		sdktrace.WithSpanProcessor(registryAuthSpanFilter{
-			&lostRaceSpanFilter{SpanProcessor: sdktrace.NewBatchSpanProcessor(exporter)},
+			&failuresOnlySpanFilter{
+				SpanProcessor: &lostRaceSpanFilter{SpanProcessor: sdktrace.NewBatchSpanProcessor(exporter)},
+			},
 		}),
 		sdktrace.WithSpanProcessor(deploySpanProcessor{}),
 		sdktrace.WithResource(res),
