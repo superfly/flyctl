@@ -303,8 +303,9 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 	if options.version != "" {
 		waitOpts = append(waitOpts, flaps.WithWaitVersion(options.version))
 	}
+	var poll stateWait
 	for {
-		err := waitForStateOnce(waitCtx, lm.flapsClient, lm.appName, lm.Machine().ID, waitOpts...)
+		err := poll.once(waitCtx, lm.flapsClient, lm.appName, lm.Machine().ID, waitOpts...)
 		notFoundResponse := isNotFoundErr(err)
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
@@ -568,8 +569,25 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	observed, finalRead, extended := false, false, false
 	var history smokeHistory
 	var notFoundErr error
+	var seen bool
+	first := true
 	for {
-		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+		var machine *fly.Machine
+		err := waitCtx.Err()
+		if err == nil && first {
+			// One stalled status read must not consume the entire observation
+			// window. Retry on a separate connection within the original window.
+			first = false
+			readCtx, stop := context.WithTimeout(waitCtx, smokeWindow/2)
+			machine, err = lm.flapsClient.Get(readCtx, lm.appName, target.ID)
+			stalled := err != nil && readCtx.Err() == context.DeadlineExceeded
+			stop()
+			if stalled && waitCtx.Err() == nil {
+				machine, err = lm.flapsClient.Get(flapsutil.WithFreshRead(waitCtx), lm.appName, target.ID)
+			}
+		} else if err == nil {
+			machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+		}
 		switch {
 		case finalRead:
 			if err != nil {
@@ -590,6 +608,9 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 				return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, notFoundErr)
 			}
 			tracing.RecordCancellation(waitCtx, span)
+			if !seen {
+				return fmt.Errorf("could not observe machine %s during smoke checks: %w", target.ID, waitCtx.Err())
+			}
 
 			return nil
 		case isNotFoundErr(err):
@@ -629,6 +650,7 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 		}
 
 		notFoundErr = nil
+		seen = seen || (machine.ID == target.ID && (version == "" || updateVersion(machine) == version))
 		observed = started(machine)
 		restart, err := history.checkExit(target, machine)
 		if err != nil {

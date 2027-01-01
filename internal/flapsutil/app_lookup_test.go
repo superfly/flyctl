@@ -233,3 +233,24 @@ func TestInitialAppLookupHTTPSProxy(t *testing.T) {
 	require.EqualValues(t, 4, tunnels.Load())
 	require.ErrorContains(t, err, http.StatusText(http.StatusProxyAuthRequired))
 }
+
+// Ensure a recovery read uses a fresh HTTP/2 connection and leaves the normal pool intact.
+func TestIsolatedMachineRead(t *testing.T) {
+	addresses := make(chan string, 3)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addresses <- r.RemoteAddr
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+	c, err := NewClientWithOptions(t.Context(), flaps.NewClientOpts{Transport: server.Client().Transport, Tokens: &tokens.Tokens{}})
+	require.NoError(t, err)
+	for _, ctx := range []context.Context{t.Context(), WithFreshRead(t.Context()), t.Context()} {
+		require.NoError(t, c.Wait(ctx, "app", "id", flaps.WithWaitStates("started")))
+	}
+	first, second, third := <-addresses, <-addresses, <-addresses
+	require.NotEqual(t, first, second)
+	require.Equal(t, first, third)
+}

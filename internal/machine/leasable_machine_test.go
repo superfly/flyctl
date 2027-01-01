@@ -1019,3 +1019,50 @@ func TestWaitForHealthchecksToPass_HealthReads(t *testing.T) {
 		})
 	}
 }
+
+// Ensure a smoke window cannot pass without reading the deployed Machine,
+// even if its first status request takes the entire window.
+func TestSmokeObservationDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recover bool
+		version string
+		wantErr bool
+	}{
+		{"unreadable", false, "", true},
+		{"recovered", true, "current", false},
+		{"different version", true, "other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				start := time.Now()
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					calls++
+					if calls == 1 || !tc.recover {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					m := startedMachine(id)
+					m.State = fly.MachineStateStarted
+					m.HostStatus = fly.HostStatusOk
+					m.Version = tc.version
+
+					return m, nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1", Version: "current"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				err := lm.waitForSmokeChecks(t.Context())
+				if tc.wantErr {
+					assert.ErrorContains(t, err, "could not observe")
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.LessOrEqual(t, time.Since(start), smokeWindow)
+				if tc.name != "different version" {
+					assert.Equal(t, 2, calls)
+				}
+			})
+		})
+	}
+}
