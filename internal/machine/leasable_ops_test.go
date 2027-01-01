@@ -13,6 +13,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -370,6 +371,7 @@ func TestDirectRefreshLeaseUsesCallerDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := &mock.FlapsClient{
 			RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+				assert.False(t, tracing.FailuresOnly(ctx), "direct refreshes should always be traced")
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
@@ -572,10 +574,12 @@ func TestLeasableMachineBackgroundLeaseRefresh(t *testing.T) {
 		released := make(chan struct{})
 		client := &mock.FlapsClient{
 			RefreshLeaseFunc: func(ctx context.Context, _ string, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+				assert.True(t, tracing.FailuresOnly(ctx), "only failed background refreshes should be traced")
 				refreshes.Add(1)
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
+
 				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
 			},
 			ReleaseLeaseFunc: func(context.Context, string, string, string) error {

@@ -81,7 +81,8 @@ func TestRemoteBuilderSetupReportedOnce(t *testing.T) {
 				return app, tc.lookupErr
 			}}
 			ctx := flapsutil.NewContextWithClient(ctx, api)
-			_, err := newRemoteDockerClient(ctx, nil, api, "test", ios, nil, nil, true, false, app, machine)
+			factory := &dockerClientFactory{appName: "test", session: new(BuilderSession)}
+			_, err := factory.newRemoteDockerClient(ctx, api, ios, nil, true, false, app, machine)
 			require.ErrorContains(t, err, tc.wantError)
 			if tc.missingLockDir {
 				require.ErrorIs(t, err, os.ErrNotExist)

@@ -31,6 +31,7 @@ type Provisioner struct {
 	orgPaidPlan           bool
 	orgRemoteBuilderImage string
 	preserveExisting      bool
+	session               *BuilderSession
 	useVolume             bool
 	buildkitAddr          string
 	buildkitImage         string
@@ -73,36 +74,49 @@ func (p *Provisioner) image() string {
 	return defaultImage
 }
 
-// GetRemoteBuilderApp returns the org's first app with appRoleRemoteBuilder, or nil if it none exist
-func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
-	flapsClient := flapsutil.ClientFromContext(ctx)
-
-	apps, err := flapsClient.ListApps(requestauth.WithOrganizations(ctx, p.orgID), flaps.ListAppsRequest{
+func (p *Provisioner) remoteBuilderApps(ctx context.Context) ([]flaps.App, error) {
+	return flapsutil.ClientFromContext(ctx).ListApps(requestauth.WithOrganizations(ctx, p.orgID), flaps.ListAppsRequest{
 		OrgSlug: p.orgSlug,
 		AppRole: appRoleRemoteBuilder,
 	})
-	if err != nil {
-		return nil, err
-	}
+}
 
-	if len(apps) == 0 {
-		return nil, nil
+// GetRemoteBuilderApp returns the org's first remote builder, if any.
+func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
+	apps, err := p.remoteBuilderApps(ctx)
+	if err != nil || len(apps) == 0 {
+		return nil, err
 	}
 
 	return &apps[0], nil
 }
 
-func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreateBuilder bool) (*fly.Machine, *flaps.App, error) {
+func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, replacement *BuilderReplacement) (machine *fly.Machine, app *flaps.App, err error) {
 	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	ctx, span := tracing.GetTracer().Start(ctx, "ensure_builder")
 	defer span.End()
 
-	builderApp, err := p.GetRemoteBuilderApp(ctx)
+	if p.preserveExisting {
+		// Automatic Depot fallback must never force a replacement.
+		replacement = nil
+	}
+	var builderApp *flaps.App
+	if replacement != nil {
+		if p.orgID == 0 || p.orgID != replacement.orgID {
+			return nil, nil, fmt.Errorf("%w: the builder organization changed, retry the deploy", ErrBuilderReplacement)
+		}
+		if replacement.started.Load() {
+			return replacement.reuse(ctx, p)
+		}
+		builderApp, err = p.singleBuilder(ctx, "")
+	} else {
+		builderApp, err = p.GetRemoteBuilderApp(ctx)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 
-	if !recreateBuilder || p.preserveExisting {
+	if replacement == nil {
 		if builderApp != nil {
 			span.SetAttributes(attribute.String("builder_app", builderApp.Name))
 		}
@@ -121,6 +135,12 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 
 				return nil, nil, err
 			}
+		}
+		// A failed check or start can trigger transport failover before
+		// Docker gets a client. Remember this selection even on failure.
+		preserve := p.preserveExisting
+		if p.session != nil && builderApp != nil && !p.session.selectBuilder(dockerBuilderIdentity(builderApp, builderMachine)) {
+			preserve = true
 		}
 		if err == nil {
 			span.AddEvent("builder app already exists and is valid")
@@ -153,7 +173,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		}
 
 		if validateBuilderErr != NoBuilderApp {
-			if p.preserveExisting {
+			if preserve {
 				err := fmt.Errorf("Docker fallback would replace shared builder %s: %w", builderApp.Name, validateBuilderErr)
 				tracing.RecordError(ctx, span, err, "docker fallback can't replace shared builder")
 
@@ -171,11 +191,28 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 			_ = appsecrets.DeleteMinvers(ctx, builderApp.Name)
 		}
 	} else {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if builderApp != nil && !replacement.owns(builderApp) {
+			return nil, nil, fmt.Errorf("%w: cannot confirm the builder organization", ErrBuilderReplacement)
+		}
+		// A failed lookup can be retried. Once we start a write even a
+		// lost response must not let a transport retry replace another app.
+		if !replacement.started.CompareAndSwap(false, true) {
+			return replacement.reuse(ctx, p)
+		}
+		defer func() {
+			if err != nil && !errors.Is(err, ErrBuilderReplacement) {
+				err = fmt.Errorf("%w: %w", ErrBuilderReplacement, err)
+			}
+			replacement.err = err
+			close(replacement.done)
+		}()
 		span.AddEvent("recreating builder")
 		if builderApp != nil {
-			flapsClient := flapsutil.ClientFromContext(ctx)
-			err := flapsClient.DeleteApp(ctx, builderApp.Name)
-			if err != nil && !isAppNotFound(err) {
+			replacement.previousAppID = builderApp.ID
+			if err := replacement.deletePrevious(ctx, p, builderApp.Name); err != nil {
 				tracing.RecordError(ctx, span, err, "error deleting existing builder app")
 
 				return nil, nil, err
@@ -187,12 +224,19 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 
 	builderName := "fly-builder-" + haikunator.Haikunator().Build()
 	span.SetAttributes(attribute.String("builder_name", builderName))
-	// we want to lauch the machine to the builder
-	app, machine, err := p.createBuilder(ctx, region, builderName)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	app, machine, err = p.createBuilder(ctx, region, builderName, replacement)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "error creating builder")
 
 		return nil, nil, err
+	}
+
+	if replacement != nil {
+		replacement.appName, replacement.appID = app.Name, app.ID
+		replacement.machineID, replacement.volumeID = machine.ID, builderVolume(machine)
 	}
 
 	return machine, app, nil
@@ -200,6 +244,10 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 
 // ErrWaitingForBuilder means a transport retry would repeat the same setup wait.
 var ErrWaitingForBuilder = errors.New("waiting for shared builder")
+
+// ErrBuilderIdentity means creation may have succeeded. A transport retry
+// could provision a second builder before the first one becomes visible.
+var ErrBuilderIdentity = errors.New("cannot confirm the new builder identity")
 
 // createBuilder publishes the app before creating its volume and Machine.
 // An empty listing can't tell us whether the creator has abandoned the app,
@@ -291,7 +339,11 @@ const (
 
 // validateBuilder returns a machine if it is available for building images.
 func (p *Provisioner) validateBuilder(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
-	machine, err := p.validateBuilderMachine(ctx, app)
+	return p.validateBuilderWithVolume(ctx, app, nil)
+}
+
+func (p *Provisioner) validateBuilderWithVolume(ctx context.Context, app *flaps.App, replacement *BuilderReplacement) (*fly.Machine, error) {
+	machine, err := p.validateBuilderMachine(ctx, app, replacement)
 	if err != nil && !errors.Is(err, BuilderMachineNotStarted) {
 		// validateBuilderMachine returns a machine even if there is an error.
 		return machine, err
@@ -308,7 +360,7 @@ func isBuildkitMachine(machine *fly.Machine) bool {
 	return machine.Config != nil && len(machine.Config.Services) == 1 && machine.Config.Services[0].InternalPort == buildkitGRPCPort
 }
 
-func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
+func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App, replacement *BuilderReplacement) (*fly.Machine, error) {
 	var builderAppName string
 	if app != nil {
 		builderAppName = app.Name
@@ -326,10 +378,23 @@ func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	if p.useVolume {
-		if _, err := validateBuilderVolumes(ctx, flapsClient, app.Name); err != nil {
+		volume, err := validateBuilderVolumes(ctx, flapsClient, app.Name)
+		if err != nil {
 			tracing.RecordError(ctx, span, err, "error validating builder volumes")
 
 			return nil, err
+		}
+		if replacement != nil {
+			if volume.ID != replacement.volumeID {
+				return nil, errors.New("the replacement builder volume changed, retry the deploy")
+			}
+			// Attachment can lag the Machine's mount in the volume listing.
+			if volume.AttachedMachine == nil {
+				return nil, errBuilderVolumeUnattached
+			}
+			if *volume.AttachedMachine != replacement.machineID {
+				return nil, errors.New("the replacement builder volume is attached to a different Machine, retry the deploy")
+			}
 		}
 	}
 	machine, err := validateBuilderMachines(ctx, flapsClient, app.Name)
@@ -444,7 +509,7 @@ func validateBuilderMachines(ctx context.Context, flapsClient flapsutil.FlapsCli
 	return machines[0], nil
 }
 
-func (p *Provisioner) createBuilder(ctx context.Context, region, builderName string) (app *flaps.App, mach *fly.Machine, retErr error) {
+func (p *Provisioner) createBuilder(ctx context.Context, region, builderName string, replacement *BuilderReplacement) (app *flaps.App, mach *fly.Machine, retErr error) {
 	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	buildkit := p.UseBuildkit()
 
@@ -464,12 +529,27 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 		return nil, nil, retErr
 	}
 
+	// Don't provision or delete by name if the create response doesn't
+	// identify the app we requested.
+	identityErr := fmt.Errorf("%w for %s", ErrBuilderIdentity, builderName)
+	if app == nil {
+		return nil, nil, identityErr
+	}
+	if replacement != nil && (!replacement.owns(app) || app.Name != builderName || app.ID == replacement.previousAppID) {
+		return nil, nil, identityErr
+	}
+	created := *app // The named result is cleared on failure.
+	var volumeID string
 	defer func() {
-		if retErr != nil {
-			span.AddEvent("cleaning up new builder app due to error")
-			flapsClient.DeleteApp(ctx, builderName)
-			_ = appsecrets.DeleteMinvers(ctx, builderName)
-			retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
+		if retErr == nil {
+			return
+		}
+		retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
+		if err := p.cleanupBuilder(ctx, builderName, created, volumeID); err != nil {
+			tracing.RecordErrorEvent(ctx, span, err)
+			if !errors.Is(retErr, ErrBuilderIdentity) {
+				retErr = fmt.Errorf("%w (cleanup incomplete: %w)", retErr, identityErr)
+			}
 		}
 	}()
 
@@ -567,6 +647,10 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 				Region:              region,
 			})
 			if retErr == nil {
+				if replacement != nil && (volume == nil || volume.ID == "") {
+					return nil, nil, identityErr
+				}
+				volumeID = volume.ID
 				region = volume.Region
 
 				break
@@ -589,13 +673,6 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 				return nil, nil, retErr
 			}
 		}
-
-		defer func() {
-			if retErr != nil {
-				span.AddEvent("cleaning up new volume due to error")
-				flapsClient.DeleteVolume(ctx, builderName, volume.ID)
-			}
-		}()
 
 		if buildkit {
 			config.Mounts = append(config.Mounts, fly.MachineMount{
@@ -645,6 +722,10 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 		return nil, nil, fmt.Errorf("launching builder machine for %s: %w", builderName, retErr)
 	}
 
+	if replacement != nil && (mach == nil || mach.ID == "" || volumeID == "" || builderVolume(mach) != volumeID) {
+		return nil, nil, identityErr
+	}
+
 	retErr = flapsClient.Wait(ctx, builderName, mach.ID, flaps.WithWaitStates("started"), flaps.WithWaitTimeout(180*time.Second)) // 3 minutes for machine start + DNS propagation
 	if retErr != nil {
 		tracing.RecordError(ctx, span, retErr, "error waiting for builder machine to start")
@@ -655,14 +736,47 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 	return
 }
 
+// The name may change hands during provisioning or even during volume cleanup.
+// Check the original identity before each delete and never replay a delete.
+func (p *Provisioner) cleanupBuilder(ctx context.Context, name string, created flaps.App, volumeID string) error {
+	client := flapsutil.ClientFromContext(ctx)
+	orgID := created.Organization.InternalNumericID
+	if created.Name != name || created.ID == "" || orgID <= 0 || uint64(orgID) != p.orgID {
+		return ErrBuilderIdentity
+	}
+	confirmed := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		current, err := client.GetApp(ctx, name)
+		return err == nil && ctx.Err() == nil && current != nil && current.Name == name &&
+			current.ID == created.ID && current.Organization.InternalNumericID == orgID
+	}
+	if volumeID != "" {
+		if !confirmed() {
+			return ErrBuilderIdentity
+		}
+		client.DeleteVolume(fly.WithoutHTTPRetries(ctx), name, volumeID)
+	}
+	if !confirmed() {
+		return ErrBuilderIdentity
+	}
+	if err := flapsutil.DeleteApp(ctx, name); err != nil {
+		return err
+	}
+	_ = appsecrets.DeleteMinvers(ctx, name)
+
+	return nil
+}
+
 func createFlyManagedBuilder(ctx context.Context, orgSlug string, region string) (app *flaps.App, mach *fly.Machine, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "create_builder")
 	defer span.End()
 
 	uiexClient := uiexutil.ClientFromContext(ctx)
 
-	response, error := uiexClient.CreateFlyManagedBuilder(ctx, orgSlug, region)
-	if error != nil {
+	response, retErr := uiexClient.CreateFlyManagedBuilder(ctx, orgSlug, region)
+	if retErr != nil {
 		tracing.RecordError(ctx, span, retErr, "error creating managed builder")
 
 		return nil, nil, retErr

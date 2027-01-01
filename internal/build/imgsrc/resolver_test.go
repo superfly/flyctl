@@ -287,7 +287,7 @@ func TestUsedWireguardAfterFailedOrgBuilder(t *testing.T) {
 				},
 			})
 			ios, _, _, _ := iostreams.Test()
-			resolver := NewResolver(DockerDaemonTypeRemote, nil, "my-app", ios, tc.wireguard, false, WithProvisioner(&Provisioner{}))
+			resolver := NewResolver(DockerDaemonTypeRemote, nil, "my-app", ios, tc.wireguard, nil, WithProvisioner(&Provisioner{}))
 
 			_, err := resolver.StartHeartbeat(ctx)
 

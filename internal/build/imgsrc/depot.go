@@ -295,9 +295,9 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 }
 
 func (w *depotWorker) directUnknownAuthority(err error) bool {
-	// A later probe could mask an earlier failure. Exclude configured HTTPS
-	// proxies even when NO_PROXY bypassed the proxy for this worker.
-	if w.attempts != 1 || w.client == nil || w.machine.Cert == "" ||
+	// Every earlier attempt must have reached ListWorkers and failed with
+	// the exact startup EOF. Exclude configured proxies even after NO_PROXY.
+	if w.attempts != w.startupEOFs+1 || w.client == nil || w.machine.Cert == "" ||
 		w.proxy != nil || os.Getenv("HTTPS_PROXY") != "" || os.Getenv("https_proxy") != "" {
 		return false
 	}

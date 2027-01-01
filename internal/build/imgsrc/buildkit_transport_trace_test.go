@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -178,7 +179,7 @@ func TestDepotReadinessProbeTrace(t *testing.T) {
 					_ = c.Close()
 				}
 			}()
-			_, _, err := connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
+			_, _, err := new(depotWorker).connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
 				if c != nil {
 					return c, nil
 				}
@@ -244,4 +245,94 @@ func TestBuildkitTLSHandshakeEOFTrace(t *testing.T) {
 	require.Len(t, spans, 1)
 	require.Equal(t, "moby.buildkit.v1.Control/ListWorkers", spans[0].Name())
 	require.Equal(t, otelcodes.Error, spans[0].Status().Code)
+}
+
+// buildkitSessionServer keeps a Session open until the client closes it, unless
+// it has an error to return.
+type buildkitSessionServer struct {
+	buildkitSolveServer
+	err error
+}
+
+func (s buildkitSessionServer) Session(stream control.Control_SessionServer) error {
+	if s.err != nil {
+		return s.err
+	}
+	for {
+		if _, err := stream.Recv(); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	}
+}
+
+// Ensure a write after flyctl closes the Session stream doesn't mark the span as
+// failed, and that other errors still do.
+func TestBuildkitSessionCloseTrace(t *testing.T) {
+	closed := status.Error(codes.Internal, sentAfterClose)
+
+	for _, tc := range []struct {
+		name       string
+		server     buildkitSessionServer
+		call       func(context.Context, control.ControlClient) error
+		span       string
+		spanStatus otelcodes.Code
+	}{
+		{"write after close", buildkitSessionServer{}, func(ctx context.Context, c control.ControlClient) error {
+			stream, err := c.Session(ctx)
+			if err != nil {
+				return err
+			}
+			if err := stream.CloseSend(); err != nil {
+				return err
+			}
+
+			return stream.Send(&control.BytesMessage{})
+		}, "Session", otelcodes.Unset},
+		{"session error", buildkitSessionServer{err: status.Error(codes.Internal, "session failed")}, func(ctx context.Context, c control.ControlClient) error {
+			stream, err := c.Session(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = stream.Recv()
+
+			return err
+		}, "Session", otelcodes.Error},
+		{"same message from solve", buildkitSessionServer{buildkitSolveServer: buildkitSolveServer{solve: func() error { return closed }}}, func(ctx context.Context, c control.ControlClient) error {
+			_, err := c.Solve(ctx, &control.SolveRequest{})
+
+			return err
+		}, "Solve", otelcodes.Error},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			defer provider.Shutdown(context.Background())
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx, parent := provider.Tracer("test").Start(ctx, "build")
+			defer parent.End()
+			server := grpc.NewServer()
+			listener := bufconn.Listen(1024 * 1024)
+			control.RegisterControlServer(server, tc.server)
+			go func() { _ = server.Serve(listener) }()
+			defer server.Stop()
+			c, err := client.New(buildkitTracingContext(ctx), "tcp://builder.test:1234", client.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+			require.NoError(t, err)
+			defer c.Close()
+
+			require.Equal(t, codes.Internal, status.Code(tc.call(ctx, c.ControlClient())))
+
+			spans := recorder.Ended()
+			require.Len(t, spans, 1)
+			require.Equal(t, "moby.buildkit.v1.Control/"+tc.span, spans[0].Name())
+			require.Equal(t, tc.spanStatus, spans[0].Status().Code)
+			attrs := map[string]string{}
+			for _, a := range spans[0].Attributes() {
+				attrs[string(a.Key)] = a.Value.Emit()
+			}
+			require.Equal(t, "INTERNAL", attrs["rpc.response.status_code"])
+		})
+	}
 }

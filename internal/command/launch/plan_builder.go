@@ -466,9 +466,10 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 	// A tentative directory name can still redirect the user to deploy.
 	// Let deploy provision the builder on demand for those launches.
 	tentative := optionalCache != nil && optionalCache.tentativeAppName
-	if !tentative && !flag.GetBool(ctx, "no-deploy") {
+	// Explicit replacement belongs to the deploy, once it selects a builder.
+	if !tentative && !flag.GetBool(ctx, "no-deploy") && !flag.GetRecreateBuilder(ctx) {
 		// TODO: determine if eager remote builder is still required here
-		go imgsrc.EagerlyEnsureRemoteBuilder(ctx, org, flag.GetRecreateBuilder(ctx))
+		go imgsrc.EagerlyEnsureRemoteBuilder(ctx, org)
 	}
 
 	var (

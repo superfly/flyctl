@@ -20,6 +20,9 @@ func TestCanRetryBuild(t *testing.T) {
 	// The builder couldn't be reached over WireGuard: HTTPS might work.
 	assert.True(t, canRetryBuild(ctx, errors.New("failed building options: tunnel unavailable")))
 
+	// An unconfirmed create may have allocated a builder already.
+	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(imgsrc.ErrBuilderIdentity, "starting heartbeat")))
+
 	// The builder ran the build and a RUN step failed: HTTPS would fail the same way.
 	runFailed := pkgerrors.Wrap(&gatewaypb.ExitError{ExitCode: 1}, `process "/bin/sh -c npm run build" did not complete successfully`)
 	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(runFailed, "error building")))
