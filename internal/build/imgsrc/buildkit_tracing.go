@@ -39,7 +39,11 @@ func (t buildkitTracer) Start(ctx context.Context, name string, opts ...trace.Sp
 	}
 	switch name {
 	case "moby.buildkit.v1.Control/Solve", "moby.buildkit.v1.Control/ListWorkers", "moby.buildkit.v1.Control/Status", "moby.buildkit.v1.Control/Session":
-		span = buildkitTransportSpan{Span: span, readinessProbe: isReadinessProbe(ctx)}
+		span = buildkitTransportSpan{
+			Span:           span,
+			readinessProbe: isReadinessProbe(ctx),
+			session:        name == "moby.buildkit.v1.Control/Session",
+		}
 		ctx = trace.ContextWithSpan(ctx, span)
 	}
 	if name == "moby.buildkit.v1.Control/Solve" {
