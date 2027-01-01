@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"sync"
@@ -148,19 +149,20 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		header.Set("traceparent", tr.parent)
 		tr.Upgrade.Start = time.Now()
 	}
-	ws, response, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
-		HTTPClient: &http.Client{
-			Transport: &http.Transport{
-				Proxy: http.ProxyFromEnvironment,
-				// Legacy gateways serve a self-signed cert; the tunnel traffic is
-				// WG-encrypted anyway. Token gateways have a real cert for their
-				// hostname and we hand them a macaroon, so verify those.
-				TLSClientConfig: &tls.Config{ // skipcq: GO-S1020
-					InsecureSkipVerify: !verifyTLS, // skipcq: GSC-G402
-					ServerName:         serverName,
-				},
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			// Legacy gateways serve a self-signed cert; the tunnel traffic is
+			// WG-encrypted anyway. Token gateways have a real cert for their
+			// hostname and we hand them a macaroon, so verify those.
+			TLSClientConfig: &tls.Config{ // skipcq: GO-S1020
+				InsecureSkipVerify: !verifyTLS, // skipcq: GSC-G402
+				ServerName:         serverName,
 			},
 		},
+	}
+	ws, response, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
+		HTTPClient:   client,
 		HTTPHeader:   header,
 		Subprotocols: subprotocols,
 	})
@@ -168,6 +170,9 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		tr.Upgrade.Finish(err)
 	}
 	if err != nil {
+		// net/http can continue dialing after a canceled request. This
+		// transport serves one upgrade, so no later request can use that dial.
+		client.CloseIdleConnections()
 		if response != nil {
 			err = &handshakeError{cause: err, status: response.StatusCode}
 		}
@@ -320,7 +325,91 @@ func (wswg *WsWgProxy) Port() (int, error) {
 }
 
 func (wswg *WsWgProxy) Connect(dialCtx, lifetimeCtx context.Context, endpoint string) error {
-	return wswg.connect(dialCtx, lifetimeCtx, endpoint, "")
+	if wswg.auth != nil {
+		return wswg.connect(dialCtx, lifetimeCtx, endpoint, "")
+	}
+
+	return connectLegacyGateway(dialCtx, endpoint, func(ctx context.Context) error {
+		return wswg.connect(ctx, lifetimeCtx, endpoint, "")
+	})
+}
+
+// Let the HTTP dialer resolve the gateway so it can use a proxy or try
+// multiple addresses. Only initial legacy setup comes here. Reconnects
+// already have their own retry loop.
+func connectLegacyGateway(ctx context.Context, endpoint string, connect func(context.Context) error) error {
+	// net/http can finish a dial after a canceled request has returned.
+	// Take a snapshot for the agent instead of updating its reply from a hook.
+	var mu sync.Mutex
+	var lookup TracePhase
+	var lookupErr error
+	var connected bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		DNSStart: func(info httptrace.DNSStartInfo) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !connected && info.Host == endpoint && lookup.Start.IsZero() {
+				lookup.Start = time.Now()
+			}
+		},
+		DNSDone: func(info httptrace.DNSDoneInfo) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !connected && !lookup.Start.IsZero() {
+				lookup.Finish(info.Err)
+				lookupErr = info.Err
+			}
+		},
+		GotConn: func(httptrace.GotConnInfo) {
+			mu.Lock()
+			connected = true
+			mu.Unlock()
+		},
+	})
+	if tr := TunnelTraceFromContext(ctx); tr != nil {
+		defer func() {
+			mu.Lock()
+			defer mu.Unlock()
+			tr.EndpointLookup = lookup
+			if lookupErr != nil {
+				tr.EndpointFailure = endpointLookupFailure(lookupErr, true)
+			}
+		}()
+	}
+
+	err := connect(ctx)
+	// Require the exact lookup failure from a direct dial, before any
+	// connection. A proxy failure or a redirect must not replay the upgrade.
+	op, ok := errors.AsType[*net.OpError](err)
+	if !ok || op.Op != "dial" {
+		return err
+	}
+	mu.Lock()
+	cause, gotConn := lookupErr, connected
+	mu.Unlock()
+	dns, ok := errors.AsType[*net.DNSError](cause)
+	if gotConn || !ok || dns.IsNotFound || !dns.Temporary() || !errors.Is(err, dns) {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// A resolver may cache SERVFAIL for a second.
+	const delay = 1100 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return connect(ctx)
 }
 
 // directDialTimeout bounds a reconnect to the gateway's direct IP, so a
