@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"github.com/launchdarkly/go-sdk-common/v3/ldcontext"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // serveFlags points evalURL at a server returning the given status and flags,
@@ -202,6 +205,65 @@ func TestNewClientPolling(t *testing.T) {
 				time.Sleep(time.Minute)
 				if got := fetches.Load(); got != tc.startup+1 {
 					t.Errorf("fetches after cancellation = %d, want %d", got, tc.startup+1)
+				}
+			})
+		})
+	}
+}
+
+// Ensure fetches are traced until one works, and the polls after it are not.
+func TestMonitorTracing(t *testing.T) {
+	cases := map[string]struct {
+		fails func(fetch int32) bool
+		want  int // update_feature_flags spans
+	}{
+		"every fetch works":          {fails: func(int32) bool { return false }, want: 1},
+		"first fetch fails":          {fails: func(n int32) bool { return n == 1 }, want: 2},
+		"first two fetches fail":     {fails: func(n int32) bool { return n <= 2 }, want: 3},
+		"only the first fetch works": {fails: func(n int32) bool { return n > 1 }, want: 1},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			prevProvider := otel.GetTracerProvider()
+			otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+			t.Cleanup(func() { otel.SetTracerProvider(prevProvider) })
+
+			synctest.Test(t, func(t *testing.T) {
+				var fetches atomic.Int32
+
+				prev := http.DefaultClient.Transport
+				http.DefaultClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+					if tc.fails(fetches.Add(1)) {
+						return nil, errors.New("connection refused")
+					}
+
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})
+				t.Cleanup(func() { http.DefaultClient.Transport = prev })
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				if _, err := NewClient(ctx, UserInfo{OrganizationID: "17"}); err != nil {
+					t.Fatal(err)
+				}
+
+				time.Sleep(5 * time.Minute)
+				synctest.Wait()
+				if got := fetches.Load(); got < 10 {
+					t.Errorf("fetches in 5 minutes = %d, want at least 10", got)
+				}
+
+				var spans int
+				for _, span := range recorder.Ended() {
+					if span.Name() == "update_feature_flags" {
+						spans++
+					}
+				}
+				if spans != tc.want {
+					t.Errorf("update_feature_flags spans = %d, want %d", spans, tc.want)
 				}
 			})
 		})
