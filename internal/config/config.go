@@ -27,6 +27,7 @@ const (
 	apiBaseURLEnvKey              = "FLY_API_BASE_URL"
 	flapsBaseURLEnvKey            = "FLY_FLAPS_BASE_URL"
 	metricsBaseURLEnvKey          = "FLY_METRICS_BASE_URL"
+	pagesBaseURLEnvKey            = "FLY_PAGES_BASE_URL"
 	syntheticsBaseURLEnvKey       = "FLY_SYNTHETICS_BASE_URL"
 	AccessTokenEnvKey             = "FLY_ACCESS_TOKEN"
 	InternalAccessTokenFileEnvKey = "FLYCTL_INTERNAL_ACCESS_TOKEN_FILE"
@@ -58,6 +59,7 @@ const (
 	defaultFlapsBaseURL      = "https://api.machines.dev"
 	defaultRegistryHost      = "registry.fly.io"
 	defaultMetricsBaseURL    = "https://flyctl-metrics.fly.dev"
+	defaultPagesBaseURL      = "https://flypages-api.fly.dev"
 	defaultSyntheticsBaseURL = "https://flynthetics.fly.dev"
 )
 
@@ -80,6 +82,9 @@ type Config struct {
 
 	// MetricsBaseURL denotes the base URL of the metrics API.
 	MetricsBaseURL string
+
+	// PagesBaseURL denotes the base URL of the Fly Pages API.
+	PagesBaseURL string
 
 	// SyntheticsBaseURL denotes the base URL of the synthetics API.
 	SyntheticsBaseURL string
@@ -134,6 +139,7 @@ func Load(ctx context.Context, path string) (*Config, error) {
 		FlapsBaseURL:      defaultFlapsBaseURL,
 		RegistryHost:      defaultRegistryHost,
 		MetricsBaseURL:    defaultMetricsBaseURL,
+		PagesBaseURL:      defaultPagesBaseURL,
 		SyntheticsBaseURL: defaultSyntheticsBaseURL,
 		Tokens:            new(tokens.Tokens),
 	}
@@ -260,6 +266,7 @@ func (cfg *Config) applyEnv() {
 	cfg.APIBaseURL = env.FirstOrDefault(cfg.APIBaseURL, apiBaseURLEnvKey)
 	cfg.FlapsBaseURL = env.FirstOrDefault(cfg.FlapsBaseURL, flapsBaseURLEnvKey)
 	cfg.MetricsBaseURL = env.FirstOrDefault(cfg.MetricsBaseURL, metricsBaseURLEnvKey)
+	cfg.PagesBaseURL = env.FirstOrDefault(cfg.PagesBaseURL, pagesBaseURLEnvKey)
 	cfg.MetricsToken = env.FirstOrDefault(cfg.MetricsToken, MetricsTokenEnvKey, AccessTokenEnvKey, APITokenEnvKey)
 	if env.FirstOrDefault("", SendMetricsEnvKey) != "" {
 		cfg.SendMetrics = env.IsTruthy(SendMetricsEnvKey)

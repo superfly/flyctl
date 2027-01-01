@@ -49,6 +49,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/mpg"
 	"github.com/superfly/flyctl/internal/command/open"
 	"github.com/superfly/flyctl/internal/command/orgs"
+	"github.com/superfly/flyctl/internal/command/pages"
 	"github.com/superfly/flyctl/internal/command/ping"
 	"github.com/superfly/flyctl/internal/command/platform"
 	"github.com/superfly/flyctl/internal/command/postgres"
@@ -155,6 +156,7 @@ or Cursor runs flyctl; set ` + "`FLY_NO_PROMPT=0`" + ` to keep them on.`
 		group(setup.New(), "more_help"),
 		group(skills.New(), "more_help"),
 		group(mpg.New(), "dbs_and_extensions"),
+		group(pages.New(), "deploy"),
 		group(sprites.New(), "deploy"),
 		group(ips.New(), "configuring"),
 		group(secrets.New(), "configuring"),
