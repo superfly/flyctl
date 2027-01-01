@@ -437,6 +437,8 @@ func TestDeployRecoveryAfterAutostop(t *testing.T) {
 		wantUpdates                    []string
 	}{
 		{"canary refresh", "canary", "", "", []string{first, second}},
+		{"legacy canary refresh", "canary", "", "", []string{first, second}},
+		{"legacy retry after supersession", "rolling", "before retry", "superseded: expected version " + accepted + ", found other", []string{first}},
 		{"rolling retry", "rolling", "", "", []string{first, first}},
 		{"canary changed before list", "canary", "before list", "superseded", []string{first}},
 		{"canary changed after list", "canary", "before grant", "lease or version changed", []string{first}},
@@ -452,6 +454,7 @@ func TestDeployRecoveryAfterAutostop(t *testing.T) {
 			if tc.strategy == "canary" {
 				ids = append(ids, second)
 			}
+			legacy := strings.HasPrefix(tc.name, "legacy ")
 			// A healthy canary can reuse its checks after the second list.
 			healthyCanary := tc.strategy == "canary" && tc.fault != "before list"
 			waitClient, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{
@@ -496,6 +499,9 @@ func TestDeployRecoveryAfterAutostop(t *testing.T) {
 					for _, id := range ids {
 						m := *live[id]
 						if lists > 1 {
+							if legacy {
+								m.InstanceID, m.Version = m.Version, ""
+							}
 							m.State = "stopped"
 						}
 						result = append(result, &m)
@@ -550,6 +556,11 @@ func TestDeployRecoveryAfterAutostop(t *testing.T) {
 						m.Checks = []*fly.MachineCheckStatus{{Name: "alive", Status: fly.Passing}}
 					}
 					live[m.ID] = m
+					if legacy {
+						response := *m
+						response.InstanceID, response.Version = m.Version, ""
+						return &response, nil
+					}
 
 					return m, nil
 				},

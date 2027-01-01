@@ -15,6 +15,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -98,13 +99,48 @@ func TestDeployImageUnpack(t *testing.T) {
 	}
 }
 
-// A retryable error in a different process group can arrive before the failed launch.
+// Hold the confirmed failure until the sibling's retryable error has
+// canceled the group. The inner errgroup will return the sibling's error.
+type unpackFailureLogger struct {
+	statuslogger.StatusLogger
+	statuslogger.StatusLine
+	onFailure func()
+}
+
+func (l *unpackFailureLogger) Line(i int) statuslogger.StatusLine {
+	if i == 0 {
+		return l
+	}
+	return l.StatusLogger.Line(i)
+}
+
+func (l *unpackFailureLogger) LogStatus(status statuslogger.Status, msg string) {
+	if status == statuslogger.StatusFailure && strings.Contains(msg, "8GiB uncompressed") {
+		l.onFailure()
+	}
+	l.StatusLine.LogStatus(status, msg)
+}
+
 func TestDeployUnpackStopsRecovery(t *testing.T) {
-	ctx := withQuietIOStreams(t.Context())
+	for _, mode := range []string{"separate groups", "same group", "warm and cold", "legacy update"} {
+		t.Run(mode, func(t *testing.T) { testDeployUnpackStopsRecovery(t, mode) })
+	}
+}
+
+func testDeployUnpackStopsRecovery(t *testing.T, mode string) {
+	ctx, cancel := context.WithTimeout(withQuietIOStreams(t.Context()), 5*time.Second)
+	defer cancel()
+	sameGroup := mode == "same group" || mode == "warm and cold"
+	ready := make(chan struct{})
+	var unpackCtx context.Context
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
 	var updates, releases, history atomic.Int32
 	wire, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{
 		Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			assert.Equal(t, "new", req.URL.Query().Get("version"))
+			if strings.HasSuffix(req.URL.Path, "/wait") {
+				return machineResponse(req, ""), nil
+			}
 			history.Add(1)
 
 			return machineResponse(req, failedUnpack), nil
@@ -120,6 +156,19 @@ func TestDeployUnpackStopsRecovery(t *testing.T) {
 		})
 		plan.Machines = append(plan.Machines, &fly.Machine{ID: id, State: "started", Config: &fly.MachineConfig{Image: "example:v2"}})
 	}
+	logger := statuslogger.Create(ctx, 2, true)
+	defer logger.Destroy(false)
+	if sameGroup {
+		old.Machines[1].Config.Metadata["fly_process_group"] = "unpack"
+		if mode == "warm and cold" {
+			old.Machines[1].State, plan.Machines[1].State = "stopped", "stopped"
+		}
+		logger = &unpackFailureLogger{StatusLogger: logger, StatusLine: logger.Line(0), onFailure: func() {
+			close(ready)
+			<-unpackCtx.Done()
+			assert.ErrorContains(t, context.Cause(unpackCtx), "temporary failure")
+		}}
+	}
 	client := &mock.FlapsClient{
 		AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
 			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id}}, nil
@@ -129,28 +178,42 @@ func TestDeployUnpackStopsRecovery(t *testing.T) {
 
 			return nil
 		},
-		UpdateFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
+		UpdateFunc: func(callCtx context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
 			updates.Add(1)
 			if in.ID == "worker" {
+				if sameGroup {
+					select {
+					case <-ready:
+					case <-callCtx.Done():
+						return nil, callCtx.Err()
+					}
+				}
+
 				return nil, errors.New("temporary failure")
 			}
 
-			return &fly.Machine{ID: in.ID, Version: "new", InstanceID: "new", Config: in.Config, ImageRef: fly.MachineImageRef{Digest: unpackDigest}}, nil
+			unpackCtx = callCtx
+			accepted := &fly.Machine{ID: in.ID, Version: "new", InstanceID: "new", Config: in.Config, ImageRef: fly.MachineImageRef{Digest: unpackDigest}}
+			if mode == "legacy update" {
+				accepted.Version = ""
+			}
+
+			return accepted, nil
 		},
-		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
-			return &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("machine reached terminal state failed")}
-		},
+		WaitFunc:              wire.Wait,
 		GetFunc:               func(context.Context, string, string) (*fly.Machine, error) { return old.Machines[0], nil },
 		GetMachineVersionFunc: wire.GetMachineVersion,
-		ListFunc:              func(context.Context, string, string) ([]*fly.Machine, error) { return old.Machines, nil },
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			return nil, errors.New("unexpected recovery")
+		},
 	}
 	md := &machineDeployment{
 		app: &flaps.App{Name: "app"}, appConfig: &appconfig.Config{AppName: "app", Processes: map[string]string{"unpack": "web", "worker": "work"}},
-		io: iostreams.FromContext(ctx), flapsClient: client, maxUnavailable: 1, deployRetries: 1,
+		io: iostreams.FromContext(ctx), flapsClient: client, maxUnavailable: 2, deployRetries: 1,
 		leaseTimeout: time.Minute, leaseDelayBetween: time.Hour, waitTimeout: 5 * time.Second,
 		deployRetryBackoff: func(int) time.Duration { return 0 },
 	}
-	err = md.updateMachinesWRecovery(ctx, old, old, plan, nil, updateMachineSettings{pushForward: true})
+	err = md.updateMachinesWRecovery(ctx, old, old, plan, logger, updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true})
 	require.ErrorContains(t, err, "8GiB uncompressed")
 	require.EqualValues(t, 2, updates.Load())
 	require.EqualValues(t, 1, history.Load())
