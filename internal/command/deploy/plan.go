@@ -92,7 +92,18 @@ func (md *machineDeployment) appState(ctx context.Context, existingAppState *App
 		md.updateProgress.CompareAndDelete(machine.ID, leaseNotFound)
 	}
 	if existingAppState != nil {
-		for _, machine := range machines {
+		for i, machine := range machines {
+			// A refreshed canary must still verify its accepted version
+			// under the new lease even when the list only has instance_id.
+			if machine.Version == "" && machine.InstanceID != "" {
+				progress, _ := md.updateProgress.Load(machine.ID)
+				if applied, ok := progress.(appliedUpdate); ok && applied.version == machine.InstanceID {
+					current := *machine
+					current.Version = machine.InstanceID
+					machine = &current
+					machines[i] = machine
+				}
+			}
 			if existingMachine, ok := lo.Find(existingAppState.Machines, func(m *fly.Machine) bool {
 				return m.ID == machine.ID
 			}); ok {
@@ -447,7 +458,12 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			// Only guard reuse. An update that rolled back to its old config
 			// still needs to be retried.
 			if hasDeployUpdate(current.Config, pair.newMachine.Config) || compareConfigs(ctx, current.Config, pair.newMachine.Config) {
-				return &unrecoverableError{err: fmt.Errorf("Machine %s update was superseded: expected version %s, found %s", current.ID, expected, current.Version)}
+				found := current.Version
+				if found == "" {
+					found = current.InstanceID
+				}
+
+				return &unrecoverableError{err: fmt.Errorf("Machine %s update was superseded: expected version %s, found %s", current.ID, expected, found)}
 			}
 		}
 		if settings.verifyLeases {
@@ -467,6 +483,12 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			tracing.RecordErrorEvent(ctx, span, updateErr)
 
 			return updateErr
+		}
+
+		// A retryable sibling can finish first while the deploy is canceled
+		// during another Machine's diagnostic read.
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 
 		// if we fail to update the machines, we should push the state forward if possible
@@ -542,13 +564,23 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	return nil
 }
 
-func (md *machineDeployment) updateMachineGroups(ctx context.Context, machPairByProcessGroup map[string][]machinePairing, machineLogger *MachineLogger) error {
+func (md *machineDeployment) updateMachineGroups(deployCtx context.Context, machPairByProcessGroup map[string][]machinePairing, machineLogger *MachineLogger) error {
 	pgroup := errgroup.Group{}
 	pgroup.SetLimit(rollingStrategyMaxConcurrentGroups)
+	var firstUnpack sync.Once
+	var unpackErr error
+	// Both nested errgroups return only the first error. Keep a confirmed
+	// unpack failure even when a retryable sibling returns first.
+	recordUnpack := func(err error) {
+		var unpack *imageUnpackError
+		if errors.As(err, &unpack) {
+			firstUnpack.Do(func() { unpackErr = err })
+		}
+	}
 
 	for _, machineTuples := range machPairByProcessGroup {
 		pgroup.Go(func() error {
-			eg, ctx := errgroup.WithContext(ctx)
+			eg, ctx := errgroup.WithContext(deployCtx)
 			isWarm := func(e machinePairing, _ int) bool {
 				return e.plannedState == "started" || e.plannedState == "replacing" ||
 					e.oldMachine != nil && (e.oldMachine.State == "started" || e.oldMachine.State == "replacing") ||
@@ -562,14 +594,14 @@ func (md *machineDeployment) updateMachineGroups(ctx context.Context, machPairBy
 					return nil
 				}
 
-				return md.updateProcessGroup(ctx, coldMachines, machineLogger, min(len(coldMachines), STOPPED_MACHINES_POOL_SIZE))
+				return md.updateProcessGroup(ctx, deployCtx, coldMachines, machineLogger, min(len(coldMachines), STOPPED_MACHINES_POOL_SIZE), recordUnpack)
 			})
 			eg.Go(func() error {
 				if len(warmMachines) == 0 {
 					return nil
 				}
 
-				return md.updateProcessGroup(ctx, warmMachines, machineLogger, md.getPoolSize(len(warmMachines)))
+				return md.updateProcessGroup(ctx, deployCtx, warmMachines, machineLogger, md.getPoolSize(len(warmMachines)), recordUnpack)
 			})
 
 			err := eg.Wait()
@@ -584,7 +616,13 @@ func (md *machineDeployment) updateMachineGroups(ctx context.Context, machPairBy
 		})
 	}
 
-	return pgroup.Wait()
+	err := pgroup.Wait()
+	var terminal *unrecoverableError
+	if unpackErr != nil && deployCtx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.As(err, &terminal) {
+		return unpackErr
+	}
+
+	return err
 }
 
 func isMissingLeaseTarget(err error) bool {
@@ -605,7 +643,7 @@ func (e *missingLeaseTargetError) Unwrap() error {
 	return e.err
 }
 
-func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTuples []machinePairing, machineLogger *MachineLogger, poolSize int) error {
+func (md *machineDeployment) updateProcessGroup(ctx, deployCtx context.Context, machineTuples []machinePairing, machineLogger *MachineLogger, poolSize int, recordUnpack func(error)) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "update_process_group")
 	defer span.End()
 
@@ -669,12 +707,15 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 			}
 			machineCheckResult := checkResult.(*healthcheckResult)
 
-			err := md.updateMachineWChecks(gCtx, oldMachine, newMachine, skipLaunch, launchBasisState, sl, md.io, machineCheckResult, machPair.plannedID)
+			err := md.updateMachineWChecks(gCtx, deployCtx, oldMachine, newMachine, skipLaunch, launchBasisState, sl, md.io, machineCheckResult, machPair.plannedID)
 			if err != nil {
 				sl.LogStatus(statuslogger.StatusFailure, err.Error())
 				tracing.RecordErrorEvent(gCtx, span, err)
 
-				return fmt.Errorf("failed to update machine %s: %w", machineID, err)
+				err = fmt.Errorf("failed to update machine %s: %w", machineID, err)
+				recordUnpack(err)
+
+				return err
 			}
 
 			return nil
@@ -1035,7 +1076,7 @@ func isEmptyOrNilSlice(v interface{}) bool {
 	return rv.Kind() == reflect.Slice && rv.Len() == 0
 }
 
-func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachine, newMachine *fly.Machine, skipLaunch bool, launchBasisState string, sl statuslogger.StatusLine, io *iostreams.IOStreams, healthcheckResult *healthcheckResult, plannedID string) error {
+func (md *machineDeployment) updateMachineWChecks(ctx, deployCtx context.Context, oldMachine, newMachine *fly.Machine, skipLaunch bool, launchBasisState string, sl statuslogger.StatusLine, io *iostreams.IOStreams, healthcheckResult *healthcheckResult, plannedID string) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "update_machine_w_checks", trace.WithAttributes(
 		attribute.Bool("smoke_checks", healthcheckResult.smokeChecksPassed),
 		attribute.Bool("machine_checks", healthcheckResult.machineChecksPassed),
@@ -1076,7 +1117,7 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 	}
 
 	md.updateProgress.Store(plannedID, appliedUpdate{version: machine.Version})
-	checkErr := md.checkUpdatedMachine(ctx, oldMachine, machine, skipLaunch, launchBasisState, sl, io, healthcheckResult)
+	checkErr := md.checkUpdatedMachine(ctx, deployCtx, oldMachine, machine, skipLaunch, launchBasisState, sl, io, healthcheckResult)
 	if lease != nil {
 		// A fallback create owns this lease only for its readiness checks.
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mach.LeaseRequestTimeout)
@@ -1089,7 +1130,7 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 	return checkErr
 }
 
-func (md *machineDeployment) checkUpdatedMachine(ctx context.Context, oldMachine, machine *fly.Machine, skipLaunch bool, launchBasisState string, sl statuslogger.StatusLine, io *iostreams.IOStreams, healthcheckResult *healthcheckResult) (err error) {
+func (md *machineDeployment) checkUpdatedMachine(ctx, deployCtx context.Context, oldMachine, machine *fly.Machine, skipLaunch bool, launchBasisState string, sl statuslogger.StatusLine, io *iostreams.IOStreams, healthcheckResult *healthcheckResult) (err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "deployment_readiness", trace.WithAttributes(
 		attribute.String("machine.ID", machine.ID),
 		attribute.Bool("deployment.skip_health_checks", md.skipHealthChecks),
@@ -1115,7 +1156,7 @@ func (md *machineDeployment) checkUpdatedMachine(ctx context.Context, oldMachine
 	checkReadiness := !healthcheckResult.machineChecksPassed || !healthcheckResult.smokeChecksPassed
 	if inPlaceUpdate && (skipLaunch || !checkReadiness) {
 		waitErr := lm.WaitForState(readinessCtx, "settled", waitTimeout, mach.WithVersion(machine.Version))
-		if _, err := mach.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, oldMachine, machine, waitErr); err != nil {
+		if err := md.verifyDeployUpdate(readinessCtx, deployCtx, oldMachine, machine, waitErr); err != nil {
 			return err
 		}
 	} else if checkReadiness {
@@ -1126,7 +1167,7 @@ func (md *machineDeployment) checkUpdatedMachine(ctx context.Context, oldMachine
 		}
 		state, err := waitForMachineState(readinessCtx, lm, []string{"stopped", "started", "suspended"}, waitTimeout, sl, waitOpts...)
 		if inPlaceUpdate {
-			_, err = mach.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, oldMachine, machine, err)
+			err = md.verifyDeployUpdate(readinessCtx, deployCtx, oldMachine, machine, err)
 		}
 		if err != nil {
 			tracing.RecordErrorEvent(ctx, span, err)
@@ -1456,7 +1497,16 @@ func (md *machineDeployment) updateMachineConfig(ctx context.Context, oldMachine
 		return nil, err
 	}
 
-	return entry.leasableMachine.Machine(), nil
+	updated := entry.leasableMachine.Machine()
+	// Older update responses only include instance_id. Pin the accepted
+	// version before recording progress, waiting or reading its history.
+	if updated != nil && updated.ID == oldMachine.ID && updated.Version == "" && updated.InstanceID != "" {
+		accepted := *updated
+		accepted.Version = updated.InstanceID
+		return &accepted, nil
+	}
+
+	return updated, nil
 }
 
 func (md *machineDeployment) createMachine(ctx context.Context, machConfig *fly.MachineConfig, region string, skipLaunch bool) (*fly.Machine, error) {

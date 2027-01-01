@@ -42,6 +42,37 @@ func TestUpdateSettledReadback(t *testing.T) {
 	}
 }
 
+func TestFailedCandidateVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, previousVersion, previousInstance, currentVersion, currentInstance string
+		confirmed                                                                bool
+	}{
+		{"legacy previous", "", "old", "old", "old", true},
+		{"legacy current", "old", "old", "", "old", true},
+		{"both legacy", "", "old", "", "old", true},
+		{"conflicting previous", "old", "other", "", "old", false},
+		{"conflicting current", "", "old", "old", "other", false},
+		{"missing current instance", "", "old", "old", "", false},
+		{"unknown version", "", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := &fly.Machine{ID: "m", Version: tc.previousVersion, InstanceID: tc.previousInstance}
+			target := &fly.Machine{ID: "m", Version: "new", InstanceID: "new"}
+			client := &mock.FlapsClient{
+				GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+					return &fly.Machine{ID: "m", Version: tc.currentVersion, InstanceID: tc.currentInstance, State: "started", HostStatus: fly.HostStatusOk}, nil
+				},
+			}
+			waitErr := &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("machine reached terminal state failed")}
+			_, err := VerifyUpdateApplied(t.Context(), client, "app", previous, target, waitErr)
+			var failed *FailedCandidateError
+			if err == nil || errors.As(err, &failed) != tc.confirmed {
+				t.Fatalf("got %T (%v), want confirmed failure = %v", err, err, tc.confirmed)
+			}
+		})
+	}
+}
+
 func TestUpdateUsesCallerDeadline(t *testing.T) {
 	for _, phase := range []string{"poll backoff", "replacing readback", "throttled confirmation"} {
 		t.Run(phase, func(t *testing.T) {
