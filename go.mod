@@ -53,7 +53,7 @@ require (
 	github.com/hashicorp/go-version v1.9.0
 	github.com/inancgumus/screen v0.0.0-20190314163918-06e984b86ed3
 	github.com/itchyny/json2yaml v0.1.5
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.0
 	github.com/jinzhu/copier v0.4.0
 	github.com/jpillora/backoff v1.1.0
 	github.com/kr/text v0.2.0

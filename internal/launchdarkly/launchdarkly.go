@@ -16,6 +16,8 @@ import (
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/tracing"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 const clientSideID string = "6557a71bbffb5f134b84b15c"
@@ -152,12 +154,21 @@ func NewServiceClient() (*Client, error) {
 
 // monitor polls for flag changes until ctx ends. fetched says the caller has
 // just fetched the flags, so the first poll can wait; if not, it runs at once.
+// Fetches are traced until one works. Tracing every poll after that would fill
+// the trace of a long command with copies of the same flags.
 func (ldClient *Client) monitor(ctx context.Context, fetched bool) {
 	logger := logger.MaybeFromContext(ctx)
+	traced := !fetched
 
 	for {
 		if !fetched {
-			err := ldClient.updateFeatureFlags(ctx)
+			var err error
+			if traced {
+				err = ldClient.updateFeatureFlags(ctx)
+				traced = err != nil
+			} else {
+				err = ldClient.fetchFeatureFlags(ctx, noop.Span{})
+			}
 			if err != nil && logger != nil {
 				logger.Debug("Failed to update feature flags from LaunchDarkly: ", err)
 			}
@@ -198,10 +209,16 @@ type FeatureFlag struct {
 	Variation   int  `json:"variation"`
 }
 
+// updateFeatureFlags fetches the flags and records them, or the error, in a
+// span of their own.
 func (ldClient *Client) updateFeatureFlags(ctx context.Context) error {
 	_, span := tracing.GetTracer().Start(ctx, "update_feature_flags")
 	defer span.End()
 
+	return ldClient.fetchFeatureFlags(ctx, span)
+}
+
+func (ldClient *Client) fetchFeatureFlags(ctx context.Context, span trace.Span) error {
 	ldContextJSON := ldClient.ldContext.JSONString()
 	ldContextB64 := base64.URLEncoding.EncodeToString([]byte(ldContextJSON))
 

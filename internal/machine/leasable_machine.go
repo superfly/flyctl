@@ -573,6 +573,7 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	first := true
 	for {
 		var machine *fly.Machine
+		// The window can close during a delay. A read after that can only fail.
 		err := waitCtx.Err()
 		if err == nil && first {
 			// One stalled status read must not consume the entire observation
@@ -1080,7 +1081,8 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 		started := time.Now()
 		refreshCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
 		// The loop already retries failures. Avoid a burst of HTTP retries while holding mu.
-		err := lm.RefreshLease(fly.WithoutHTTPRetries(refreshCtx), duration)
+		// A deploy does this every few seconds for each Machine, so trace only the failures.
+		err := lm.RefreshLease(tracing.WithFailuresOnly(fly.WithoutHTTPRetries(refreshCtx)), duration)
 		cancel()
 		switch {
 		case err == nil:
