@@ -179,7 +179,7 @@ type Resolver struct {
 	appName              string
 	apiClient            flyutil.Client
 	heartbeatFn          func(ctx context.Context, client *http.Client, req *http.Request) error
-	recreateBuilder      bool
+	replacement          *BuilderReplacement
 	connectOverWireguard bool
 	// provisioner is responsible for provisioning a builder machine remotely.
 	provisioner *Provisioner
@@ -308,7 +308,7 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 	if r.depotFallback.usingDocker() {
 		strategies = append(strategies, &dockerfileBuilder{})
 	} else if r.provisioner.UseBuildkit() {
-		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner, r.connectOverWireguard))
+		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner, r.connectOverWireguard, r.replacement))
 	} else if r.dockerFactory.mode.UseNixpacks() {
 		flapsClient := flapsutil.ClientFromContext(ctx)
 		app, err := flapsClient.GetApp(ctx, opts.AppName)
@@ -958,14 +958,17 @@ func WithDepotFallback(fallback *DepotFallback) func(resolver *Resolver) {
 
 func NewResolver(
 	daemonType DockerDaemonType, apiClient flyutil.Client, appName string, iostreams *iostreams.IOStreams,
-	connectOverWireguard, recreateBuilder bool,
+	connectOverWireguard bool, session *BuilderSession,
 	opts ...func(resolver *Resolver),
 ) *Resolver {
+	if session == nil {
+		session = new(BuilderSession)
+	}
 	resolver := &Resolver{
 		appName:              appName,
 		apiClient:            apiClient,
 		heartbeatFn:          heartbeat,
-		recreateBuilder:      recreateBuilder,
+		replacement:          session.replacement,
 		connectOverWireguard: connectOverWireguard,
 	}
 
@@ -973,7 +976,7 @@ func NewResolver(
 		opt(resolver)
 	}
 
-	resolver.dockerFactory = newDockerClientFactory(daemonType, apiClient, appName, iostreams, connectOverWireguard, recreateBuilder, resolver.depotFallback)
+	resolver.dockerFactory = newDockerClientFactory(daemonType, apiClient, appName, iostreams, connectOverWireguard, session, resolver.depotFallback)
 
 	return resolver
 }

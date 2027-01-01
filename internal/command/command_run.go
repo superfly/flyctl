@@ -69,7 +69,7 @@ func DetermineImage(ctx context.Context, appName string, imageOrPath string) (im
 	useManagedBuilder := ldClient.ManagedBuilderEnabled()
 	daemonType := imgsrc.NewDockerDaemonType(!flag.GetBool(ctx, "build-remote-only"), !flag.GetBool(ctx, "build-local-only"), env.IsCI(), flag.GetBool(ctx, "build-depot"), flag.GetBool(ctx, "build-nixpacks"), useManagedBuilder)
 	resolver := imgsrc.NewResolver(
-		daemonType, client, appName, io, flag.GetWireguard(ctx), false,
+		daemonType, client, appName, io, flag.GetWireguard(ctx), nil,
 		imgsrc.WithProvisioner(imgsrc.NewProvisionerUiexOrg(org)),
 	)
 

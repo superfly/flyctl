@@ -128,7 +128,7 @@ func TestEnsureTransitioningBuilder(t *testing.T) {
 				if tt.direct {
 					err = startOrRestartBuilderMachine(ctx, "builder", &fly.Machine{ID: "proof", State: "stopping"})
 				} else {
-					_, _, err = NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7}).EnsureBuilder(ctx, "iad", false)
+					_, _, err = NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7}).EnsureBuilder(ctx, "iad", nil)
 				}
 				if tt.replace {
 					if !errors.Is(err, ShouldReplaceBuilderMachine) {

@@ -62,7 +62,7 @@ func multipleDockerfile(ctx context.Context, appConfig *appconfig.Config) error 
 
 // determineImage picks the deployment strategy, builds the image and returns a
 // DeploymentImage struct
-func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Config, source composeSource, useWG, recreateBuilder bool, dockerfileMaterializer *imgsrc.DockerfileMaterializer, depotFallback *imgsrc.DepotFallback, depotProgress *imgsrc.DepotProgress) (img *imgsrc.DeploymentImage, usedWireguard bool, err error) {
+func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Config, source composeSource, useWG bool, builders *imgsrc.BuilderSession, dockerfileMaterializer *imgsrc.DockerfileMaterializer, depotFallback *imgsrc.DepotFallback, depotProgress *imgsrc.DepotProgress) (img *imgsrc.DeploymentImage, usedWireguard bool, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "determine_image")
 	defer span.End()
 
@@ -149,7 +149,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 	}
 	resolver := imgsrc.NewResolver(
 		daemonType, client, appConfig.AppName, io,
-		useWG, recreateBuilder,
+		useWG, builders,
 		imgsrc.WithProvisioner(provisioner),
 		imgsrc.WithDockerfileMaterializer(dockerfileMaterializer),
 		imgsrc.WithDepotFallback(depotFallback),
