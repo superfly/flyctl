@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/avast/retry-go/v4"
@@ -2030,6 +2031,13 @@ func (md *machineDeployment) doSmokeChecks(ctx context.Context, lm machine.Leasa
 }
 
 func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) error {
+	// UDP can lose a query or its reply. Give up on each one well before the
+	// retry loop below does, so it gets to ask again.
+	c := dns.Client{Timeout: 5 * time.Second}
+	return md.checkDNSWithExchange(ctx, resolver, c.ExchangeContext)
+}
+
+func (md *machineDeployment) checkDNSWithExchange(ctx context.Context, resolver string, exchange func(context.Context, *dns.Msg, string) (*dns.Msg, time.Duration, error)) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "check_dns")
 	defer span.End()
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Second*70, fmt.Errorf("checking deployment DNS: %w", context.DeadlineExceeded))
@@ -2056,9 +2064,6 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 		fmt.Fprintf(iostreams.ErrOut, "Checking DNS configuration for %s\n", md.colorize.Bold(appURL.Hostname()))
 
 		fqdn := dns.Fqdn(appURL.Hostname())
-		// UDP can lose a query or its reply. Give up on each one well before the
-		// retry loop below does, so it gets to ask again.
-		c := dns.Client{Timeout: 5 * time.Second}
 
 		b := backoff.NewExponentialBackOff()
 		b.InitialInterval = 1 * time.Second
@@ -2073,6 +2078,8 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 		// New records take a while to appear, so expect failed attempts. Trace
 		// only the last failure, and only if the check gives up on it.
 		attempts := 0
+		const maxDeniedWrites = 3
+		deniedWrites := 0
 		var lastFailure error
 		var lastFailureDescription string
 		_, err = backoff.Retry(ctx, func() (any, error) {
@@ -2104,7 +2111,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 				queryCtx, cancelProbe = context.WithTimeout(ctx, 2*time.Second)
 				defer cancelProbe()
 			}
-			answerv4, _, err := c.ExchangeContext(queryCtx, m, resolver)
+			answerv4, _, err := exchange(queryCtx, m, resolver)
 			if probe && err != nil && ctx.Err() == nil {
 				var networkError *net.OpError
 				if errors.As(err, &networkError) || errors.Is(err, context.DeadlineExceeded) {
@@ -2115,6 +2122,15 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 			probe = false
 			if err != nil {
 				lastFailure, lastFailureDescription = err, "failed to exchange v4"
+				// Waiting for propagation won't help if the OS won't send the
+				// query. Allow two retries and keep the full window if any of
+				// the first three attempts got a reply or a different error.
+				if attempts <= maxDeniedWrites && isDeniedDNSWrite(err) && ctx.Err() == nil {
+					deniedWrites++
+					if deniedWrites == maxDeniedWrites {
+						return nil, backoff.Permanent(err)
+					}
+				}
 
 				return nil, err
 			} else if answerv4.Rcode == dns.RcodeRefused {
@@ -2135,7 +2151,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 
 			m.SetQuestion(fqdn, dns.TypeAAAA)
 			span.SetAttributes(attribute.String("v6_question", m.String()))
-			answerv6, _, err := c.ExchangeContext(ctx, m, resolver)
+			answerv6, _, err := exchange(ctx, m, resolver)
 			if err != nil {
 				lastFailure, lastFailureDescription = err, "failed to exchange v6"
 
@@ -2164,7 +2180,11 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 			fmt.Fprintf(iostreams.ErrOut, "Skipping DNS verification because the public resolver %s.\n", skipReason)
 		} else if err != nil {
 			fmt.Fprintf(iostreams.ErrOut, "%s DNS verification failed: %v\n", md.colorize.Yellow("WARNING:"), err)
-			fmt.Fprintf(iostreams.ErrOut, "Your app is deployed but DNS may take a few minutes to propagate globally\n")
+			if deniedWrites == maxDeniedWrites {
+				fmt.Fprintln(iostreams.ErrOut, "Your app is deployed. flyctl could not send the DNS query.")
+			} else {
+				fmt.Fprintf(iostreams.ErrOut, "Your app is deployed but DNS may take a few minutes to propagate globally\n")
+			}
 		} else {
 			fmt.Fprintf(iostreams.ErrOut, "%s\n", md.colorize.Green("✓ DNS configuration verified"))
 		}
@@ -2173,6 +2193,11 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 	} else {
 		return nil
 	}
+}
+
+func isDeniedDNSWrite(err error) bool {
+	op, ok := errors.AsType[*net.OpError](err)
+	return ok && op.Op == "write" && op.Net == "udp" && errors.Is(op.Err, syscall.EPERM)
 }
 
 func (md *machineDeployment) staticsUseTigris(ctx context.Context) bool {
