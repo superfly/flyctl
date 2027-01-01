@@ -41,6 +41,9 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 		{"preface error then healthy", 2, true, false},
 		{"both silent", 2, false, false},
 		{"permission denied", 1, false, false},
+		{"dial deadline then healthy", 2, true, false},
+		{"dial refused", 1, false, true},
+		{"blocked dial then healthy", 2, true, false},
 		{"caller canceled", 1, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -63,6 +66,16 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 			var dials atomic.Int32
 			dial := client.WithContextDialer(func(dialCtx context.Context, addr string) (net.Conn, error) {
 				n := dials.Add(1)
+				if tc.name == "dial refused" {
+					return nil, errors.New("connection refused")
+				}
+				if tc.name == "dial deadline then healthy" && n == 1 {
+					return nil, context.DeadlineExceeded
+				}
+				if tc.name == "blocked dial then healthy" && n == 1 {
+					<-dialCtx.Done()
+					return nil, dialCtx.Err()
+				}
 				if tc.name == "caller canceled" {
 					cancel()
 					return nil, context.Canceled

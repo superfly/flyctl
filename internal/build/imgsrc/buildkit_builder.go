@@ -134,7 +134,7 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 
 	streams.StartProgressIndicator()
 
-	buildkitClient, err := r.connectClient(ctx, app, opts.AppName)
+	buildkitClient, err := r.connectClient(ctx, app, opts.AppName, buildkitConnectTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create buildkit client: %w", err)
 	}
@@ -162,7 +162,9 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 	return image, nil
 }
 
-func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, appName string) (*client.Client, error) {
+const buildkitConnectTimeout = 90 * time.Second
+
+func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, appName string, budget time.Duration) (*client.Client, error) {
 	recreateBuilder := flag.GetRecreateBuilder(ctx)
 	ensureBuilder := false
 	var err error
@@ -178,8 +180,10 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 		ensureBuilder = true
 	}
 	// Share one budget across agent startup, tunnel probing and Info,
-	// including any fallback. The build itself keeps its caller's context.
-	ctx, cancel := context.WithTimeoutCause(ctx, 90*time.Second, fmt.Errorf("connecting to BuildKit: %w", context.DeadlineExceeded))
+	// including a change of route. Provisioning and the build itself
+	// keep the caller's deadline.
+	caller := ctx
+	ctx, cancel := context.WithTimeoutCause(ctx, budget, fmt.Errorf("connecting to BuildKit: %w", context.DeadlineExceeded))
 	defer cancel()
 	ctx, span := tracing.GetTracer().Start(ctx, "buildkit.connect")
 	defer span.End()
@@ -221,11 +225,14 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 				return nil, fmt.Errorf("failed to get app: %w", err)
 			}
 
-			return r.connectClient(ctx, app, appName)
+			deadline, _ := ctx.Deadline()
+
+			return r.connectClient(caller, app, appName, time.Until(deadline))
 		} else if !ensureBuilder && r.provisioner.buildkitImage != "" { // Retry with ensureBuilder
 			r.addr = ""
 
-			return r.connectClient(ctx, nil, appName)
+			// A different builder gets its own connection budget after provisioning.
+			return r.connectClient(caller, nil, appName, buildkitConnectTimeout)
 		} else {
 			return nil, fmt.Errorf("failed to connect to buildkit: %w", err)
 		}
@@ -278,8 +285,10 @@ func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retr
 		if code == codes.Unauthenticated || code == codes.PermissionDenied {
 			return nil, false, err
 		}
+		// A gRPC dial can reach its own deadline before Info does.
+		dialTimeout := code == codes.Unavailable && strings.Contains(err.Error(), "Error while dialing: context deadline exceeded")
 		preface := code == codes.Unavailable && strings.Contains(err.Error(), "error reading server preface")
-		if !retry || attempt > 1 || (!preface && !stalled) {
+		if !retry || attempt > 1 || (!preface && !stalled && !dialTimeout) {
 			return nil, attempt == 1, err
 		}
 	}
