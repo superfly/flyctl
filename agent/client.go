@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"slices"
@@ -67,15 +68,11 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 			return started, startErr
 		}
 
-		// Another command can still hold the lock after its agent is ready.
-		// Check once, then use the usual peer and version checks below.
-		probe, cancel := context.WithTimeout(ctx, time.Second)
-		res, err = c.Ping(probe)
-		cancel()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		// If the other agent is ready, use the usual peer and version checks below.
+		if res, err = c.pingStarted(ctx, startErr); err != nil {
+			return nil, err
 		}
-		if err != nil || res.Version != buildinfo.Version().String() {
+		if res.Version != buildinfo.Version().String() {
 			sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
 
 			return nil, startErr
@@ -123,7 +120,7 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 		fmt.Fprintln(os.Stderr, stopMessage)
 	}
 
-	if err := c.Kill(ctx); err != nil {
+	if err := c.Kill(ctx); err != nil && !agentGone(err) {
 		err = fmt.Errorf("failed stopping agent: %w", err)
 
 		if logger != nil {
@@ -138,12 +135,68 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// wait for the agent to exit
 	waitUntilDeleted(ctx, PathToSocket(), time.Second)
 
-	started, err := StartDaemon(ctx)
-	if started != nil {
-		started.rejectedPeerIPs = c.rejectedPeerIPs
+	// Another command may already have replaced the old agent and released
+	// the start lock. Reuse it even if its version differs: an auto-update
+	// can replace our executable while this command is still running.
+	started := newClient("unix", PathToSocket())
+	_, err = started.pingReady(ctx)
+	if err != nil && ctx.Err() == nil {
+		started, err = startDaemon(ctx)
+		if _, busy := err.(alreadyStartingError); busy {
+			started = newClient("unix", PathToSocket())
+			_, err = started.pingStarted(ctx, err)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	started.rejectedPeerIPs = c.rejectedPeerIPs
+
+	return started, nil
+}
+
+// pingStarted pings an agent that another command is starting, after startErr
+// said that command holds the start lock. It can still hold the lock once its
+// agent is ready, so check once. If no agent answers, startErr is reported and
+// returned. The caller decides whether its version is acceptable.
+func (c *Client) pingStarted(ctx context.Context, startErr error) (PingResponse, error) {
+	res, err := c.pingReady(ctx)
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	if err != nil {
+		sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
+
+		return res, startErr
 	}
 
-	return started, err
+	return res, nil
+}
+
+func (c *Client) pingReady(ctx context.Context) (PingResponse, error) {
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+
+	res, err := c.Ping(probe)
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	if err != nil && probe.Err() != nil {
+		return res, probe.Err()
+	}
+
+	return res, err
+}
+
+// agentGone reports whether a request failed in a way that means its agent has
+// most likely exited or is exiting. Commands run side by side after an upgrade
+// all find the same old agent, and only one of them gets to stop it.
+func agentGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || // its socket is removed
+		errors.Is(err, syscall.ECONNREFUSED) || // nothing listens on its socket
+		errors.Is(err, io.EOF) || // it hung up before replying
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET)
 }
 
 // Use fsnotify to wait until a file is deleted, fallback to a timeout on any error.
