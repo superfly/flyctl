@@ -251,8 +251,8 @@ func (g *fakeTokenGateway) headerFor(n int) string {
 }
 
 var (
-	// directRoutes maps a gateway's direct "ip:443" to the fake gateway
-	// serving it; unrouted direct dials fail
+	// directRoutes maps a gateway's direct "ip:443" or a legacy gateway
+	// name to the local server standing in for it.
 	directRoutes sync.Map
 	// directDials records the TLS server name each direct "ip:443" was
 	// last dialed with
@@ -269,9 +269,8 @@ var (
 // still winding down from a previous test.
 func TestMain(m *testing.M) {
 	dialWebsocket = func(dialCtx, lifetimeCtx context.Context, endpoint, serverName string, verifyTLS bool, authorization string) (net.Conn, error) {
-		// direct dials arrive as ip:443; fake gateways listen on random
-		// ports, so tests route them here
-		if _, port, _ := net.SplitHostPort(endpoint); port == "443" {
+		// Fake gateways listen on random ports.
+		if _, port, _ := net.SplitHostPort(endpoint); port == "443" || port == "" {
 			directDials.Store(endpoint, serverName)
 
 			to, ok := directRoutes.Load(endpoint)
