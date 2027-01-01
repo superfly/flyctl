@@ -16,6 +16,7 @@ import (
 type image struct {
 	entrySet                  bool
 	dirs                      map[string]string
+	env                       map[string]bool
 	root                      *layer
 	dir, base                 string
 	releaseDir, releaseName   string
@@ -25,13 +26,13 @@ type image struct {
 }
 
 type graph struct {
-	a       *analysis
-	stages  []instructions.Stage
-	built   map[int]*image
-	aliases map[string]int
-	target  int
-	shipped map[int]bool
-	args    map[string]string
+	a              *analysis
+	stages         []instructions.Stage
+	built          map[int]*image
+	aliases        map[string]int
+	target         int
+	shipped        map[int]bool
+	args, defaults map[string]string
 }
 
 // Expand only literal global ARG defaults in FROM. Command substitutions,
@@ -75,7 +76,7 @@ func dockerfile(a *analysis, in Input) {
 			}
 		}
 	}
-	g := graph{a: a, args: in.BuildArgs, stages: stages, target: len(stages) - 1, aliases: map[string]int{}, built: map[int]*image{}}
+	g := graph{a: a, args: in.BuildArgs, defaults: defaults, stages: stages, target: len(stages) - 1, aliases: map[string]int{}, built: map[int]*image{}}
 	for i, s := range stages {
 		if s.Name != "" {
 			g.aliases[strings.ToLower(s.Name)] = i
@@ -182,10 +183,11 @@ func (g *graph) build(index int) *image {
 		return built
 	}
 	s := g.stages[index]
-	img := &image{dirs: map[string]string{}, base: s.BaseName, dir: "/", shell: []string{"/bin/sh", "-c"}}
+	img := &image{dirs: map[string]string{}, env: map[string]bool{}, base: s.BaseName, dir: "/", shell: []string{"/bin/sh", "-c"}}
 	if parent := g.previous(s.BaseName, index); parent != nil {
 		*img = *parent
 		img.dirs = maps.Clone(parent.dirs)
+		img.env = maps.Clone(parent.env)
 	} else if officialBase(s.BaseName, "golang") || officialBase(s.BaseName, "library/golang") {
 		img.dir = "/go"
 	}
@@ -198,9 +200,18 @@ func (g *graph) build(index int) *image {
 		switch c := inst.(type) {
 		case *instructions.ArgCommand:
 			for _, arg := range c.Args {
+				if img.env[arg.Key] {
+					continue
+				}
 				value, override := g.args[arg.Key]
-				if !override && arg.Value != nil {
-					value = *arg.Value
+				if !override {
+					if arg.Value != nil {
+						value = *arg.Value
+					} else if _, inherited := img.dirs[arg.Key]; inherited {
+						continue
+					} else {
+						value = g.defaults[arg.Key]
+					}
 				}
 				img.dirs[arg.Key] = directoryPath(value, img.dirs)
 			}
@@ -209,6 +220,7 @@ func (g *graph) build(index int) *image {
 			next := make(map[string]string, len(c.Env))
 			for _, kv := range c.Env {
 				next[kv.Key] = directoryPath(kv.Value, img.dirs)
+				img.env[kv.Key] = true
 			}
 			maps.Copy(img.dirs, next)
 		case *instructions.WorkdirCommand:

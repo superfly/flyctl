@@ -144,6 +144,9 @@ func (f *files) directory(l *layer, name string) bool {
 		if p.dst == name && p.src == "." && !p.external {
 			return true
 		}
+		if p.compiled == "workspace" && (name == p.dst || workspaceProject(p, name) != "") {
+			return true
+		}
 		if p.dst == name && p.compiled != "" {
 			return p.compiled == "typescript" || p.compiled == "publish"
 		}
@@ -155,6 +158,11 @@ func (f *files) directory(l *layer, name string) bool {
 	if src != "" {
 		info := f.info(src)
 		return info != nil && info.IsDir()
+	}
+	// Unresolved distribution trees may still contain generated JS.
+	// This preserves the runtime hint without claiming a source language.
+	if compiled == "" && (path.Base(name) == "dist" || strings.HasSuffix(path.Dir(name), "/dist/apps") || strings.HasSuffix(path.Dir(name), "/dist/packages")) {
+		return true
 	}
 
 	return false

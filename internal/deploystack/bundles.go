@@ -20,8 +20,13 @@ func bundle(a *analysis, ctx scope, name string, args []string) {
 		}
 	}
 	var entry string
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "--format", "--out-dir", "--outDir", "--outdir", "--target", "--platform", "--external", "--config":
+				i++
+			}
 			continue
 		}
 		if entry != "" || !typeScriptFile(arg) {
@@ -82,20 +87,32 @@ func workspaceBuild(ctx scope, name string, args []string) {
 	ctx.output.root = &layer{prev: ctx.output.root, from: ctx.root, dst: ctx.dir, compiled: "workspace", src: selected}
 }
 
-func workspaceEntry(a *analysis, l *layer, file string) bool {
-	// Nx emits dist/apps/<project>/main.js. Package-local scripts
-	// commonly emit apps/<project>/dist/main.js.
-	rel := strings.TrimPrefix(file, strings.TrimSuffix(l.dst, "/")+"/")
+// Match both Nx dist/apps/<project> and apps/<project>/dist. Use
+// the same path rules for COPY directory recognition and launch lookup.
+func workspaceProject(l *layer, dir string) string {
+	rel, ok := strings.CutPrefix(dir, strings.TrimSuffix(l.dst, "/")+"/")
+	if !ok {
+		return ""
+	}
 	parts := strings.Split(rel, "/")
-	if len(parts) != 4 {
-		return false
+	if len(parts) != 3 {
+		return ""
 	}
 	if parts[0] == "dist" {
 		parts = parts[1:]
 	} else if parts[2] != "dist" && parts[2] != "build" {
-		return false
+		return ""
 	}
 	if parts[0] != "apps" && parts[0] != "packages" || l.src != "" && parts[1] != l.src {
+		return ""
+	}
+
+	return path.Join(l.dst, parts[0], parts[1])
+}
+
+func workspaceEntry(a *analysis, l *layer, file string) bool {
+	project := workspaceProject(l, path.Dir(file))
+	if project == "" {
 		return false
 	}
 	base := path.Base(file)
@@ -107,11 +124,11 @@ func workspaceEntry(a *analysis, l *layer, file string) bool {
 	if stem != "main" && stem != "index" {
 		return false
 	}
-	ctx := scope{root: l.from, dir: path.Join(l.dst, parts[0], parts[1])}
+	ctx := scope{root: l.from, dir: project}
 	if !typedEntry(a, ctx, "src/"+stem) {
 		return false
 	}
-	if parts[2] == "build" {
+	if path.Base(path.Dir(file)) == "build" {
 		p := manifest(a, ctx, "package.json")
 		return p != nil && p.scripts["build"] == "tsup" && path.Clean(p.main) == path.Join("build", base)
 	}

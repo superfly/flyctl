@@ -69,8 +69,11 @@ func baseImage(a *analysis, ref string) {
 		a.infer("rust", "native", 1)
 	case "elixir":
 		a.infer("elixir", "beam", 1)
-	case "openjdk", "eclipse-temurin", "amazoncorretto", "tomcat", "bellsoft-liberica-runtime-container", "zulu-openjdk":
+	case "openjdk", "eclipse-temurin", "amazoncorretto", "tomcat", "liberica-runtime-container", "zulu-openjdk":
 		a.Runtime = "jvm"
+		if name == "liberica-runtime-container" {
+			tag = strings.TrimPrefix(strings.TrimPrefix(tag, "jre-"), "jdk-")
+		}
 		if name == "tomcat" {
 			parts := strings.Split(tag, "-")
 			tag = ""
@@ -104,6 +107,32 @@ func baseImage(a *analysis, ref string) {
 
 var executableDirs = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
 
+// Stop at the first operand. A later -- may belong to the child command.
+func privilegedCommand(wrapper string, args []string) []string {
+	for len(args) > 0 {
+		key, _, inline := strings.Cut(args[0], "=")
+		if key == "--" {
+			return args[1:]
+		}
+		if !strings.HasPrefix(key, "-") {
+			return args
+		}
+		args = args[1:]
+		switch {
+		case wrapper == "sudo" && slices.Contains([]string{"-E", "-H", "-n"}, key):
+		case wrapper == "setpriv" && slices.Contains([]string{"--clear-groups", "--keep-groups", "--init-groups", "--no-new-privs"}, key):
+		case wrapper == "sudo" && (key == "-u" || key == "-g") || wrapper == "setpriv" && (key == "--reuid" || key == "--regid"):
+			if !inline && len(args) > 0 {
+				args = args[1:]
+			}
+		default:
+			return nil
+		}
+	}
+
+	return nil
+}
+
 func command(a *analysis, ctx scope, argv []string) {
 	if len(argv) == 0 || !a.step() {
 		return
@@ -123,12 +152,7 @@ unwrap:
 			argv = argv[2:]
 			continue
 		case "setpriv", "sudo":
-			// Only a literal separator identifies the command unambiguously.
-			end := slices.Index(argv, "--")
-			if end < 1 {
-				return
-			}
-			argv = argv[end+1:]
+			argv = privilegedCommand(name, argv[1:])
 
 			continue
 		case "exec", "env", "cross-env", "tini", "dumb-init", "command":
@@ -253,7 +277,7 @@ unwrap:
 		} else if id == "" {
 			for _, dir := range executableDirs {
 				src, kind := a.files.resolve(ctx.root, path.Join(dir, exe))
-				if src != "" || kind != "" {
+				if src != "" || kind != "" && kind != "generated" {
 					compiled = kind
 					exe = path.Join(dir, exe)
 					break
@@ -341,17 +365,18 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 			switch flag {
 			case "--run":
 				if runtime == "node" {
-					a.infer("unknown", runtime, 1)
 					if len(args) > 0 && p != nil && p.scripts[args[0]] != "" && descend(a, &ctx, ctx.dir+"/package.json:"+args[0]) {
 						add(&a.Evidence, "package_start")
 						script(a, ctx, p.scripts[args[0]], nil)
+					} else {
+						a.infer("unknown", runtime, 2)
 					}
 
 					return true
 				}
 			case "-e", "--eval", "-p", "--print":
 				// Inline snippets are often startup checks or helpers.
-				a.infer("unknown", runtime, 1)
+				a.infer("unknown", runtime, 2)
 				return true
 			case "-r", "--require", "--loader", "--import", "--config", "--env-file", "--preload":
 				if len(args) > 0 {
@@ -389,7 +414,7 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 				a.infer("typescript", runtime, 2)
 				return true
 			}
-			if compiled == "typescript" || typeScriptFile(args[0]) || name == "deno" && denoURL(args[0]) {
+			if compiled == "typescript" || typeScriptFile(entry) || name == "deno" && denoURL(entry) {
 				a.infer("typescript", runtime, 3)
 				if compiled == "typescript" {
 					add(&a.Evidence, "ts_compile_output")
@@ -410,7 +435,7 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 			}
 			// A generated JS filename alone only proves the runtime.
 			if src == "" && (compiled == "generated" || generatedPath(entry) || !literal(entry) || entry == ".") {
-				a.infer("unknown", runtime, 1)
+				a.infer("unknown", runtime, 2)
 				return true
 			}
 		}

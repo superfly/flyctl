@@ -353,7 +353,7 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	}
 	key := args[0]
 	if p == nil || p.scripts[key] == "" {
-		if shorthand && (id == "pnpm" || id == "yarn") && ctx.output != nil && (key == "nx" || key == "turbo" || key == "tsup" || key == "esbuild") {
+		if shorthand && (id == "pnpm" || id == "yarn") && ctx.output != nil && (key == "nx" || key == "turbo" || key == "tsup" || key == "tsdown" || key == "esbuild") {
 			compile(a, ctx, key, args[1:])
 			return
 		}

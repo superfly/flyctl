@@ -146,6 +146,8 @@ func TestReleaseWrapper(t *testing.T) {
 func TestStagedArtifacts(t *testing.T) {
 	for _, tc := range []struct{ build, src, want string }{
 		{"go build -o svc && cp svc /out/", "/out/svc", "go"},
+		{"go build -o svc && cp replacement svc", "/src/svc", "unknown"},
+		{"dotnet publish src/api.csproj -c Release -f net9.0", "/src/src/bin/Release/net9.0/publish/api", "csharp"},
 		{"go build -o svc && mv svc /out/api", "/src/svc", "unknown"},
 		{"go build -o svc && cp other /out/api", "/out/api", "unknown"},
 		{"cargo zigbuild --bin server --bin worker --target t1 --target t2 --release", "/src/target/t2/release/worker", "rust"},
@@ -185,6 +187,19 @@ CMD ["/usr/bin/web"]`), Context: fixture(map[string]string{"replacement": "#!/bi
 	}
 	in.BuildArgs = map[string]string{"PREFIX": "/opt"}
 	if s := analyze(t, in); s.Language != "unknown" {
+		t.Fatal(s)
+	}
+}
+
+// Ensure a missing executable in a generated directory does not hide an
+// actual compiler output later on PATH.
+func TestGeneratedDirectoryOnPath(t *testing.T) {
+	in := Input{Dockerfile: []byte(`FROM alpine AS build
+RUN go build -o /build/usr/local/bin/web ./cmd/server
+FROM scratch
+COPY --from=build /build/ /
+CMD ["web"]`)}
+	if s := analyze(t, in); s.Language != "go" {
 		t.Fatal(s)
 	}
 }

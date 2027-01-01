@@ -136,14 +136,37 @@ func moveArtifact(a *analysis, ctx scope, cmd string, args []string) {
 	if strings.HasSuffix(args[1], "/") || dst == ctx.dir {
 		dst = path.Join(dst, path.Base(src))
 	}
-	_, kind := a.files.resolve(ctx.output.root, src)
-	if !slices.Contains([]string{"go", "rust", "cross-rust", "csharp", "fsharp", "ts-bundle"}, kind) {
+	kind := artifactKind(a, ctx.output.root, src)
+	if kind == "" {
+		// A replacement of known output by an untracked input makes
+		// that output opaque. Do not probe the host to resolve the input.
+		if artifactKind(a, ctx.output.root, dst) != "" {
+			ctx.output.root = &layer{prev: ctx.output.root, dst: dst, external: true}
+		}
 		return
 	}
 	if cmd == "mv" && src != dst {
 		ctx.output.root = &layer{prev: ctx.output.root, dst: src, external: true}
 	}
 	ctx.output.root = &layer{prev: ctx.output.root, dst: dst, compiled: kind}
+}
+
+// An intervening directory copy may replace an earlier artifact. Stop
+// conservatively here, without consulting any source files or mounts.
+func artifactKind(a *analysis, l *layer, file string) string {
+	for ; l != nil && a.step(); l = l.prev {
+		if l.compiled == "workspace" {
+			continue
+		}
+		if file == l.dst && slices.Contains([]string{"go", "rust", "cross-rust", "csharp", "fsharp", "ts-bundle"}, l.compiled) {
+			return l.compiled
+		}
+		if file == l.dst || strings.HasPrefix(file, strings.TrimSuffix(l.dst, "/")+"/") {
+			return ""
+		}
+	}
+
+	return ""
 }
 
 // cargo zigbuild can name multiple targets and binaries. Never attribute
@@ -242,7 +265,8 @@ func dotnetProject(a *analysis, ctx scope, args []string) {
 		return
 	}
 	out := option(args, "-o", "--output")
-	if out == "" && file != "" {
+	standard := out == "" && file != ""
+	if standard {
 		config, framework := option(args, "-c", "--configuration"), option(args, "-f", "--framework")
 		if !literal(config) || !literal(framework) || strings.Contains(config+framework, "/") || option(args, "-r", "--runtime") != "" {
 			return
@@ -266,8 +290,16 @@ func dotnetProject(a *analysis, ctx scope, args []string) {
 	if !literal(name) || path.Base(name) != name || name == "." || name == ".." {
 		return
 	}
-	for _, suffix := range []string{"", ".dll"} {
-		ctx.output.root = &layer{prev: ctx.output.root, dst: path.Join(dst, name+suffix), compiled: lang}
+	// A default publish leaves the build artifacts in the framework
+	// directory as well as the deployment files under publish/.
+	dirs := []string{dst}
+	if standard {
+		dirs = append(dirs, path.Join(dst, "publish"))
+	}
+	for _, dir := range dirs {
+		for _, suffix := range []string{"", ".dll"} {
+			ctx.output.root = &layer{prev: ctx.output.root, dst: path.Join(dir, name+suffix), compiled: lang}
+		}
 	}
 }
 
