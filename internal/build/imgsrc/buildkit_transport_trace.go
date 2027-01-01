@@ -8,6 +8,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+const buildkitStartupEOF = `connection error: desc = "transport: authentication handshake failed: EOF"`
+
 type buildkitTransportSpan struct {
 	trace.Span
 	// readinessProbe is set for the ListWorkers calls that connectDepotSDK
@@ -23,7 +25,7 @@ func (s buildkitTransportSpan) SetStatus(code codes.Code, description string) {
 			s.SetAttributes(attribute.String("buildkit.rpc.transport_stage", stage), attribute.String("buildkit.rpc.transport_reason", reason))
 			// A starting worker can close before replying. The "eof" hint
 			// also covers unexpected EOF during a partial handshake.
-			if s.readinessProbe && description == `connection error: desc = "transport: authentication handshake failed: EOF"` {
+			if s.readinessProbe && description == buildkitStartupEOF {
 				return
 			}
 		}

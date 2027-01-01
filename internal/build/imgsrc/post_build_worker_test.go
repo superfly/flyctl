@@ -66,7 +66,7 @@ func TestDeploymentImageAfterWorkerDisconnect(t *testing.T) {
 
 	meta := &uiex.BuilderMeta{}
 	machine := &depotmachine.Machine{Addr: "tcp://" + listener.Addr().String()}
-	c, readyHostname, err := connectDepotSDK(ctx, machine.Client, meta)
+	c, readyHostname, err := new(depotWorker).connectDepotSDK(ctx, machine.Client, meta)
 	require.NoError(t, err)
 	defer c.Close()
 	require.Empty(t, meta.RemoteMachineId)
