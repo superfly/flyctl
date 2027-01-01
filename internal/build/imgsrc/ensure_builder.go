@@ -844,19 +844,34 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 
 			return nil, backoff.Permanent(err)
 		}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Second)))
-	case fly.MachineStateStopped, fly.MachineStateSuspended:
+	case fly.MachineStateStopped:
+		_, err = flapsClient.Start(flapsutil.WithSingleStart(ctx, ""), appName, builderMachine.ID, "")
+		apiErr, ok := errors.AsType[*flaps.FlapsError](err)
+		ambiguous := !ok || apiErr.ResponseStatusCode >= 500 || apiErr.ResponseStatusCode == http.StatusRequestTimeout
+		stillActive := ok && apiErr.ResponseStatusCode == http.StatusPreconditionFailed &&
+			strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") == "machine still active, refusing to start"
+		if err != nil && (ambiguous || stillActive) {
+			if stillActive {
+				err = retryStoppedBuilderStart(ctx, appName, builderMachine, err)
+				if err == nil {
+					return nil
+				}
+			}
+			// Never replace the builder or replay an uncertain Start over HTTPS.
+			err = &builderStartError{err}
+			tracing.RecordError(ctx, span, err, "error restarting builder machine")
+
+			return err
+		}
+	case fly.MachineStateSuspended:
 		_, err = flapsClient.Start(ctx, appName, builderMachine.ID, "")
 	default:
 		err = flapsClient.Restart(ctx, appName, fly.RestartMachineInput{
 			ID: builderMachine.ID,
 		}, "")
 	}
-	if err != nil && (builderMachine.State == fly.MachineStateStopped || builderMachine.State == fly.MachineStateSuspended || builderMachine.State == "stopping") {
-		var apiErr *flaps.FlapsError
-		if errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
-			strings.TrimPrefix(apiErr.Error(), "aborted: ") == "machine still attempting to start" {
-			err = nil // A start is already in progress. Wait for readiness below.
-		}
+	if builderStartInProgress(err) && (builderMachine.State == fly.MachineStateStopped || builderMachine.State == fly.MachineStateSuspended || builderMachine.State == "stopping") {
+		err = nil // A start is already in progress. Wait for readiness below.
 	}
 	if err != nil {
 		if strings.Contains(err.Error(), "could not reserve resource for machine") ||
@@ -871,10 +886,68 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 		return err
 	}
 
-	if err := flapsClient.Wait(ctx, appName, builderMachine.ID, flaps.WithWaitStates("started"), flaps.WithWaitTimeout(time.Second*180)); err != nil {
-		tracing.RecordError(ctx, span, err, "error waiting for builder machine to start")
+	err = waitForBuilderStart(ctx, appName, builderMachine.ID, "")
+	tracing.RecordError(ctx, span, err, "error waiting for builder machine to start")
 
-		return fmt.Errorf("waiting for builder machine %s to start: %w", builderMachine.ID, err)
+	return err
+}
+
+// Keep the API failure as the only cause for command tracing while
+// telling deploy that switching transports cannot help.
+type builderStartError struct{ error }
+
+func (e *builderStartError) Unwrap() error      { return e.error }
+func (*builderStartError) Is(target error) bool { return target == ErrWaitingForBuilder }
+
+func builderStartInProgress(err error) bool {
+	apiErr, ok := errors.AsType[*flaps.FlapsError](err)
+	return ok && apiErr.ResponseStatusCode == http.StatusConflict &&
+		strings.TrimPrefix(apiErr.Error(), "aborted: ") == "machine still attempting to start"
+}
+
+// A builder can be listed as stopped before its monitor finishes cleanup.
+// Give it one retry, only if the same Machine version is still stopped.
+func retryStoppedBuilderStart(ctx context.Context, appName string, original *fly.Machine, refusal error) error {
+	if original.ID == "" || original.Version == "" {
+		return refusal
+	}
+	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
+	defer cancel()
+	pause.For(ctx, 2*time.Second)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	client := flapsutil.ClientFromContext(ctx)
+	current, err := client.Get(ctx, appName, original.ID)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	if current == nil || current.ID != original.ID || current.Version != original.Version || current.HostStatus != fly.HostStatusOk {
+		return fmt.Errorf("%w (could not confirm the same builder Machine)", refusal)
+	}
+	switch current.State {
+	case fly.MachineStateStopped:
+		_, err = client.Start(flapsutil.WithSingleStart(ctx, ""), appName, original.ID, "")
+		if err != nil && !builderStartInProgress(err) {
+			return err
+		}
+	case "starting", fly.MachineStateStarted:
+		// Another deploy got there first. Still require readiness.
+	default:
+		return fmt.Errorf("%w (builder is now %s)", refusal, current.State)
+	}
+
+	return waitForBuilderStart(ctx, appName, original.ID, original.Version)
+}
+
+func waitForBuilderStart(ctx context.Context, appName, machineID, version string) error {
+	client := flapsutil.ClientFromContext(ctx)
+	if err := client.Wait(ctx, appName, machineID, flaps.WithWaitStates("started"), flaps.WithWaitTimeout(180*time.Second), flaps.WithWaitVersion(version)); err != nil {
+		return fmt.Errorf("waiting for builder machine %s to start: %w", machineID, err)
 	}
 
 	return nil

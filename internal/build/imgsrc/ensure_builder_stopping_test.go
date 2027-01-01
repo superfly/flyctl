@@ -17,7 +17,9 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/requestauth/authtest"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type builderTransport func(*http.Request) (*http.Response, error)
@@ -42,6 +44,14 @@ func TestEnsureTransitioningBuilder(t *testing.T) {
 	start := response("POST", "/proof/start", `{}`)
 	ready := response("GET", "/proof/wait?state=started&timeout=60", `{}`)
 	stopping := failure("POST", "/proof/start", 412, "machine still stopping, refusing to start")
+	active := failure("POST", start.path, 412, "failed_precondition: machine still active, refusing to start")
+	current := func(state, version string) step {
+		return response("GET", "/proof", fmt.Sprintf(`{"id":"proof","state":%q,"version":%q,"host_status":"ok"}`, state, version))
+	}
+	stopped := current("stopped", "v1")
+	started := response("GET", ready.path+"&version=v1", `{}`)
+	starting := failure("POST", start.path, 409, "aborted: machine still attempting to start")
+	lost := failure("POST", start.path, 503, "unavailable")
 	type testCase struct {
 		name         string
 		initialState string
@@ -50,9 +60,30 @@ func TestEnsureTransitioningBuilder(t *testing.T) {
 		elapsed      time.Duration
 		replace      bool
 		direct       bool
+		noFailover   bool
 	}
 	tests := []testCase{
-		{name: "stopped builder now starting", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "aborted: machine still attempting to start"), ready}},
+		{name: "clean start", initialState: "stopped", steps: []step{start, ready}},
+		{name: "still cleaning up", initialState: "stopped", steps: []step{active, stopped, start, started}, elapsed: 2 * time.Second},
+		{name: "another caller starting", initialState: "stopped", steps: []step{active, current("starting", "v1"), started}, elapsed: 2 * time.Second},
+		{name: "another caller started", initialState: "stopped", steps: []step{active, current("started", "v1"), started}, elapsed: 2 * time.Second},
+		{name: "concurrent start during retry", initialState: "stopped", steps: []step{active, stopped, starting, started}, elapsed: 2 * time.Second},
+		{name: "cleanup persists", initialState: "stopped", steps: []step{active, stopped, active}, elapsed: 2 * time.Second, want: "machine still active", noFailover: true},
+		{name: "lost start", initialState: "stopped", steps: []step{lost}, want: "unavailable", noFailover: true},
+		{name: "ambiguous response cannot replace", initialState: "stopped", steps: []step{failure("POST", start.path, 503, "could not reserve resource for machine")}, want: "could not reserve", noFailover: true},
+		{name: "start timed out", initialState: "stopped", steps: []step{failure("POST", start.path, 408, "timed out")}, want: "timed out", noFailover: true},
+		{name: "lost retry", initialState: "stopped", steps: []step{active, stopped, lost}, elapsed: 2 * time.Second, want: "unavailable", noFailover: true},
+		{name: "new version", initialState: "stopped", steps: []step{active, current("stopped", "v2")}, elapsed: 2 * time.Second, want: "machine still active", noFailover: true},
+		{name: "now suspended", initialState: "stopped", steps: []step{active, current("suspended", "v1")}, elapsed: 2 * time.Second, want: "machine still active", noFailover: true},
+		{name: "disappeared", initialState: "stopped", steps: []step{active, failure("GET", stopped.path, 404, "Could not find App")}, elapsed: 2 * time.Second, want: "Could not find App", noFailover: true},
+		{name: "retry lease conflict", initialState: "stopped", steps: []step{active, stopped, failure("POST", start.path, 409, "lease held")}, elapsed: 2 * time.Second, want: "lease held", noFailover: true},
+		{name: "retry cannot replace", initialState: "stopped", steps: []step{active, stopped, failure("POST", start.path, 412, "could not reserve resource for machine")}, elapsed: 2 * time.Second, want: "could not reserve", noFailover: true},
+		{name: "retry never ready", initialState: "stopped", steps: []step{active, stopped, start, failure("GET", started.path, 408, "timed out")}, elapsed: 2 * time.Second, want: "timed out", noFailover: true},
+		{name: "suspended active", initialState: "suspended", steps: []step{active}, want: "machine still active"},
+		{name: "wrong status on stopped", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "machine still active, refusing to start")}, want: "machine still active"},
+		{name: "similar refusal", initialState: "stopped", steps: []step{failure("POST", start.path, 412, "machine still active, refusing to start replacement")}, want: "replacement"},
+		{name: "unrelated precondition", initialState: "stopped", steps: []step{stopping}, want: "machine still stopping"},
+		{name: "stopped builder now starting", initialState: "stopped", steps: []step{starting, ready}},
 		{name: "concurrent start never reaches ready", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "aborted: machine still attempting to start"), failure("GET", ready.path, 408, "timed out")}, want: "timed out"},
 		{name: "different conflict mentions an in-progress start", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "aborted: machine still attempting to start its replacement")}, want: "its replacement"},
 		{name: "stopped builder lease conflict", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "machine lease held")}, want: "machine lease"},
@@ -102,12 +133,12 @@ func TestEnsureTransitioningBuilder(t *testing.T) {
 						if state == "" {
 							state = "stopping"
 						}
-						s = response("GET", path, fmt.Sprintf(`[{"id":"proof","state":%q}]`, state))
+						s = response("GET", path, fmt.Sprintf(`[{"id":"proof","state":%q,"version":"v1"}]`, state))
 					case tt.initialState == "starting" && r.Method == "POST" && strings.HasSuffix(path, "/restart"):
 						s = failure("POST", path, 412, "failed_precondition: unable to restart machine, not currently started or stopped")
 					default:
 						if next == len(tt.steps) {
-							return nil, fmt.Errorf("unexpected operation %s %s", r.Method, r.URL.RequestURI())
+							t.Fatalf("unexpected operation %s %s", r.Method, r.URL.RequestURI())
 						}
 						s = tt.steps[next]
 						next++
@@ -124,6 +155,9 @@ func TestEnsureTransitioningBuilder(t *testing.T) {
 					t.Fatal(err)
 				}
 				ctx = flapsutil.NewContextWithClient(ctx, fc)
+				recorder := recordBuilderSpans(t)
+				ctx, span := tracing.CMDSpan(ctx, "cmd.deploy")
+				defer span.End()
 				begin := time.Now()
 				if tt.direct {
 					err = startOrRestartBuilderMachine(ctx, "builder", &fly.Machine{ID: "proof", State: "stopping"})
@@ -141,6 +175,21 @@ func TestEnsureTransitioningBuilder(t *testing.T) {
 				} else if err != nil {
 					t.Fatal(err)
 				}
+				if errors.Is(err, ErrWaitingForBuilder) != tt.noFailover {
+					t.Fatalf("unexpected transport retry policy for %v", err)
+				}
+				if tt.noFailover {
+					// A retry policy marker must not hide the API error in traces.
+					apiErr, ok := errors.AsType[*flaps.FlapsError](err)
+					if !ok {
+						t.Fatalf("lost API error: %v", err)
+					}
+					attrs := attribute.NewSet(builderSpan(t, recorder, "ensure_builder").Attributes()...)
+					status, _ := attrs.Value("failure.flaps_status")
+					if status.AsInt64() != int64(apiErr.ResponseStatusCode) {
+						t.Errorf("recorded status %v, want %d", status, apiErr.ResponseStatusCode)
+					}
+				}
 				if next != len(tt.steps) {
 					t.Fatalf("consumed %d/%d API operations", next, len(tt.steps))
 				}
@@ -148,6 +197,50 @@ func TestEnsureTransitioningBuilder(t *testing.T) {
 				// independently retry transport failures; these scripted HTTP responses do not).
 				if elapsed := time.Since(begin); elapsed != tt.elapsed {
 					t.Fatalf("elapsed %s, want %s", elapsed, tt.elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestStoppedBuilderStartInterrupted(t *testing.T) {
+	for _, when := range []string{"during delay", "after recheck", "response lost"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				m := &fly.Machine{ID: "proof", State: "stopped", Version: "v1", HostStatus: fly.HostStatusOk}
+				starts := 0
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+					StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+						starts++
+						if starts > 1 {
+							return nil, io.ErrUnexpectedEOF
+						}
+						if when == "during delay" {
+							time.AfterFunc(time.Millisecond, cancel)
+						}
+
+						return nil, &flaps.FlapsError{ResponseStatusCode: 412, OriginalError: errors.New("machine still active, refusing to start")}
+					},
+					GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+						if when == "during delay" {
+							t.Fatal("read after cancellation")
+						}
+						if when == "after recheck" {
+							cancel()
+						}
+
+						return m, nil
+					},
+				})
+				err := startOrRestartBuilderMachine(ctx, "builder", m)
+				want, calls := context.Canceled, 1
+				if when == "response lost" {
+					want, calls = io.ErrUnexpectedEOF, 2
+				}
+				if !errors.Is(err, want) || !errors.Is(err, ErrWaitingForBuilder) || starts != calls {
+					t.Fatalf("starts=%d err=%v", starts, err)
 				}
 			})
 		})
