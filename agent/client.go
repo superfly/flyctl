@@ -72,6 +72,11 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 		if res, err = c.pingStarted(ctx, startErr); err != nil {
 			return nil, err
 		}
+		if res.Version != buildinfo.Version().String() {
+			sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
+
+			return nil, startErr
+		}
 	}
 
 	// A running agent keeps its own copy of the saved peers, so pruning the
@@ -131,19 +136,15 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	waitUntilDeleted(ctx, PathToSocket(), time.Second)
 
 	// Another command may already have replaced the old agent and released
-	// the start lock. Check before starting another process, without killing
-	// an incompatible replacement.
+	// the start lock. Reuse it even if its version differs: an auto-update
+	// can replace our executable while this command is still running.
 	started := newClient("unix", PathToSocket())
-	_, err = started.pingCurrent(ctx)
-	if err != nil && !errors.Is(err, errAgentVersionMismatch) && ctx.Err() == nil {
+	_, err = started.pingReady(ctx)
+	if err != nil && ctx.Err() == nil {
 		started, err = startDaemon(ctx)
 		if _, busy := err.(alreadyStartingError); busy {
 			started = newClient("unix", PathToSocket())
 			_, err = started.pingStarted(ctx, err)
-		} else if err == nil {
-			// Startup can also find a replacement that arrived after our
-			// check. A successful dial alone doesn't verify its version.
-			_, err = started.pingCurrent(ctx)
 		}
 	}
 	if err != nil {
@@ -156,10 +157,10 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 
 // pingStarted pings an agent that another command is starting, after startErr
 // said that command holds the start lock. It can still hold the lock once its
-// agent is ready, so check once. If there is no agent of this version to use,
-// startErr is reported and returned.
+// agent is ready, so check once. If no agent answers, startErr is reported and
+// returned. The caller decides whether its version is acceptable.
 func (c *Client) pingStarted(ctx context.Context, startErr error) (PingResponse, error) {
-	res, err := c.pingCurrent(ctx)
+	res, err := c.pingReady(ctx)
 	if ctx.Err() != nil {
 		return res, ctx.Err()
 	}
@@ -172,9 +173,7 @@ func (c *Client) pingStarted(ctx context.Context, startErr error) (PingResponse,
 	return res, nil
 }
 
-var errAgentVersionMismatch = errors.New("running agent version does not match current flyctl")
-
-func (c *Client) pingCurrent(ctx context.Context) (PingResponse, error) {
+func (c *Client) pingReady(ctx context.Context) (PingResponse, error) {
 	probe, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 
@@ -184,9 +183,6 @@ func (c *Client) pingCurrent(ctx context.Context) (PingResponse, error) {
 	}
 	if err != nil && probe.Err() != nil {
 		return res, probe.Err()
-	}
-	if err == nil && res.Version != buildinfo.Version().String() {
-		err = fmt.Errorf("%w: got %q, want %q", errAgentVersionMismatch, res.Version, buildinfo.Version())
 	}
 
 	return res, err

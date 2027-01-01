@@ -46,7 +46,7 @@ func serveTestAgent() error {
 		return err
 	}
 	defer l.Close()
-	// Startup polling and the final version check each ping this child.
+	// Startup polling and the caller's readiness check each ping this child.
 	for range 2 {
 		ping, err := acceptRequest(l, "ping")
 		if err != nil {
@@ -84,7 +84,7 @@ func TestEstablishStartsSameExecutableInLaterSecond(t *testing.T) {
 		played <- err
 	}()
 
-	// Unstamped development versions used to be derived at process init.
+	// Unstamped development versions are derived at process init.
 	// Force the child to initialize in a later second than this parent.
 	time.Sleep(time.Until(time.Unix(time.Now().Unix()+1, 0)) + 50*time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
@@ -94,9 +94,49 @@ func TestEstablishStartsSameExecutableInLaterSecond(t *testing.T) {
 	require.NoError(t, <-played)
 	require.NoError(t, err)
 	require.NotNil(t, c)
+	_, err = c.Ping(ctx)
+	require.NoError(t, err)
 }
 
-func TestEstablishChecksReplacementVersion(t *testing.T) {
+func TestEstablishChecksVersionAfterInitialStartLockContention(t *testing.T) {
+	dir, err := os.MkdirTemp("", "initial-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "agent.sock")
+	t.Setenv(SocketPathEnvKey, socket)
+	t.Setenv(IsolatedEnvKey, "0")
+	t.Setenv(TokenModeEnvKey, "1")
+	unlock, err := lock(t.Context())
+	require.NoError(t, err)
+	defer unlock()
+	l, err := listenAt(socket)
+	require.NoError(t, err)
+	defer l.Close()
+	played := make(chan error, 1)
+	go func() {
+		ping, err := acceptRequest(l, "ping")
+		if err == nil {
+			err = proto.Write(ping, "err starting")
+			_ = ping.Close()
+		}
+		if err == nil {
+			ping, err = acceptRequest(l, "ping")
+			if err == nil {
+				err = replyToPing(ping, oldAgentVersion)
+			}
+		}
+		played <- err
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("fo1_a")})
+	c, err := Establish(ctx, nil)
+	require.NoError(t, <-played)
+	require.Nil(t, c)
+	require.ErrorAs(t, err, new(alreadyStartingError))
+}
+
+func TestEstablishReusesReplacementAcrossVersions(t *testing.T) {
 	for _, busy := range []bool{false, true} {
 		for _, duringStartup := range []bool{false, true} {
 			for _, replacement := range []string{buildinfo.Version().String(), oldAgentVersion} {
@@ -162,7 +202,7 @@ func TestEstablishChecksReplacementVersion(t *testing.T) {
 							_ = kill.Close() // Lose the stop reply after the socket changes hands.
 							if duringStartup {
 								// Recovery's first probe fails, so it must try the start
-								// lock and then verify the agent that answers afterward.
+								// lock and then use the agent that answers afterward.
 								probe, err := acceptRequest(next, "ping")
 								if err != nil {
 									return err
@@ -191,17 +231,12 @@ func TestEstablishChecksReplacementVersion(t *testing.T) {
 					defer cancel()
 					ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("fo1_a")})
 					c, err := Establish(ctx, web)
-					if replacement == buildinfo.Version().String() {
-						require.NoError(t, err)
-						require.NotNil(t, c)
-						require.Equal(t, []string{"fdaa::dead"}, c.rejectedPeerIPs)
-						require.True(t, c.errorDiagnostics.Load())
-						require.True(t, c.tunnelTracing.Load())
-					} else {
-						require.Error(t, err)
-						require.Nil(t, c)
-					}
-					// An incompatible replacement must remain alive, and every
+					require.NoError(t, err)
+					require.NotNil(t, c)
+					require.Equal(t, []string{"fdaa::dead"}, c.rejectedPeerIPs)
+					require.True(t, c.errorDiagnostics.Load())
+					require.True(t, c.tunnelTracing.Load())
+					// A different-version replacement must remain alive, and every
 					// request it received must have been a ping, never another kill.
 					_, err = newClient("unix", socket).Ping(ctx)
 					require.NoError(t, err)
@@ -218,15 +253,12 @@ func TestEstablishChecksReplacementVersion(t *testing.T) {
 	}
 }
 
-func TestPingCurrentFailures(t *testing.T) {
+func TestPingReadyFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		reply func(net.Conn, context.CancelFunc) error
 		want  error
 	}{
-		{"invalid version", func(c net.Conn, _ context.CancelFunc) error {
-			return replyToPing(c, "not-a-version")
-		}, errAgentVersionMismatch},
 		{"broken reply", func(c net.Conn, _ context.CancelFunc) error {
 			return proto.Write(c, "not a ping reply")
 		}, errInvalidResponse("not a ping reply")},
@@ -266,7 +298,7 @@ func TestPingCurrentFailures(t *testing.T) {
 				}
 				played <- err
 			}()
-			_, err = newClient("unix", l.Addr().String()).pingCurrent(ctx)
+			_, err = newClient("unix", l.Addr().String()).pingReady(ctx)
 			if tc.name == "broken reply" {
 				require.Equal(t, tc.want, err)
 			} else {
