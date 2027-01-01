@@ -24,6 +24,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
@@ -121,6 +122,47 @@ func TestRunDestroyBatch(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, version)
 			require.Equal(t, uint64(4), *version)
+		})
+	}
+}
+
+// Ensure a failed lookup names the app, stops the batch, and tells a missing
+// app apart from an API failure or an interrupted command.
+func TestRunDestroyAppLookupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		code     tracing.WorkflowErrorCode
+		wantCode string
+	}{
+		{"not found", &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("app not found")}, tracing.WorkflowErrorAppNotFound, "app_not_found"},
+		{"server error", &flaps.FlapsError{ResponseStatusCode: http.StatusInternalServerError, OriginalError: errors.New("internal server error")}, tracing.WorkflowErrorAppLookup, "app_lookup_failed"},
+		{"canceled", context.Canceled, tracing.WorkflowErrorCanceled, "canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newDestroy()
+			require.NoError(t, cmd.ParseFlags([]string{"--yes", "one", "two"}))
+			ios, _, out, _ := iostreams.Test()
+			ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+			var lookups []string
+			deletes := 0
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+					lookups = append(lookups, name)
+					return nil, tc.err
+				},
+				DeleteAppFunc: func(context.Context, string) error { deletes++; return nil },
+			})
+
+			err := RunDestroy(ctx)
+			require.ErrorIs(t, err, tc.err)
+			require.EqualError(t, err, "looking up app one: "+tc.err.Error())
+			code := tracing.WorkflowErrorCodeFor(err)
+			require.Equal(t, tc.code, code)
+			require.Equal(t, tc.wantCode, code.String())
+			require.Equal(t, []string{"one"}, lookups)
+			require.Zero(t, deletes)
+			require.Empty(t, out.String())
 		})
 	}
 }
