@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	neturl "net/url"
+	"time"
 
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/tracing"
 )
@@ -44,44 +46,88 @@ const (
 )
 
 func (c *Client) ListOrganizations(ctx context.Context, admin bool) ([]Organization, error) {
-	var err error
+	return c.listOrganizations(ctx, admin, 5*time.Second)
+}
 
+// Use a new pool only for the recovery GET. In particular, canceling an
+// HTTP/2 stream leaves the connection eligible for another request.
+type listRetryKey struct{}
+type listAttempt struct {
+	requests int
+	fresh    bool
+}
+type listTransport struct{ base http.RoundTripper }
+
+func (t listTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	a, _ := r.Context().Value(listRetryKey{}).(*listAttempt)
+	if a == nil {
+		return t.base.RoundTrip(r)
+	}
+	a.requests++
+	if a.fresh {
+		if tr, ok := t.base.(*http.Transport); ok {
+			isolated := tr.Clone()
+			isolated.DisableKeepAlives = true
+			return isolated.RoundTrip(r)
+		}
+	}
+
+	return t.base.RoundTrip(r)
+}
+
+func (c *Client) listOrganizations(ctx context.Context, admin bool, attempt time.Duration) ([]Organization, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*attempt)
+	defer cancel()
+	url := fmt.Sprintf("%s/api/v1/organizations?admin=%t", c.baseUrl, admin)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+config.FromContext(ctx).Tokens.GraphQL())
+	req.Header.Set("Content-Type", "application/json")
+
+	read := func(ctx context.Context) ([]byte, error) {
+		res, err := c.httpClient.Do(req.Clone(ctx))
+		if err != nil {
+			// The retry transport can return "request canceled" instead
+			// of the context error while stopping a pending request.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(res.Body)
+			return nil, fmt.Errorf("failed to list organizations (status %d): %s", res.StatusCode, string(body))
+		}
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response body: %w", err)
+		}
+
+		return body, nil
+	}
+	first, stop := context.WithTimeout(ctx, attempt)
+	// Keep the normal DNS and gateway retry policy. Do not stack a new
+	// recovery attempt on top of a transport retry or redirect.
+	initial := new(listAttempt)
+	body, err := read(context.WithValue(first, listRetryKey{}, initial))
+	stop()
+	if initial.requests <= 1 && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)) {
+		body, err = read(context.WithValue(fly.WithoutHTTPRetries(ctx), listRetryKey{}, &listAttempt{fresh: true}))
+	}
+	if err != nil {
+		return nil, err
+	}
 	var response struct {
 		Organizations []Organization `json:"organizations"`
 	}
-
-	cfg := config.FromContext(ctx)
-	url := fmt.Sprintf("%s/api/v1/organizations?admin=%t", c.baseUrl, admin)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return []Organization{}, fmt.Errorf("failed to create request: %w", err)
+	if err = json.Unmarshal(body, &response); err != nil {
+		return nil, fmt.Errorf("failed to decode response, please try again: %w", err)
 	}
 
-	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
-	req.Header.Add("Content-Type", "application/json")
-
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return []Organization{}, err
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return []Organization{}, fmt.Errorf("failed to read response body: %w", err)
-	}
-
-	switch res.StatusCode {
-	case http.StatusOK:
-		if err = json.Unmarshal(body, &response); err != nil {
-			return []Organization{}, fmt.Errorf("failed to decode response, please try again: %w", err)
-		}
-
-		return response.Organizations, nil
-	default:
-		return []Organization{}, fmt.Errorf("failed to list organizations (status %d): %s", res.StatusCode, string(body))
-	}
+	return response.Organizations, nil
 }
 
 func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (result *Organization, retErr error) {
