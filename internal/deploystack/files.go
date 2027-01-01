@@ -24,12 +24,13 @@ const (
 // Each instruction adds a mapping to the previous snapshot. A RUN sees only
 // earlier copies, and a bind mount is discarded at the end of that RUN.
 type layer struct {
-	prev, from  *layer
-	src, dst    string
-	excluded    *exclusions
-	mount, star bool
-	compiled    string
-	external    bool
+	prev, from *layer
+	src, dst   string
+	excluded   *exclusions
+	mount      bool
+	pattern    string
+	compiled   string
+	external   bool
 }
 
 type files struct {
@@ -172,6 +173,7 @@ func (f *files) resolve(l *layer, name string) (source, compiled string) {
 // COPY merges directories, so a later missing path can fall back to an
 // earlier layer. Mounts and opaque inputs shadow everything underneath.
 func (f *files) lookup(l *layer, name string) (string, string, bool) {
+	generated := false
 	for l != nil && f.a.step() {
 		current := l
 		l = l.prev
@@ -182,7 +184,13 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 		if current.external {
 			return "", "", true
 		}
-		if current.compiled == "cross-rust" {
+		if current.compiled == "workspace" {
+			if workspaceEntry(f.a, current, name) {
+				return "", "ts-bundle", true
+			}
+			continue
+		}
+		if current.compiled == "cross-rust" && current.src != "" {
 			if path.Base(name) == current.src && path.Dir(name) != current.dst && name != current.dst {
 				return "", current.compiled, true
 			}
@@ -212,8 +220,14 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 		if name != current.dst {
 			rel = strings.TrimPrefix(name, prefix)
 		}
-		if current.star && (rel == "" || strings.Contains(rel, "/") || current.from == nil && f.root == nil) {
-			return "", "", true
+		if current.pattern != "" {
+			// Test a requested basename only. No directory enumeration.
+			if match, _ := path.Match(current.pattern, rel); !match || rel == "" || strings.Contains(rel, "/") {
+				continue
+			}
+			if current.from == nil && f.root == nil {
+				return "", "", true
+			}
 		}
 		if excluded(current.excluded, rel) || excluded(current.excluded, path.Join(current.src, rel)) {
 			continue
@@ -224,9 +238,13 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 			if found || current.mount {
 				return src, lang, true
 			}
+			// Keep a hint for an otherwise unresolved stage output even
+			// if COPY renamed the directory. A real merged file wins.
+			generated = generated || lang == "generated" || generatedPath(path.Base(current.src)) || strings.Contains(current.src, "/dist/")
+
 			continue
 		}
-		if fs.ValidPath(candidate) && candidate != "." && f.root != nil {
+		if !strings.Contains(candidate, dynamic) && fs.ValidPath(candidate) && candidate != "." && f.root != nil {
 			if excluded(f.ignore, candidate) {
 				if current.mount {
 					return "", "", true
@@ -240,6 +258,10 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 		if current.mount {
 			return "", "", true
 		}
+	}
+
+	if generated {
+		return "", "generated", false
 	}
 
 	return "", "", false

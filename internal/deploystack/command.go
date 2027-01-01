@@ -69,9 +69,19 @@ func baseImage(a *analysis, ref string) {
 		a.infer("rust", "native", 1)
 	case "elixir":
 		a.infer("elixir", "beam", 1)
-	case "openjdk", "eclipse-temurin", "amazoncorretto":
+	case "openjdk", "eclipse-temurin", "amazoncorretto", "tomcat", "bellsoft-liberica-runtime-container", "zulu-openjdk":
 		a.Runtime = "jvm"
-	case "aspnet", "runtime", "sdk":
+		if name == "tomcat" {
+			parts := strings.Split(tag, "-")
+			tag = ""
+			for _, token := range parts {
+				if strings.HasPrefix(token, "jdk") || strings.HasPrefix(token, "jre") {
+					tag = token[3:]
+					break
+				}
+			}
+		}
+	case "aspnet", "runtime", "sdk", "runtime-deps":
 		if strings.Contains(image, "/dotnet/") {
 			a.Runtime = "dotnet"
 		}
@@ -102,16 +112,34 @@ func command(a *analysis, ctx scope, argv []string) {
 		a.partial("limit")
 		return
 	}
+unwrap:
 	for len(argv) > 0 {
 		name := path.Base(argv[0])
-		if name != "exec" && name != "env" && name != "tini" && name != "dumb-init" && name != "command" {
-			break
+		switch name {
+		case "su-exec", "gosu":
+			if len(argv) < 3 || strings.HasPrefix(argv[1], "-") {
+				return
+			}
+			argv = argv[2:]
+			continue
+		case "setpriv", "sudo":
+			// Only a literal separator identifies the command unambiguously.
+			end := slices.Index(argv, "--")
+			if end < 1 {
+				return
+			}
+			argv = argv[end+1:]
+
+			continue
+		case "exec", "env", "cross-env", "tini", "dumb-init", "command":
+		default:
+			break unwrap
 		}
 		if name == "tini" {
 			a.observe(tool{"tini", ctx.phase, "invoke", ctx.conditional})
 		}
 		argv = argv[1:]
-		for len(argv) > 0 && (argv[0] == "--" || name == "env" && strings.Contains(argv[0], "=") || name == "tini" && slices.Contains([]string{"-g", "-s", "-v"}, argv[0])) {
+		for len(argv) > 0 && (argv[0] == "--" || (name == "env" || name == "cross-env") && strings.Contains(argv[0], "=") || name == "tini" && slices.Contains([]string{"-g", "-s", "-v"}, argv[0])) {
 			argv = argv[1:]
 		}
 	}
@@ -303,7 +331,7 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 		inferNext(a, nextLanguage(a, ctx, false), rt)
 	case "node", "nodejs", "deno", "bun":
 		runtime := toolID(name)
-		manifest(a, ctx, "package.json")
+		p := manifest(a, ctx, "package.json")
 		if len(args) > 0 && args[0] == "run" && (name == "deno" || name == "bun") {
 			args = args[1:]
 		}
@@ -311,9 +339,21 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 			flag := args[0]
 			args = args[1:]
 			switch flag {
+			case "--run":
+				if runtime == "node" {
+					a.infer("unknown", runtime, 1)
+					if len(args) > 0 && p != nil && p.scripts[args[0]] != "" && descend(a, &ctx, ctx.dir+"/package.json:"+args[0]) {
+						add(&a.Evidence, "package_start")
+						script(a, ctx, p.scripts[args[0]], nil)
+					}
+
+					return true
+				}
 			case "-e", "--eval", "-p", "--print":
-				args = nil
-			case "-r", "--require", "--loader", "--import", "--config", "--env-file":
+				// Inline snippets are often startup checks or helpers.
+				a.infer("unknown", runtime, 1)
+				return true
+			case "-r", "--require", "--loader", "--import", "--config", "--env-file", "--preload":
 				if len(args) > 0 {
 					args = args[1:]
 				}
@@ -323,7 +363,11 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 			}
 		}
 		if len(args) > 0 {
-			_, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, args[0]))
+			entry := args[0]
+			if entry == "." && runtime == "node" && p != nil && literal(p.main) {
+				entry = p.main
+			}
+			src, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, entry))
 			if lang, next := strings.CutPrefix(compiled, "next:"); next {
 				if lang == "typescript" {
 					add(&a.Evidence, "ts_compile_output")
@@ -331,11 +375,42 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 				inferNext(a, lang, runtime)
 				return true
 			}
+			if runtime == "node" && len(args) >= 4 && args[1] == "--" && path.Base(args[2]) == "node" {
+				// A JS bootstrap can wrap a generated Next.js server. Only
+				// use the nested command as a hint for a verified build.
+				_, inner := a.files.resolve(ctx.root, absolute(ctx.dir, args[3]))
+				if lang, ok := strings.CutPrefix(inner, "next:"); ok {
+					a.infer(lang, runtime, 1)
+					return true
+				}
+			}
+			if compiled == "ts-bundle" {
+				add(&a.Evidence, "ts_compile_output")
+				a.infer("typescript", runtime, 2)
+				return true
+			}
 			if compiled == "typescript" || typeScriptFile(args[0]) || name == "deno" && denoURL(args[0]) {
 				a.infer("typescript", runtime, 3)
 				if compiled == "typescript" {
 					add(&a.Evidence, "ts_compile_output")
 				}
+				return true
+			}
+			if p != nil && p.svelte && path.Clean(entry) == "build/index.js" {
+				js, ts := regularSource(a, ctx, "src/hooks.server.js"), regularSource(a, ctx, "src/hooks.server.ts")
+				if js != ts {
+					lang := "javascript"
+					if ts {
+						lang = "typescript"
+					}
+					a.infer(lang, runtime, 2)
+
+					return true
+				}
+			}
+			// A generated JS filename alone only proves the runtime.
+			if src == "" && (compiled == "generated" || generatedPath(entry) || !literal(entry) || entry == ".") {
+				a.infer("unknown", runtime, 1)
 				return true
 			}
 		}
@@ -441,10 +516,19 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 		}
 	case "make":
 		makeTarget(a, ctx, args)
+	case "cp", "mv":
+		moveArtifact(a, ctx, name, args)
 	case "cargo", "xx-cargo":
-		if len(args) > 0 && args[0] == "build" {
-			lang, file = "rust", cargoOutput(a, ctx, args[1:], name == "xx-cargo")
+		if len(args) > 0 && args[0] == "auditable" {
+			args = args[1:]
 		}
+		if len(args) > 0 && (args[0] == "build" || args[0] == "zigbuild") {
+			cargoOutputs(a, ctx, args[1:], name == "xx-cargo")
+		}
+	case "esbuild", "tsup", "tsdown":
+		bundle(a, ctx, name, args)
+	case "nx", "turbo":
+		workspaceBuild(ctx, name, args)
 	case "tsc", "nest":
 		if name == "nest" && !slices.Contains(args, "build") {
 			return

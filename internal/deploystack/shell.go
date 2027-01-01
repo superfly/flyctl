@@ -79,7 +79,7 @@ func script(a *analysis, ctx scope, body string, args []string) {
 		a.partial("parse_error")
 		return
 	}
-	sh := shell{a: a, args: args, functions: map[string]*syntax.Stmt{}}
+	sh := shell{a: a, body: body, args: args, functions: map[string]*syntax.Stmt{}}
 	sh.list(ctx, src.Stmts)
 }
 
@@ -115,9 +115,26 @@ func word(parts []syntax.WordPart) string {
 }
 
 type shell struct {
+	body      string
 	a         *analysis
 	args      []string
 	functions map[string]*syntax.Stmt
+}
+
+// Compare opaque Cargo target expressions by spelling only. A different
+// variable or substitution cannot supply the same compiler output.
+func (s *shell) target(part syntax.WordPart) string {
+	switch part.(type) {
+	case *syntax.ParamExp, *syntax.CmdSubst:
+		start, end := part.Pos().Offset(), part.End().Offset()
+		if start < end && end <= uint(len(s.body)) && end-start <= 256 {
+			if text := s.body[start:end]; !strings.ContainsAny(text, "/\\\x00") {
+				return dynamic + text
+			}
+		}
+	}
+
+	return dynamic
 }
 
 func (s *shell) list(ctx scope, stmts []*syntax.Stmt) bool {
@@ -144,6 +161,19 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 		var argv []string
 		for _, arg := range c.Args {
 			v := word(arg.Parts)
+			if ctx.output != nil && v == dynamic && len(argv) > 0 {
+				switch {
+				case argv[0] == "cargo" && argv[len(argv)-1] == "--target" && len(arg.Parts) == 1:
+					v = s.target(arg.Parts[0])
+				case len(argv) == 1 && (argv[0] == "cp" || argv[0] == "mv") && len(arg.Parts) == 3:
+					left, lok := arg.Parts[0].(*syntax.Lit)
+					right, rok := arg.Parts[2].(*syntax.Lit)
+					if lok && rok && left.Value == "target/" && strings.HasPrefix(right.Value, "/") &&
+						literal(right.Value) && path.Clean(right.Value) == right.Value {
+						v = left.Value + s.target(arg.Parts[1]) + right.Value
+					}
+				}
+			}
 			if v == "\x00@" {
 				argv = append(argv, s.args...)
 			} else {
@@ -210,6 +240,11 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 			s.stmt(&right, c.Y)
 		}
 	case *syntax.IfClause:
+		// If every arm forwards the supplied command with exec, earlier setup commands are helpers.
+		// Keep all arms' actual launch predictions at equal precedence.
+		if ctx.phase == "startup" && !ctx.conditional && len(s.args) > 0 && execDispatch(c) {
+			s.a.prediction = s.a.base
+		}
 		// An exhaustive dispatcher in which every arm execs or exits
 		// cannot fall through to a trailing fallback command.
 		terminal := true
@@ -235,6 +270,24 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 		s.list(*ctx, c.Stmts)
 	case *syntax.Subshell:
 		s.list(*ctx, c.Stmts)
+	}
+
+	return false
+}
+
+func execDispatch(c *syntax.IfClause) bool {
+	for ; c != nil; c = c.Else {
+		if len(c.Then) == 0 {
+			return false
+		}
+		stmt := c.Then[len(c.Then)-1]
+		cmd, ok := stmt.Cmd.(*syntax.CallExpr)
+		if !ok || stmt.Background || len(cmd.Args) < 2 || cmd.Args[0].Lit() != "exec" || word(cmd.Args[len(cmd.Args)-1].Parts) != "\x00@" {
+			return false
+		}
+		if len(c.Cond) == 0 {
+			return true
+		}
 	}
 
 	return false

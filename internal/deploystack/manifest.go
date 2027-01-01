@@ -14,10 +14,10 @@ import (
 )
 
 type project struct {
-	launchers []string
-	next      bool
-	name      string
-	scripts   map[string]string
+	launchers    []string
+	next, svelte bool
+	name, main   string
+	scripts      map[string]string
 }
 
 // Keys are exact ecosystem names. Values are fixed wire IDs. Never export a
@@ -61,8 +61,10 @@ func manifest(a *analysis, ctx scope, name string) *project {
 	switch name {
 	case "package.json", "composer.json":
 		var pkg struct {
-			Scripts      map[string]string
-			Dependencies map[string]any
+			Main            string
+			Scripts         map[string]string
+			Dependencies    map[string]any
+			DevDependencies map[string]any
 		}
 		if name == "composer.json" {
 			// Composer scripts may also be arrays. Only read require.
@@ -71,8 +73,13 @@ func manifest(a *analysis, ctx scope, name string) *project {
 			deps = slices.Collect(maps.Keys(php.Require))
 		} else {
 			err = json.Unmarshal(data, &pkg)
+			p.main = pkg.Main
 			p.scripts = pkg.Scripts
 			_, p.next = pkg.Dependencies["next"]
+			_, p.svelte = pkg.Dependencies["@sveltejs/kit"]
+			if !p.svelte {
+				_, p.svelte = pkg.DevDependencies["@sveltejs/kit"]
+			}
 			deps = slices.Collect(maps.Keys(pkg.Dependencies))
 		}
 	case "pyproject.toml", "Pipfile", "Cargo.toml":
@@ -259,6 +266,24 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	if len(args) == 0 {
 		return
 	}
+	if ctx.output != nil && id == "pnpm" && slices.Equal(args, []string{"-r", "build"}) {
+		workspaceBuild(ctx, id, args)
+		return
+	}
+	// Bun accepts runtime flags before a file or "run". A preload is
+	// not the application entrypoint.
+	if id == "bun" {
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			key, _, inline := strings.Cut(args[0], "=")
+			if key != "--preload" && key != "-r" {
+				break
+			}
+			args = args[1:]
+			if !inline && len(args) > 0 {
+				args = args[1:]
+			}
+		}
+	}
 	// Selectors may precede or follow a script name. Do not apply a
 	// selector to the root manifest or parse flags passed to a script.
 	var selected string
@@ -317,7 +342,8 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 
 		return
 	}
-	if args[0] == "run" || args[0] == "run-script" {
+	shorthand := args[0] != "run" && args[0] != "run-script"
+	if !shorthand {
 		args = args[1:]
 	} else if id == "npm" && args[0] != "start" && args[0] != "test" {
 		return
@@ -327,6 +353,10 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	}
 	key := args[0]
 	if p == nil || p.scripts[key] == "" {
+		if shorthand && (id == "pnpm" || id == "yarn") && ctx.output != nil && (key == "nx" || key == "turbo" || key == "tsup" || key == "esbuild") {
+			compile(a, ctx, key, args[1:])
+			return
+		}
 		if id == "bun" && ctx.phase == "startup" && slices.Contains([]string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cts"}, path.Ext(key)) {
 			runtimeCommand(a, ctx, id, args)
 			return

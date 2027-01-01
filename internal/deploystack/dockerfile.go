@@ -2,6 +2,7 @@ package deploystack
 
 import (
 	"bytes"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 type image struct {
 	entrySet                  bool
+	dirs                      map[string]string
 	root                      *layer
 	dir, base                 string
 	releaseDir, releaseName   string
@@ -29,6 +31,7 @@ type graph struct {
 	aliases map[string]int
 	target  int
 	shipped map[int]bool
+	args    map[string]string
 }
 
 // Expand only literal global ARG defaults in FROM. Command substitutions,
@@ -72,7 +75,7 @@ func dockerfile(a *analysis, in Input) {
 			}
 		}
 	}
-	g := graph{a: a, stages: stages, target: len(stages) - 1, aliases: map[string]int{}, built: map[int]*image{}}
+	g := graph{a: a, args: in.BuildArgs, stages: stages, target: len(stages) - 1, aliases: map[string]int{}, built: map[int]*image{}}
 	for i, s := range stages {
 		if s.Name != "" {
 			g.aliases[strings.ToLower(s.Name)] = i
@@ -179,9 +182,10 @@ func (g *graph) build(index int) *image {
 		return built
 	}
 	s := g.stages[index]
-	img := &image{base: s.BaseName, dir: "/", shell: []string{"/bin/sh", "-c"}}
+	img := &image{dirs: map[string]string{}, base: s.BaseName, dir: "/", shell: []string{"/bin/sh", "-c"}}
 	if parent := g.previous(s.BaseName, index); parent != nil {
 		*img = *parent
+		img.dirs = maps.Clone(parent.dirs)
 	} else if officialBase(s.BaseName, "golang") || officialBase(s.BaseName, "library/golang") {
 		img.dir = "/go"
 	}
@@ -192,12 +196,23 @@ func (g *graph) build(index int) *image {
 			break
 		}
 		switch c := inst.(type) {
-		case *instructions.WorkdirCommand:
-			dir := c.Path
-			if len(dir) >= 2 && (dir[0] == '"' || dir[0] == '\'') && dir[0] == dir[len(dir)-1] {
-				dir = dir[1 : len(dir)-1]
+		case *instructions.ArgCommand:
+			for _, arg := range c.Args {
+				value, override := g.args[arg.Key]
+				if !override && arg.Value != nil {
+					value = *arg.Value
+				}
+				img.dirs[arg.Key] = directoryPath(value, img.dirs)
 			}
-			img.dir = absolute(img.dir, dir)
+		case *instructions.EnvCommand:
+			// Values within one ENV see the previous instruction's values.
+			next := make(map[string]string, len(c.Env))
+			for _, kv := range c.Env {
+				next[kv.Key] = directoryPath(kv.Value, img.dirs)
+			}
+			maps.Copy(img.dirs, next)
+		case *instructions.WorkdirCommand:
+			img.dir = absolute(img.dir, directoryPath(c.Path, img.dirs))
 			if img.dir == "" {
 				g.a.partial("dynamic_path")
 			}
@@ -234,6 +249,27 @@ func (g *graph) build(index int) *image {
 	return img
 }
 
+// Resolve only a leading path component with a literal absolute value.
+// Never substitute into commands or local build-context source names.
+func directoryPath(s string, dirs map[string]string) string {
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		s = s[1 : len(s)-1]
+	}
+	if !strings.HasPrefix(s, "$") {
+		return s
+	}
+	head, _, _ := strings.Cut(s, "/")
+	key := strings.TrimPrefix(head, "$")
+	if strings.HasPrefix(key, "{") && strings.HasSuffix(key, "}") {
+		key = key[1 : len(key)-1]
+	}
+	if v := dirs[key]; path.IsAbs(v) && literal(v) && len(v) <= 4096-len(s) {
+		return v + s[len(head):]
+	}
+
+	return s
+}
+
 func argv(shell []string, c instructions.ShellDependantCmdLine) []string {
 	if c.PrependShell && (len(shell) == 0 || !shellName(path.Base(shell[0]))) {
 		return []string{dynamic}
@@ -246,7 +282,7 @@ func argv(shell []string, c instructions.ShellDependantCmdLine) []string {
 }
 
 func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
-	dst := absolute(img.dir, c.DestPath)
+	dst := absolute(img.dir, directoryPath(c.DestPath, img.dirs))
 	pm, err := newExclusions(c.ExcludePatterns)
 	if err != nil || dst == "" || len(c.SourceContents) > 0 || c.Parents {
 		g.a.partial("dynamic_path")
@@ -267,6 +303,9 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 		}
 	}
 	for _, src := range c.SourcePaths {
+		if from != nil {
+			src = directoryPath(src, img.dirs)
+		}
 		if !g.a.step() {
 			break
 		}
@@ -281,10 +320,11 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 
 			continue
 		}
-		// Resolve only a single basename against a trailing wildcard.
-		if pm == nil && strings.HasSuffix(src, "/*") && strings.HasSuffix(c.DestPath, "/") && literal(strings.TrimSuffix(src, "*")) {
-			l.star = true
-			src = strings.TrimSuffix(src, "*")
+		// Resolve a requested basename without enumerating wildcard matches.
+		if dir, leaf := path.Split(src); pm == nil && strings.Count(leaf, "*") == 1 &&
+			(strings.HasSuffix(c.DestPath, "/") || dst == img.dir) && literal(strings.Replace(src, "*", "x", 1)) {
+			l.pattern = leaf
+			src = dir + "."
 		}
 		if !literal(src) || strings.Contains("/"+src+"/", "/../") {
 			l.external = true
@@ -310,7 +350,7 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 				}
 			}
 		}
-		if l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir || (img.base != "scratch" && slices.Contains(executableDirs, dst))) {
+		if l.pattern == "" && l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir || (img.base != "scratch" && slices.Contains(executableDirs, dst))) {
 			dir := strings.HasSuffix(src, "/") || strings.HasSuffix(l.src, "/.next/standalone")
 			if from != nil {
 				dir = dir || from.dir == l.src || g.a.files.directory(from.root, l.src)

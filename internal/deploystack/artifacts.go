@@ -92,7 +92,7 @@ func makeTarget(a *analysis, ctx scope, args []string) {
 			active = strings.TrimSpace(line) == args[0]+":"
 			continue
 		}
-		if !active || strings.ContainsAny(line, "$;|&`\\") {
+		if !active || strings.ContainsAny(line, ";|&`\\") {
 			continue
 		}
 		line = strings.TrimSpace(strings.TrimPrefix(line, "\t@"))
@@ -104,32 +104,82 @@ func makeTarget(a *analysis, ctx scope, args []string) {
 			line = strings.TrimSpace(rest)
 		}
 		if strings.HasPrefix(line, "go build ") || line == "go build" {
+			// A dynamic linker flag does not obscure a literal -o. Do not
+			// infer an implicit binary name from a variable recipe.
+			if strings.Contains(line, "$") && !strings.Contains(line, " -o ") {
+				continue
+			}
 			script(a, ctx, line, nil)
 		}
 	}
 }
 
-func cargoOutput(a *analysis, ctx scope, args []string, cross bool) string {
-	p := manifest(a, ctx, "Cargo.toml")
-	bin := option(args, "--bin")
-	selected := option(args, "--package", "-p")
-	if bin == "" && p != nil && (selected == "" || selected == p.name) {
-		bin = p.name
+// Track only named compiler artifacts. A plain shell copy never grants
+// access to additional host files. In particular, don't parse a cp source
+// as a new Docker context path.
+func moveArtifact(a *analysis, ctx scope, cmd string, args []string) {
+	if len(args) != 2 || strings.HasPrefix(args[0], "-") || strings.HasPrefix(args[1], "-") {
+		return
 	}
-	if !literal(bin) || strings.Contains(bin, "/") || bin == "." || bin == ".." {
-		return ""
+	src, dst := absolute(ctx.dir, args[0]), absolute(ctx.dir, args[1])
+	if dst == "" {
+		return
+	}
+	// Preserve the shape of one opaque Cargo target component. This path
+	// is compared against compiler output only, never used for file IO.
+	if strings.HasPrefix(args[0], "target/"+dynamic+"$") && ctx.dir != "" {
+		src = path.Join(ctx.dir, args[0])
+	}
+	if src == "" {
+		return
+	}
+	if strings.HasSuffix(args[1], "/") || dst == ctx.dir {
+		dst = path.Join(dst, path.Base(src))
+	}
+	_, kind := a.files.resolve(ctx.output.root, src)
+	if !slices.Contains([]string{"go", "rust", "cross-rust", "csharp", "fsharp", "ts-bundle"}, kind) {
+		return
+	}
+	if cmd == "mv" && src != dst {
+		ctx.output.root = &layer{prev: ctx.output.root, dst: src, external: true}
+	}
+	ctx.output.root = &layer{prev: ctx.output.root, dst: dst, compiled: kind}
+}
+
+// cargo zigbuild can name multiple targets and binaries. Never attribute
+// an arbitrary file in the output directory to a Rust build.
+func cargoOutputs(a *analysis, ctx scope, args []string, cross bool) {
+	p := manifest(a, ctx, "Cargo.toml")
+	var bins, targets []string
+	for i := 0; i < len(args); i++ {
+		k, v, inline := strings.Cut(args[i], "=")
+		if k != "--bin" && k != "--target" {
+			continue
+		}
+		if !inline && i+1 < len(args) {
+			i++
+			v = args[i]
+		}
+		if v == "" || strings.HasPrefix(v, "-") || strings.Contains(v, "/") || v == "." || v == ".." {
+			return
+		}
+		if k == "--target" {
+			targets = append(targets, v)
+		} else {
+			bins = append(bins, v)
+		}
+	}
+	selected := option(args, "--package", "-p")
+	if len(bins) == 0 && p != nil && (selected == "" || selected == p.name) {
+		bins = []string{p.name}
 	}
 	dir := option(args, "--target-dir")
 	if dir == "" {
 		dir = "target"
 	}
-	if cross {
-		// Cross builds often use a dynamic target triple and a symlink
-		// to the output profile. Require a matching target tree and binary.
-		if dst := absolute(ctx.dir, dir); dst != "" {
-			ctx.output.root = &layer{prev: ctx.output.root, dst: dst, src: bin, compiled: "cross-rust"}
-		}
-		return ""
+	dst := absolute(ctx.dir, dir)
+	if dst == "" {
+		return
 	}
 	profile := option(args, "--profile")
 	switch {
@@ -138,8 +188,34 @@ func cargoOutput(a *analysis, ctx scope, args []string, cross bool) string {
 	case profile == "" || profile == "dev":
 		profile = "debug"
 	}
-
-	return path.Join(dir, option(args, "--target"), profile, bin)
+	if len(targets) == 0 {
+		targets = []string{""}
+	}
+	for _, bin := range bins {
+		if !literal(bin) || strings.Contains(bin, "/") || bin == "." || bin == ".." {
+			continue
+		}
+		if cross {
+			ctx.output.root = &layer{prev: ctx.output.root, dst: dst, src: bin, compiled: "cross-rust"}
+			continue
+		}
+		if !literal(profile) || strings.Contains(profile, "/") || profile == "." || profile == ".." {
+			continue
+		}
+		for _, target := range targets {
+			if !a.step() {
+				return
+			}
+			kind := "rust"
+			if strings.HasPrefix(target, dynamic+"$") {
+				kind = "cross-rust"
+			} else if target != "" && !literal(target) {
+				continue
+			}
+			file := path.Join(dst, target, profile, bin)
+			ctx.output.root = &layer{prev: ctx.output.root, dst: file, compiled: kind}
+		}
+	}
 }
 
 func dotnetProject(a *analysis, ctx scope, args []string) {
@@ -165,7 +241,15 @@ func dotnetProject(a *analysis, ctx scope, args []string) {
 	if len(args) == 0 || args[0] != "publish" {
 		return
 	}
-	dst := absolute(ctx.dir, option(args, "-o", "--output"))
+	out := option(args, "-o", "--output")
+	if out == "" && file != "" {
+		config, framework := option(args, "-c", "--configuration"), option(args, "-f", "--framework")
+		if !literal(config) || !literal(framework) || strings.Contains(config+framework, "/") || option(args, "-r", "--runtime") != "" {
+			return
+		}
+		out = path.Join(path.Dir(file), "bin", config, framework)
+	}
+	dst := absolute(ctx.dir, out)
 	if dst == "" {
 		return
 	}

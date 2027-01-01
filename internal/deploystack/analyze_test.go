@@ -18,7 +18,7 @@ func analyze(t *testing.T, in Input) summary {
 		t.Fatalf("invalid summary: %s", raw)
 	}
 	var s summary
-	if err := json.Unmarshal([]byte(raw), &s); err != nil || s.Schema != 1 || s.Rules != 2 {
+	if err := json.Unmarshal([]byte(raw), &s); err != nil || s.Schema != 1 || s.Rules != 3 {
 		t.Fatalf("bad wire format: %s (%v)", raw, err)
 	}
 
@@ -305,7 +305,9 @@ CMD ["node","--enable-source-maps","dist/main.js"]`),
 	}
 	in.Context.(fstest.MapFS)["src/package.json"] = &fstest.MapFile{Data: []byte(`{"dependencies":{"next":"1"}}`)}
 	s = analyze(t, in)
-	if s.Language != "javascript" || !slices.Equal(s.Frameworks, []string{"nextjs"}) {
+	// The replacement removes the build script. Only Node is known
+	// from the generated dist/main.js path.
+	if s.Language != "unknown" || s.Runtime != "node" || !slices.Equal(s.Frameworks, []string{"nextjs"}) {
 		t.Fatalf("replacement: %+v", s)
 	}
 }

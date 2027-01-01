@@ -140,3 +140,51 @@ func TestReleaseWrapper(t *testing.T) {
 		}
 	}
 }
+
+// Ensure staging copies, renamed binaries and cross-target releases follow
+// only selected compiler outputs through the final stage.
+func TestStagedArtifacts(t *testing.T) {
+	for _, tc := range []struct{ build, src, want string }{
+		{"go build -o svc && cp svc /out/", "/out/svc", "go"},
+		{"go build -o svc && mv svc /out/api", "/src/svc", "unknown"},
+		{"go build -o svc && cp other /out/api", "/out/api", "unknown"},
+		{"cargo zigbuild --bin server --bin worker --target t1 --target t2 --release", "/src/target/t2/release/worker", "rust"},
+		{"cargo zigbuild --bin server --target t1 --release", "/src/target/t2/release/server", "unknown"},
+		{"cargo auditable zigbuild --bin server --release --target $(cat target.txt) && cp target/$(cat target.txt)/release/server /out/api", "/out/api", "rust"},
+		{"cargo build --bin server --release --target $ARCH && cp target/$OTHER/release/server /out/api", "/out/api", "unknown"},
+		{"cargo build --bin server --release --target $ARCH && cp target/$ARCH/release/worker /out/api", "/out/api", "unknown"},
+		{"make server", "/src/api", "go"},
+		{"dotnet publish src/api.csproj -c Release -f net9.0", "/src/src/bin/Release/net9.0/api", "csharp"},
+	} {
+		in := Input{Dockerfile: []byte("FROM alpine AS build\nWORKDIR /src\nCOPY . .\nRUN " + tc.build +
+			"\nFROM scratch\nARG ROOT=/app\nCOPY --from=build " + tc.src + " ${ROOT}/bin\nCMD [\"/app/bin\"]"),
+			Context: fixture(map[string]string{"Makefile": "server:\n\tGOOS=$(OS) go build -ldflags \"$(FLAGS)\" -o api .\n"})}
+		if s := analyze(t, in); s.Language != tc.want {
+			t.Errorf("%s: %+v", tc.build, s)
+		}
+	}
+}
+
+// Ensure later copies and effective build arguments win over declarations
+// made when the compiler output was staged.
+func TestArtifactReplacement(t *testing.T) {
+	in := Input{Dockerfile: []byte(`FROM alpine AS build
+WORKDIR /src
+RUN go build -o api ./cmd/api && cp api /out/
+FROM alpine
+ARG PREFIX=/usr/bin
+COPY --from=build /out/api ${PREFIX}/web
+COPY replacement /usr/bin/web
+CMD ["/usr/bin/web"]`), Context: fixture(map[string]string{"replacement": "#!/bin/sh\nexec python app.py"})}
+	if s := analyze(t, in); s.Language != "python" {
+		t.Fatal(s)
+	}
+	in.Excludes = []string{"replacement"}
+	if s := analyze(t, in); s.Language != "go" {
+		t.Fatal(s)
+	}
+	in.BuildArgs = map[string]string{"PREFIX": "/opt"}
+	if s := analyze(t, in); s.Language != "unknown" {
+		t.Fatal(s)
+	}
+}

@@ -16,7 +16,7 @@ import (
 type Input struct {
 	Dockerfile []byte
 	Target     string
-	BuildArgs  map[string]string // Effective overrides for global FROM arguments only.
+	BuildArgs  map[string]string // Effective build argument overrides.
 	Context    fs.FS
 	Excludes   []string
 	Processes  [][]string
@@ -71,7 +71,7 @@ func Analyze(in Input) string {
 	a := &analysis{
 		steps: 2048, bytesLeft: 1 << 20,
 		summary: summary{
-			Schema: 1, Rules: 2, Source: "dockerfile", Analysis: "complete",
+			Schema: 1, Rules: 3, Source: "dockerfile", Analysis: "complete",
 			prediction: prediction{Language: "unknown", Runtime: "unknown", Confidence: "unknown"},
 		},
 	}
