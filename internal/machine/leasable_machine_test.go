@@ -787,6 +787,59 @@ func TestWaitForSmokeChecksToPass_NotFoundThenFoundPassesAtDeadline(t *testing.T
 	assert.Greater(t, calls.Load(), int32(1))
 }
 
+// TestSmokeCheckStopsReadingAfterWindow verifies that smoke checks don't ask for
+// the machine again once the window has closed or the deploy is canceled.
+func TestSmokeCheckStopsReadingAfterWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		getErr    error
+		cancelAt  time.Duration
+		wantErr   string
+		wantWait  time.Duration
+		wantReads int
+	}{
+		{name: "passes", wantWait: smokeWindow, wantReads: 4},
+		{name: "never found", getErr: notFoundErr(), wantErr: "machine not found", wantWait: smokeWindow, wantReads: 4},
+		{name: "canceled", cancelAt: 4 * time.Second, wantErr: "context canceled", wantWait: 4 * time.Second, wantReads: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				begin := time.Now()
+				reads := 0
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					reads++
+					assert.NoError(t, ctx.Err(), "read sent after the smoke check window")
+					if tc.getErr != nil {
+						return nil, tc.getErr
+					}
+
+					return &fly.Machine{ID: id, State: fly.MachineStateStarted, Events: []*fly.MachineEvent{
+						{Type: "start", Timestamp: begin.UnixMilli()},
+						{Type: "launch", Timestamp: begin.Add(-time.Second).UnixMilli()},
+					}}, nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				// Reads at 0, 3, 6 and 9 seconds, so the window closes during a delay.
+				lm.retryDelay = func(time.Duration) time.Duration { return 3 * time.Second }
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.cancelAt > 0 {
+					time.AfterFunc(tc.cancelAt, cancel)
+				}
+
+				err := lm.waitForSmokeChecks(ctx)
+				if tc.wantErr != "" {
+					assert.ErrorContains(t, err, tc.wantErr)
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, tc.wantWait, time.Since(begin))
+				assert.Equal(t, tc.wantReads, reads)
+			})
+		})
+	}
+}
+
 // TestReleaseLease_CanceledContext verifies that a lease is still released
 // when the caller's context was already canceled, e.g. by Ctrl-C.
 func TestReleaseLease_CanceledContext(t *testing.T) {
