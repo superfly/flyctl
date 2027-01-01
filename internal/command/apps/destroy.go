@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag/completion"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -86,7 +88,12 @@ func RunDestroy(ctx context.Context) error {
 
 		app, err := flapsClient.GetApp(ctx, appName)
 		if err != nil {
-			return err
+			code := tracing.WorkflowErrorAppLookup
+			if errors.Is(err, flaps.ErrFlapsNotFound) {
+				code = tracing.WorkflowErrorAppNotFound
+			}
+
+			return tracing.WithWorkflowErrorFallback(fmt.Errorf("looking up app %s: %w", appName, err), code)
 		}
 		org, err := uiexutil.AppOrganization(ctx, app)
 		if err != nil {

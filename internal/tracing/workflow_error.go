@@ -119,6 +119,7 @@ const (
 	WorkflowErrorAppNameInvalid
 	WorkflowErrorMPGVersionInvalid
 	WorkflowErrorMPGPsqlIO
+	WorkflowErrorAppNotFound
 )
 
 func (code WorkflowErrorCode) String() string {
@@ -216,6 +217,7 @@ func (code WorkflowErrorCode) String() string {
 		"app_name_invalid",
 		"mpg_version_invalid",
 		"mpg_psql_io_failed",
+		"app_not_found",
 	}
 	if code < 0 || int(code) >= len(names) {
 		return names[WorkflowErrorUnknown]
