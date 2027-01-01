@@ -1230,14 +1230,17 @@ func TestWaitRecoveryAfterServerTimeout(t *testing.T) {
 // Ensure a slow but valid first response can still win, and a quick
 // transient error does not use up recovery for a later stalled read.
 func TestSmokeSlowStatus(t *testing.T) {
-	for _, tc := range []string{"slow success", "slow success with failed recovery", "transient then stall", "empty response"} {
+	for _, tc := range []string{"slow success", "slow success with failed recovery", "recovery dial failed", "transient then stall", "empty response"} {
 		t.Run(tc, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var calls atomic.Int32
 				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
 					n := calls.Add(1)
 					switch tc {
-					case "slow success", "slow success with failed recovery":
+					case "slow success", "slow success with failed recovery", "recovery dial failed":
+						if tc == "recovery dial failed" && flapsutil.IsFreshRead(ctx) {
+							return nil, &net.OpError{Op: "dial", Err: errors.New("no route to host")}
+						}
 						if tc == "slow success with failed recovery" && flapsutil.IsFreshRead(ctx) {
 							return nil, &flaps.FlapsError{ResponseStatusCode: 503}
 						}
@@ -1311,4 +1314,31 @@ func TestSmokeRecoveryErrors(t *testing.T) {
 			assert.GreaterOrEqual(t, fresh.Load(), int32(2))
 		})
 	}
+}
+
+// Ensure a recovery 404 after a confirmed start gets the reserved final
+// check even if waiting for the next retry would exhaust the window.
+func TestSmokeLateRecoveryMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
+		var pooled, fresh atomic.Int32
+		client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+			if flapsutil.IsFreshRead(ctx) {
+				if fresh.Add(1) == 1 {
+					return nil, notFoundErr()
+				}
+				return &target, nil
+			}
+			if pooled.Add(1) == 1 {
+				return &target, nil
+			}
+			<-ctx.Done()
+
+			return nil, ctx.Err()
+		}}
+		lm := newTestLeasableMachine(client, &target)
+		lm.retryDelay = func(time.Duration) time.Duration { return 8 * time.Second }
+		assert.NoError(t, lm.waitForSmokeChecks(t.Context()))
+		assert.Equal(t, int32(2), fresh.Load())
+	})
 }

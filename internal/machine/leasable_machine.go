@@ -543,7 +543,7 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 // A slow response can still be valid. Give it the full window while
 // allowing one overlapping GET on a separate connection. Once the second
 // GET starts the caller cancels the losing read and retires this pool.
-func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline time.Time, b *backoff.Backoff) (*fly.Machine, error, bool) {
+func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline time.Time, b *backoff.Backoff, observed bool) (*fly.Machine, error, bool) {
 	type result struct {
 		m   *fly.Machine
 		err error
@@ -577,15 +577,20 @@ func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline ti
 			if ctx.Err() != nil && lastErr != nil {
 				return nil, lastErr, true
 			}
-			if !isNotFoundErr(r.err) && !flapsutil.IsTransientFlapsError(r.err) {
+			// Let the outer loop reserve its final version check after a late
+			// lookup miss. A transport error on one connection cannot rule out
+			// a successful answer on the other.
+			var apiErr *flaps.FlapsError
+			if r.err == nil || (observed && isMachineLookupMiss(r.err)) ||
+				(errors.As(r.err, &apiErr) && apiErr.ResponseStatusCode >= 400 && !isNotFoundErr(r.err) && !flapsutil.IsTransientFlapsError(r.err)) {
 				return r.m, r.err, true
 			}
 			if lastErr == nil || isNotFoundErr(r.err) {
 				lastErr = r.err
 			}
-			if retry != nil {
+			if retry != nil { // Both attempts failed.
 				return nil, lastErr, true
-			} // Both attempts failed.
+			}
 			retry = time.After(lm.nextRetryDelay(b))
 		case <-retry:
 			if ctx.Err() != nil {
@@ -643,7 +648,7 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 				machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
 			} else {
 				var recovered bool
-				machine, err, recovered = lm.smokeRead(readCtx, target.ID, deadline, b)
+				machine, err, recovered = lm.smokeRead(readCtx, target.ID, deadline, b, observed)
 				if recovered {
 					stopReads()
 					// Canceling an HTTP/2 stream leaves its connection in the pool.
