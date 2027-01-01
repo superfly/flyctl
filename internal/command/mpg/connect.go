@@ -34,6 +34,10 @@ required. In a terminal, you also pick the user and database unless you pass
 --username and --database; otherwise the cluster's default credentials and
 database are used.
 
+A user limited to some databases is offered only those. Without
+--database, connect uses the cluster's default database when the user can
+reach it, or the user's only database.
+
 Press Ctrl+C to cancel a running query, and Ctrl+C twice within two
 seconds to end the session. To connect with another client, use
 ` + "`fly mpg proxy`" + `.

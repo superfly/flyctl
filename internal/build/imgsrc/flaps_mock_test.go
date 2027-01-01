@@ -58,6 +58,20 @@ func (mr *MockFlapsClientMockRecorder) AcquireLease(ctx, appName, machineID, ttl
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AcquireLease", reflect.TypeOf((*MockFlapsClient)(nil).AcquireLease), ctx, appName, machineID, ttl)
 }
 
+// AddManagedPostgresRoleMember mocks base method.
+func (m *MockFlapsClient) AddManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddManagedPostgresRoleMember", ctx, id, role, member)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AddManagedPostgresRoleMember indicates an expected call of AddManagedPostgresRoleMember.
+func (mr *MockFlapsClientMockRecorder) AddManagedPostgresRoleMember(ctx, id, role, member any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddManagedPostgresRoleMember", reflect.TypeOf((*MockFlapsClient)(nil).AddManagedPostgresRoleMember), ctx, id, role, member)
+}
+
 // AppNameAvailable mocks base method.
 func (m *MockFlapsClient) AppNameAvailable(ctx context.Context, name string) (bool, error) {
 	m.ctrl.T.Helper()
@@ -221,6 +235,21 @@ func (mr *MockFlapsClientMockRecorder) CreateManagedPostgresDatabase(ctx, id, re
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateManagedPostgresDatabase", reflect.TypeOf((*MockFlapsClient)(nil).CreateManagedPostgresDatabase), ctx, id, req)
 }
 
+// CreateManagedPostgresRole mocks base method.
+func (m *MockFlapsClient) CreateManagedPostgresRole(ctx context.Context, id, name string) (flaps.ManagedPostgresRole, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateManagedPostgresRole", ctx, id, name)
+	ret0, _ := ret[0].(flaps.ManagedPostgresRole)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CreateManagedPostgresRole indicates an expected call of CreateManagedPostgresRole.
+func (mr *MockFlapsClientMockRecorder) CreateManagedPostgresRole(ctx, id, name any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateManagedPostgresRole", reflect.TypeOf((*MockFlapsClient)(nil).CreateManagedPostgresRole), ctx, id, name)
+}
+
 // CreateManagedPostgresUser mocks base method.
 func (m *MockFlapsClient) CreateManagedPostgresUser(ctx context.Context, id string, req flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
 	m.ctrl.T.Helper()
@@ -376,6 +405,20 @@ func (m *MockFlapsClient) DeleteManagedPostgresCluster(ctx context.Context, id s
 func (mr *MockFlapsClientMockRecorder) DeleteManagedPostgresCluster(ctx, id any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteManagedPostgresCluster", reflect.TypeOf((*MockFlapsClient)(nil).DeleteManagedPostgresCluster), ctx, id)
+}
+
+// DeleteManagedPostgresRole mocks base method.
+func (m *MockFlapsClient) DeleteManagedPostgresRole(ctx context.Context, id, role string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteManagedPostgresRole", ctx, id, role)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteManagedPostgresRole indicates an expected call of DeleteManagedPostgresRole.
+func (mr *MockFlapsClientMockRecorder) DeleteManagedPostgresRole(ctx, id, role any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteManagedPostgresRole", reflect.TypeOf((*MockFlapsClient)(nil).DeleteManagedPostgresRole), ctx, id, role)
 }
 
 // DeleteManagedPostgresUser mocks base method.
@@ -927,6 +970,21 @@ func (mr *MockFlapsClientMockRecorder) ListFlyAppsMachines(ctx, appName any) *go
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListFlyAppsMachines", reflect.TypeOf((*MockFlapsClient)(nil).ListFlyAppsMachines), ctx, appName)
 }
 
+// ListManagedPostgresAccess mocks base method.
+func (m *MockFlapsClient) ListManagedPostgresAccess(ctx context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListManagedPostgresAccess", ctx, id, grantee)
+	ret0, _ := ret[0].([]flaps.ManagedPostgresAccess)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListManagedPostgresAccess indicates an expected call of ListManagedPostgresAccess.
+func (mr *MockFlapsClientMockRecorder) ListManagedPostgresAccess(ctx, id, grantee any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListManagedPostgresAccess", reflect.TypeOf((*MockFlapsClient)(nil).ListManagedPostgresAccess), ctx, id, grantee)
+}
+
 // ListManagedPostgresBackups mocks base method.
 func (m *MockFlapsClient) ListManagedPostgresBackups(ctx context.Context, id string) ([]flaps.ManagedPostgresBackup, error) {
 	m.ctrl.T.Helper()
@@ -1002,6 +1060,36 @@ func (mr *MockFlapsClientMockRecorder) ListManagedPostgresPlans(ctx, orgSlug any
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListManagedPostgresPlans", reflect.TypeOf((*MockFlapsClient)(nil).ListManagedPostgresPlans), ctx, orgSlug)
 }
 
+// ListManagedPostgresRoleMembers mocks base method.
+func (m *MockFlapsClient) ListManagedPostgresRoleMembers(ctx context.Context, id, role string) ([]flaps.ManagedPostgresRoleMember, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListManagedPostgresRoleMembers", ctx, id, role)
+	ret0, _ := ret[0].([]flaps.ManagedPostgresRoleMember)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListManagedPostgresRoleMembers indicates an expected call of ListManagedPostgresRoleMembers.
+func (mr *MockFlapsClientMockRecorder) ListManagedPostgresRoleMembers(ctx, id, role any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListManagedPostgresRoleMembers", reflect.TypeOf((*MockFlapsClient)(nil).ListManagedPostgresRoleMembers), ctx, id, role)
+}
+
+// ListManagedPostgresRoles mocks base method.
+func (m *MockFlapsClient) ListManagedPostgresRoles(ctx context.Context, id string) (flaps.ManagedPostgresRoleList, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListManagedPostgresRoles", ctx, id)
+	ret0, _ := ret[0].(flaps.ManagedPostgresRoleList)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListManagedPostgresRoles indicates an expected call of ListManagedPostgresRoles.
+func (mr *MockFlapsClientMockRecorder) ListManagedPostgresRoles(ctx, id any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListManagedPostgresRoles", reflect.TypeOf((*MockFlapsClient)(nil).ListManagedPostgresRoles), ctx, id)
+}
+
 // ListManagedPostgresUsers mocks base method.
 func (m *MockFlapsClient) ListManagedPostgresUsers(ctx context.Context, id string) ([]flaps.ManagedPostgresUser, error) {
 	m.ctrl.T.Helper()
@@ -1015,6 +1103,21 @@ func (m *MockFlapsClient) ListManagedPostgresUsers(ctx context.Context, id strin
 func (mr *MockFlapsClientMockRecorder) ListManagedPostgresUsers(ctx, id any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListManagedPostgresUsers", reflect.TypeOf((*MockFlapsClient)(nil).ListManagedPostgresUsers), ctx, id)
+}
+
+// ListManagedPostgresUsersWithSupport mocks base method.
+func (m *MockFlapsClient) ListManagedPostgresUsersWithSupport(ctx context.Context, id string) (flaps.ManagedPostgresUserList, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ListManagedPostgresUsersWithSupport", ctx, id)
+	ret0, _ := ret[0].(flaps.ManagedPostgresUserList)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ListManagedPostgresUsersWithSupport indicates an expected call of ListManagedPostgresUsersWithSupport.
+func (mr *MockFlapsClientMockRecorder) ListManagedPostgresUsersWithSupport(ctx, id any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListManagedPostgresUsersWithSupport", reflect.TypeOf((*MockFlapsClient)(nil).ListManagedPostgresUsersWithSupport), ctx, id)
 }
 
 // ListSecretKeys mocks base method.
@@ -1076,6 +1179,34 @@ func (mr *MockFlapsClientMockRecorder) ReleaseLease(ctx, appName, machineID, non
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseLease", reflect.TypeOf((*MockFlapsClient)(nil).ReleaseLease), ctx, appName, machineID, nonce)
 }
 
+// RemoveManagedPostgresAccess mocks base method.
+func (m *MockFlapsClient) RemoveManagedPostgresAccess(ctx context.Context, id, grantee, database string, schema *string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveManagedPostgresAccess", ctx, id, grantee, database, schema)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveManagedPostgresAccess indicates an expected call of RemoveManagedPostgresAccess.
+func (mr *MockFlapsClientMockRecorder) RemoveManagedPostgresAccess(ctx, id, grantee, database, schema any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveManagedPostgresAccess", reflect.TypeOf((*MockFlapsClient)(nil).RemoveManagedPostgresAccess), ctx, id, grantee, database, schema)
+}
+
+// RemoveManagedPostgresRoleMember mocks base method.
+func (m *MockFlapsClient) RemoveManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RemoveManagedPostgresRoleMember", ctx, id, role, member)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// RemoveManagedPostgresRoleMember indicates an expected call of RemoveManagedPostgresRoleMember.
+func (mr *MockFlapsClientMockRecorder) RemoveManagedPostgresRoleMember(ctx, id, role, member any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveManagedPostgresRoleMember", reflect.TypeOf((*MockFlapsClient)(nil).RemoveManagedPostgresRoleMember), ctx, id, role, member)
+}
+
 // Restart mocks base method.
 func (m *MockFlapsClient) Restart(ctx context.Context, appName string, in fly.RestartMachineInput, nonce string) error {
 	m.ctrl.T.Helper()
@@ -1133,6 +1264,34 @@ func (m *MockFlapsClient) SetAppSecret(ctx context.Context, appName, name, value
 func (mr *MockFlapsClientMockRecorder) SetAppSecret(ctx, appName, name, value any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetAppSecret", reflect.TypeOf((*MockFlapsClient)(nil).SetAppSecret), ctx, appName, name, value)
+}
+
+// SetManagedPostgresAccess mocks base method.
+func (m *MockFlapsClient) SetManagedPostgresAccess(ctx context.Context, id string, req flaps.SetManagedPostgresAccessRequest) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetManagedPostgresAccess", ctx, id, req)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetManagedPostgresAccess indicates an expected call of SetManagedPostgresAccess.
+func (mr *MockFlapsClientMockRecorder) SetManagedPostgresAccess(ctx, id, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetManagedPostgresAccess", reflect.TypeOf((*MockFlapsClient)(nil).SetManagedPostgresAccess), ctx, id, req)
+}
+
+// SetManagedPostgresUserDatabases mocks base method.
+func (m *MockFlapsClient) SetManagedPostgresUserDatabases(ctx context.Context, id, username string, req flaps.SetManagedPostgresUserDatabasesRequest) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetManagedPostgresUserDatabases", ctx, id, username, req)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetManagedPostgresUserDatabases indicates an expected call of SetManagedPostgresUserDatabases.
+func (mr *MockFlapsClientMockRecorder) SetManagedPostgresUserDatabases(ctx, id, username, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetManagedPostgresUserDatabases", reflect.TypeOf((*MockFlapsClient)(nil).SetManagedPostgresUserDatabases), ctx, id, username, req)
 }
 
 // SetMetadata mocks base method.

@@ -58,6 +58,7 @@ organization, use ` + "`fly postgres`" + `.`
 		newDatabases(),
 		newQueries(),
 		newUsers(),
+		newRoles(),
 		newMaintenanceWindow(),
 	)
 

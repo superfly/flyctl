@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"slices"
+	"strings"
 
 	"github.com/logrusorgru/aurora"
 	"github.com/superfly/flyctl/internal/flag"
@@ -25,18 +27,19 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 
 	// Username selection: flag > prompt (if interactive) > empty (use default credentials)
 	username := flag.GetString(ctx, "username")
+	// limited is set when the user is limited to some databases.
+	var limited *mpgv2.User
 	if username == "" && io.IsInteractive() && !options.Scripted() {
 		// Prompt for user selection
-		mpgClient := mpgv2.ClientFromContext(ctx)
-		usersResponse, err := mpgClient.ListUsers(ctx, clusterID)
+		users, err := listUsers(ctx, clusterID)
 		if err != nil {
 			return fmt.Errorf("failed to list users: %w", err)
 		}
 
-		if len(usersResponse.Data) > 0 {
+		if len(users) > 0 {
 			var userOptions []string
-			for _, user := range usersResponse.Data {
-				userOptions = append(userOptions, fmt.Sprintf("%s [%s]", user.Name, user.Role))
+			for _, user := range users {
+				userOptions = append(userOptions, fmt.Sprintf("%s [%s]", user.Name, userRoleLabel(user.Role)))
 			}
 
 			var userIndex int
@@ -45,9 +48,14 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 				return err
 			}
 
-			username = usersResponse.Data[userIndex].Name
+			username = users[userIndex].Name
+			if users[userIndex].DatabasesLimited {
+				limited = &users[userIndex]
+			}
 		}
 		// If no users found, username remains empty and will use default credentials
+	} else if username != "" && flag.GetString(ctx, "database") == "" {
+		limited = connectLimitedUser(ctx, clusterID, username)
 	}
 
 	// Database selection priority: flag > prompt result (if interactive) > credentials.DBName
@@ -56,25 +64,32 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 		db = database
 	} else if io.IsInteractive() && !options.Scripted() {
 		// Prompt for database selection
-		mpgClient := mpgv2.ClientFromContext(ctx)
-		databasesResponse, err := mpgClient.ListDatabases(ctx, clusterID)
-		if err != nil {
-			return fmt.Errorf("failed to list databases: %w", err)
-		}
-
-		if len(databasesResponse.Data) > 0 {
-			var dbOptions []string
+		var dbOptions []string
+		if limited != nil {
+			// A limited user is offered only what it can reach.
+			if len(limited.Databases) == 0 {
+				return noDatabasesError(limited)
+			}
+			dbOptions = limited.Databases
+		} else {
+			mpgClient := mpgv2.ClientFromContext(ctx)
+			databasesResponse, err := mpgClient.ListDatabases(ctx, clusterID)
+			if err != nil {
+				return fmt.Errorf("failed to list databases: %w", err)
+			}
 			for _, database := range databasesResponse.Data {
 				dbOptions = append(dbOptions, database.Name)
 			}
+		}
 
+		if len(dbOptions) > 0 {
 			var dbIndex int
 			err = prompt.Select(ctx, &dbIndex, "Select database:", "", dbOptions...)
 			if err != nil {
 				return err
 			}
 
-			db = databasesResponse.Data[dbIndex].Name
+			db = dbOptions[dbIndex]
 		}
 	}
 
@@ -86,6 +101,18 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 	}
 
 	maybeWarnNotReady(io.ErrOut, cluster)
+
+	if db == "" {
+		// The cluster's default user can be limited too.
+		if username == "" {
+			limited = connectLimitedUser(ctx, clusterID, credentials.User)
+		}
+		if limited != nil {
+			if db, err = limitedConnectDatabase(limited, credentials.DBName); err != nil {
+				return err
+			}
+		}
+	}
 
 	// We want to handle cancels ourselves, since they can pass through
 	// as query cancellations to psql without killing the proxy.
@@ -111,6 +138,35 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 	connectUrl := buildConnectURL(credentials, db, listenPort)
 
 	return mpgutil.RunPsql(ctx, psqlPath, connectUrl, options)
+}
+
+// connectLimitedUser returns the user called name when it is limited to some
+// databases, and nil otherwise. Connect goes on without the limits when the
+// users can't be listed: Postgres then refuses a database the user can't
+// reach, as it did before.
+func connectLimitedUser(ctx context.Context, clusterID, name string) *mpgv2.User {
+	user, err := findLimitedUser(ctx, clusterID, name)
+	if err != nil {
+		return nil
+	}
+
+	return user
+}
+
+// limitedConnectDatabase picks the database for a limited user when none was
+// asked for: the cluster's default if the user can reach it, else the user's
+// only database.
+func limitedConnectDatabase(user *mpgv2.User, clusterDefault string) (string, error) {
+	switch {
+	case len(user.Databases) == 0:
+		return "", noDatabasesError(user)
+	case slices.Contains(user.Databases, clusterDefault):
+		return clusterDefault, nil
+	case len(user.Databases) == 1:
+		return user.Databases[0], nil
+	default:
+		return "", fmt.Errorf("user %s can connect only to some databases; pass --database with one of: %s", user.Name, strings.Join(user.Databases, ", "))
+	}
 }
 
 // buildConnectURL prefers the selected database over the credential default.

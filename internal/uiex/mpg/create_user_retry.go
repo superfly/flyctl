@@ -50,8 +50,9 @@ func v2CreateUserError(clusterID string, status int, body []byte, retryAfter str
 	return err
 }
 
-// RetryCreateV2User retries only the API's explicit waking-up response, a
-// 409 or 503 carrying clusterWakingMessage.
+// RetryCreateV2User is for the older API, whose responses have a Retry-After
+// header. It retries only the API's explicit waking-up response, a 409 or 503
+// carrying clusterWakingMessage.
 // Each attempt disables the shared HTTP client's automatic retries because
 // an ambiguous response may mean that the user has already been created.
 func RetryCreateV2User[T any](ctx context.Context, create func(context.Context) (T, error)) (T, error) {

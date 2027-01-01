@@ -24,7 +24,10 @@ with --bind-addr and --local-port. The proxy runs until you stop it.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
-required. To open psql directly, use ` + "`fly mpg connect`" + `.`
+required. To open psql directly, use ` + "`fly mpg connect`" + `.
+
+The proxy doesn't choose a user or a database. A user limited to some
+databases can connect only to those.`
 
 		short = "Proxy a local port to a Managed Postgres cluster"
 		usage = "proxy <CLUSTER ID>"

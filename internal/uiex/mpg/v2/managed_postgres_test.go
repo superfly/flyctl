@@ -132,9 +132,7 @@ func TestCreateUserWithRole_ServerSuccessShapes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if res.Data != tc.want {
-				t.Errorf("got %+v, want %+v", res.Data, tc.want)
-			}
+			require.Equal(t, tc.want, res.Data)
 		})
 	}
 }

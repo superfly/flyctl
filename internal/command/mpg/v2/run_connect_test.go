@@ -84,3 +84,49 @@ func TestRunConnectScriptedSkipsPickers(t *testing.T) {
 		})
 	}
 }
+
+func TestLimitedConnectDatabase(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		databases []string
+		want      string
+		wantErr   string
+	}{
+		{name: "none", wantErr: "user analyst can't connect to any database; give it some with fly mpg users set-databases"},
+		{name: "has the default", databases: []string{"app1", "fly-db"}, want: "fly-db"},
+		{name: "exactly one", databases: []string{"app1"}, want: "app1"},
+		{name: "several without the default", databases: []string{"app1", "app2"}, wantErr: "user analyst can connect only to some databases; pass --database with one of: app1, app2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := limitedConnectDatabase(&mpgv2.User{Name: "analyst", DatabasesLimited: true, Databases: tt.databases}, "fly-db")
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestConnectLimitedUser(t *testing.T) {
+	limited := flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: true, Databases: []string{"app1"}}
+	for _, tt := range []struct {
+		name    string
+		user    flaps.ManagedPostgresUser
+		listErr error
+		want    *mpgv2.User
+	}{
+		{name: "the list fails", user: limited, listErr: errors.New("list boom")},
+		{name: "not limited", user: flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleWriter}},
+		{name: "limited", user: limited, want: &mpgv2.User{Name: "analyst", Role: "custom", DatabasesLimited: true, Databases: []string{"app1"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := flapsutil.NewContextWithClient(context.Background(), &mock.FlapsClient{ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+				return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{tt.user}}, tt.listErr
+			}})
+
+			require.Equal(t, tt.want, connectLimitedUser(ctx, "mpg-123", "analyst"))
+		})
+	}
+}
