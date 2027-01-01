@@ -41,7 +41,7 @@ func (md *machineDeployment) verifyDeployUpdate(ctx context.Context, previous, t
 		return ctx.Err()
 	}
 	if readErr != nil || readCtx.Err() != nil || version.ID != target.ID ||
-		version.Version != target.Version || version.InstanceID != target.Version ||
+		version.InstanceID != target.Version || (version.Version != "" && version.Version != target.Version) ||
 		version.Config.Image != target.Config.Image || version.ImageRef.Digest != target.ImageRef.Digest ||
 		version.State != "failed" || len(version.Events) == 0 {
 		return err

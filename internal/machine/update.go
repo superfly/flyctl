@@ -338,8 +338,8 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 			// already own the replacing state.
 			settled := current.State == fly.MachineStateStarted || current.State == fly.MachineStateStopped || current.State == fly.MachineStateSuspended
 			if settled && current.HostStatus == fly.HostStatusOk && current.ID == target.ID && previous.ID == target.ID &&
-				previous.Version != "" && current.Version == previous.Version && current.InstanceID == current.Version &&
-				(previous.InstanceID == "" || previous.InstanceID == current.Version) {
+				currentVersion != "" && current.InstanceID == currentVersion &&
+				(previous.InstanceID == "" || previous.InstanceID == currentVersion) {
 				return nil, false, &FailedCandidateError{err}
 			}
 
