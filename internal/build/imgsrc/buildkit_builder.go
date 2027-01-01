@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/containerd/containerd/api/services/content/v1"
@@ -28,7 +30,10 @@ import (
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/terminal"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var _ imageBuilder = (*BuildkitBuilder)(nil)
@@ -172,6 +177,12 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 		r.addr = fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort)
 		ensureBuilder = true
 	}
+	// Share one budget across agent startup, tunnel probing and Info,
+	// including any fallback. The build itself keeps its caller's context.
+	ctx, cancel := context.WithTimeoutCause(ctx, 90*time.Second, fmt.Errorf("connecting to BuildKit: %w", context.DeadlineExceeded))
+	defer cancel()
+	ctx, span := tracing.GetTracer().Start(ctx, "buildkit.connect")
+	defer span.End()
 	var opts []client.ClientOpt
 	if app != nil {
 		apiClient := flyutil.ClientFromContext(ctx)
@@ -180,18 +191,26 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 			return nil, fmt.Errorf("failed wireguard connection: %w", err)
 		}
 		opts = append(opts, client.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", addr)
+			// The agent acknowledges a connection only after its upstream dial.
+			span.AddEvent("buildkit.dial.start")
+			conn, err := dialer.DialContext(ctx, "tcp", addr)
+			span.AddEvent("buildkit.dial.finish", trace.WithAttributes(attribute.Bool("success", err == nil)))
+			if err != nil {
+				return nil, err
+			}
+
+			return &buildkitConn{Conn: conn, span: span}, nil
 		}))
 	}
 
 	updateProgress(ctx, "Connecting to buildkit daemon at %s...", r.addr)
-	buildkitClient, err := client.New(buildkitTracingContext(ctx), r.addr, opts...)
+	// A direct probe with a WireGuard fallback still needs to try that route.
+	retry := app != nil || !r.connectOverWireguard
+	buildkitClient, fallback, err := probeBuildkit(ctx, r.addr, 25*time.Second, retry, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create buildkit client: %w", err)
-	}
-	_, err = buildkitClient.Info(ctx)
-	if err != nil {
-		_ = buildkitClient.Close()
+		if !fallback || ctx.Err() != nil {
+			return nil, fmt.Errorf("failed to connect to buildkit: %w", err)
+		}
 		if !r.connectOverWireguard {
 			return nil, fmt.Errorf("failed to connect to buildkit at %s: %w", r.addr, err)
 		}
@@ -213,6 +232,57 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 	}
 
 	return buildkitClient, nil
+}
+
+// Record the first response separately from the agent's dial acknowledgment.
+type buildkitConn struct {
+	net.Conn
+	span  trace.Span
+	first sync.Once
+}
+
+func (c *buildkitConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.first.Do(func() { c.span.AddEvent("buildkit.first_byte") })
+	}
+	return n, err
+}
+
+// Only Info is replayable. A failed reconnect must not trigger provisioning
+// or discard the existing builder. The bool permits the legacy route fallback.
+func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retry bool, opts ...client.ClientOpt) (*client.Client, bool, error) {
+	span := trace.SpanFromContext(ctx)
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		c, err := client.New(buildkitTracingContext(ctx), addr, opts...)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to create buildkit client: %w", err)
+		}
+		read, cancel := context.WithTimeout(ctx, timeout)
+		span.AddEvent("buildkit.info.start", trace.WithAttributes(attribute.Int("attempt", attempt)))
+		_, err = c.Info(read)
+		stalled := read.Err() == context.DeadlineExceeded && status.Code(err) == codes.DeadlineExceeded
+		cancel()
+		span.AddEvent("buildkit.info.finish", trace.WithAttributes(attribute.Bool("success", err == nil)))
+		if err == nil {
+			return c, false, nil
+		}
+		_ = c.Close()
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		code := status.Code(err)
+		if code == codes.Unauthenticated || code == codes.PermissionDenied {
+			return nil, false, err
+		}
+		preface := code == codes.Unavailable && strings.Contains(err.Error(), "error reading server preface")
+		if !retry || attempt > 1 || (!preface && !stalled) {
+			return nil, attempt == 1, err
+		}
+	}
 }
 
 func updateProgress(ctx context.Context, msg string, a ...any) {
