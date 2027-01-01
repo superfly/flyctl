@@ -1230,14 +1230,17 @@ func TestWaitRecoveryAfterServerTimeout(t *testing.T) {
 // Ensure a slow but valid first response can still win, and a quick
 // transient error does not use up recovery for a later stalled read.
 func TestSmokeSlowStatus(t *testing.T) {
-	for _, tc := range []string{"slow success", "transient then stall", "empty response"} {
+	for _, tc := range []string{"slow success", "slow success with failed recovery", "transient then stall", "empty response"} {
 		t.Run(tc, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var calls atomic.Int32
 				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
 					n := calls.Add(1)
 					switch tc {
-					case "slow success":
+					case "slow success", "slow success with failed recovery":
+						if tc == "slow success with failed recovery" && flapsutil.IsFreshRead(ctx) {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+						}
 						select {
 						case <-time.After(7 * time.Second):
 						case <-ctx.Done():
@@ -1258,6 +1261,7 @@ func TestSmokeSlowStatus(t *testing.T) {
 					return startedMachine(id), nil
 				}}
 				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
 				begin := time.Now()
 				err := lm.waitForSmokeChecks(t.Context())
 				if tc == "empty response" {
