@@ -82,7 +82,7 @@ func workspaceBuild(ctx scope, name string, args []string) {
 		}
 
 		return
-	case name == "pnpm" && slices.Equal(args, []string{"-r", "build"}):
+	case name == "pnpm" && (slices.Equal(args, []string{"-r", "build"}) || slices.Equal(args, []string{"-r", "run", "build"})):
 	case name == "nx" && args[0] == "run" && len(args) > 1:
 		parts := strings.Split(args[1], ":")
 		if len(parts) < 2 || parts[1] != "build" {

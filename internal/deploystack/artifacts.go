@@ -49,6 +49,14 @@ func goOutput(a *analysis, ctx scope, args []string) string {
 			if strings.HasPrefix(arg, "-buildmode") {
 				return ""
 			}
+		case len(args) == 0 && strings.HasSuffix(arg, "/...") && strings.HasSuffix(out, "/"):
+			dst := absolute(ctx.dir, out)
+			src := absolute(ctx.dir, strings.TrimSuffix(arg, "/..."))
+			if src != "" && dst != "" {
+				ctx.output.root = &layer{prev: ctx.output.root, from: ctx.root, compiled: "go-packages", src: src, dst: dst}
+			}
+
+			return ""
 		case len(args) != 0 || !literal(arg) || strings.Contains(arg, "..."):
 			return ""
 		default:
@@ -73,41 +81,122 @@ func goOutput(a *analysis, ctx scope, args []string) string {
 	return path.Join(out, name)
 }
 
-// Consider only literal Go build recipes on the named target. Never
-// expand Make variables, follow includes or execute a Makefile.
+// Read simple, explicitly selected Make targets and their direct dependencies.
+// Accept a single literal filename assignment, never expansions or includes.
 func makeTarget(a *analysis, ctx scope, args []string) {
-	if len(args) != 1 || !literal(args[0]) || strings.HasPrefix(args[0], "-") {
-		return
+	for _, arg := range args {
+		if !literal(arg) || strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+			return
+		}
 	}
 	data := a.files.read(ctx.root, absolute(ctx.dir, "Makefile"), false)
-	if data == nil || !a.consume(len(data)) || !descend(a, &ctx, "make:"+args[0]) {
+	if data == nil || !a.consume(len(data)) || !descend(a, &ctx, "make:") {
 		return
 	}
-	active := false
+	values := map[string]string{}
+	resolve := func(s string) string {
+		if strings.HasPrefix(s, "$(") && strings.HasSuffix(s, ")") {
+			return values[s[2:len(s)-1]]
+		}
+		return s
+	}
+	type rule struct{ deps, recipes []string }
+	targets := map[string]*rule{}
+	var target *rule
+	var first string
+	var selected bool
 	for line := range strings.SplitSeq(string(data), "\n") {
 		if !a.step() {
 			return
 		}
-		if !strings.HasPrefix(line, "\t") {
-			active = strings.TrimSpace(line) == args[0]+":"
-			continue
-		}
-		if !active || strings.ContainsAny(line, ";|&`\\") {
-			continue
-		}
-		line = strings.TrimSpace(strings.TrimPrefix(line, "\t@"))
-		for {
-			first, rest, _ := strings.Cut(line, " ")
-			if !strings.Contains(first, "=") {
-				break
+		if strings.HasPrefix(line, "\t") {
+			if target != nil {
+				target.recipes = append(target.recipes, strings.TrimSpace(strings.TrimPrefix(line, "\t@")))
 			}
-			line = strings.TrimSpace(rest)
+			continue
 		}
-		if strings.HasPrefix(line, "go build ") || line == "go build" {
-			// A dynamic linker flag does not obscure a literal -o. Do not
-			// infer an implicit binary name from a variable recipe.
-			if strings.Contains(line, "$") && !strings.Contains(line, " -o ") {
+		line, _, _ = strings.Cut(line, "#")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		target = nil
+		if key, v, ok := strings.Cut(line, "="); ok {
+			key = strings.TrimSpace(strings.TrimSuffix(key, ":"))
+			v = strings.TrimSpace(v)
+			if _, exists := values[key]; exists || !literal(v) || strings.ContainsAny(v, " \t;|&`\"'") {
+				v = ""
+			}
+			values[key] = v
+
+			continue
+		}
+		name, deps, ok := strings.Cut(line, ":")
+		name = strings.TrimSpace(name)
+		if !ok || strings.HasPrefix(name, ".") || strings.Contains(name, "%") {
+			continue
+		}
+		name = resolve(name)
+		if !selected {
+			first, selected = name, true
+		}
+		if !literal(name) || strings.ContainsAny(name, " \t") {
+			continue
+		}
+		if targets[name] == nil {
+			targets[name] = &rule{}
+		}
+		target = targets[name]
+		target.deps = append(target.deps, strings.Fields(deps)...)
+	}
+	if len(args) == 0 {
+		if goal, ok := values[".DEFAULT_GOAL"]; ok {
+			first = goal
+		}
+		args = []string{first}
+	}
+	// Visit prerequisites before the requested recipes. Limit expansion
+	// even when the same large target is repeated on the command line.
+	var order []string
+	for _, name := range args {
+		if t := targets[name]; t != nil {
+			for _, dep := range t.deps {
+				if !a.step() {
+					return
+				}
+				order = append(order, resolve(dep))
+			}
+			order = append(order, name)
+		}
+	}
+	seen := map[string]bool{}
+	for _, name := range order {
+		t := targets[name]
+		if t == nil || seen[name] {
+			continue
+		}
+		seen[name] = true
+		for _, line := range t.recipes {
+			if strings.ContainsAny(line, ";|&`\\") {
 				continue
+			}
+			for {
+				first, rest, _ := strings.Cut(line, " ")
+				if !strings.Contains(first, "=") {
+					break
+				}
+				line = strings.TrimSpace(rest)
+			}
+			if cmd, _, _ := strings.Cut(line, " "); cmd != "go" && cmd != "xx-go" && cmd != "cargo" {
+				continue
+			}
+			// Only replace a literal single-word output name. Leave build
+			// flags opaque and don't run other commands from the recipe.
+			if head, tail, ok := strings.Cut(line, " -o "); ok {
+				out, rest, _ := strings.Cut(tail, " ")
+				if value := resolve(out); value != "" && value != out {
+					line = head + " -o " + value + " " + rest
+				}
 			}
 			script(a, ctx, line, nil)
 		}
@@ -125,16 +214,32 @@ func moveArtifact(a *analysis, ctx scope, cmd string, args []string) {
 	if dst == "" {
 		return
 	}
+	if strings.HasSuffix(args[1], "/") || dst == ctx.dir || slices.Contains(ctx.output.created, dst) {
+		if !literal(path.Base(args[0])) {
+			return
+		}
+		dst = path.Join(dst, path.Base(args[0]))
+	}
+	if strings.HasSuffix(args[0], ".jar") && ctx.dir != "" {
+		input := args[0]
+		if !path.IsAbs(input) {
+			input = path.Join(ctx.dir, input)
+		}
+		if kind := packagedArtifact(a, ctx.output.root, input); kind != "" {
+			ctx.output.root = &layer{prev: ctx.output.root, dst: dst, compiled: kind}
+			return
+		}
+	}
 	// Preserve the shape of one opaque Cargo target component. This path
 	// is compared against compiler output only, never used for file IO.
-	if strings.HasPrefix(args[0], "target/"+dynamic+"$") && ctx.dir != "" {
-		src = path.Join(ctx.dir, args[0])
+	if ctx.dir != "" && strings.Contains("/"+args[0], "/target/"+dynamic+"$") {
+		src = path.Clean(args[0])
+		if !path.IsAbs(src) {
+			src = path.Join(ctx.dir, src)
+		}
 	}
 	if src == "" {
 		return
-	}
-	if strings.HasSuffix(args[1], "/") || dst == ctx.dir {
-		dst = path.Join(dst, path.Base(src))
 	}
 	kind := artifactKind(a, ctx.output.root, src)
 	if kind == "" {
@@ -193,8 +298,14 @@ func cargoOutputs(a *analysis, ctx scope, args []string, cross bool) {
 		}
 	}
 	selected := option(args, "--package", "-p")
+	if len(bins) == 0 && p == nil && selected == "" {
+		_, kind := a.files.resolve(ctx.root, absolute(ctx.dir, "Cargo.toml"))
+		if bin, ok := strings.CutPrefix(kind, "cargo-bin:"); ok {
+			bins = []string{bin}
+		}
+	}
 	if len(bins) == 0 && p != nil && (selected == "" || selected == p.name) {
-		bins = []string{p.name}
+		bins = p.launchers
 	}
 	dir := option(args, "--target-dir")
 	if dir == "" {
@@ -230,7 +341,7 @@ func cargoOutputs(a *analysis, ctx scope, args []string, cross bool) {
 				return
 			}
 			kind := "rust"
-			if strings.HasPrefix(target, dynamic+"$") {
+			if strings.HasPrefix(target, dynamic) {
 				kind = "cross-rust"
 			} else if target != "" && !literal(target) {
 				continue
@@ -374,4 +485,91 @@ func mixRelease(img *image, dir string, args []string) {
 		name = arg
 	}
 	img.releaseDir, img.releaseName = dir, name
+}
+
+// Only a packaging step with a single visible source language can
+// identify a JVM artifact. A Kotlin build script alone says nothing
+// about the language of the application.
+func jarOutput(a *analysis, ctx scope, dir, artifact string) {
+	if ctx.dir == "" {
+		return
+	}
+	var lang string
+	for _, candidate := range []string{"java", "kotlin", "scala", "groovy"} {
+		src, _ := a.files.resolve(ctx.root, path.Join(ctx.dir, "src/main", candidate))
+		if src == "" {
+			continue
+		}
+		if info := a.files.info(src); info == nil || !info.IsDir() {
+			continue
+		}
+		if lang != "" || candidate == "groovy" {
+			return
+		}
+		lang = candidate
+	}
+	if lang != "" {
+		ctx.output.root = &layer{prev: ctx.output.root, dst: path.Join(ctx.dir, dir), src: artifact, compiled: "jar-dir:" + lang}
+	}
+}
+
+// Match only compiler records, never local files. A later copy or object
+// in the selected output directory makes a wildcard ambiguous.
+func packagedArtifact(a *analysis, l *layer, src string) string {
+	if !path.IsAbs(src) || strings.Contains(src, "/../") || strings.Count(src, "*") > 1 || !literal(strings.Replace(src, "*", "x", 1)) {
+		return ""
+	}
+	src = path.Clean(src)
+	for ; l != nil && a.step(); l = l.prev {
+		if lang, ok := strings.CutPrefix(l.compiled, "jar-dir:"); ok && l.dst == path.Dir(src) {
+			file := path.Base(src)
+			if file == "*.jar" || literal(l.src) && (file == l.src+"-*.jar" || file == l.src+".jar") {
+				return "jar:" + lang
+			}
+			return ""
+		}
+		if l.compiled == "cross-rust" && l.src == "" && strings.Contains(src, "/*/") {
+			// Only the target component may vary. Keep the profile and
+			// executable literal, including when the target is computed.
+			dir := path.Dir(path.Dir(l.dst))
+			if strings.HasPrefix(path.Base(dir), dynamic) && src == path.Join(path.Dir(dir), "*", path.Base(path.Dir(l.dst)), path.Base(l.dst)) {
+				return "cross-rust"
+			}
+		}
+		if strings.Contains(src, "*") {
+			if match, _ := path.Match(src, l.dst); match {
+				return ""
+			}
+		}
+		if l.dst == src || l.dst == path.Dir(src) || strings.HasPrefix(src, strings.TrimSuffix(l.dst, "/")+"/") {
+			return ""
+		}
+	}
+
+	return ""
+}
+
+// A cargo-chef recipe can carry a single package's binary name across
+// stages. It does not produce an executable until a subsequent Cargo build.
+func cargoChef(a *analysis, ctx scope, args []string) {
+	recipe := absolute(ctx.dir, option(args, "--recipe-path"))
+	if recipe == "" || ctx.dir == "" {
+		return
+	}
+	switch args[0] {
+	case "prepare":
+		p := manifest(a, ctx, "Cargo.toml")
+		if p == nil || len(p.launchers) != 1 {
+			return
+		}
+		name := p.launchers[0]
+		if literal(name) && path.Base(name) == name {
+			ctx.output.root = &layer{prev: ctx.output.root, dst: recipe, compiled: "cargo-recipe:" + name}
+		}
+	case "cook":
+		_, kind := a.files.resolve(ctx.root, recipe)
+		if bin, ok := strings.CutPrefix(kind, "cargo-recipe:"); ok {
+			ctx.output.root = &layer{prev: ctx.output.root, dst: path.Join(ctx.dir, "Cargo.toml"), compiled: "cargo-bin:" + bin}
+		}
+	}
 }

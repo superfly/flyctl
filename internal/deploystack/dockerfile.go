@@ -22,6 +22,7 @@ type image struct {
 	releaseDir, releaseName   string
 	gradleDir                 string
 	gradleLaunchers           []string
+	created                   []string
 	shell, entry, cmd, health []string
 }
 
@@ -35,8 +36,9 @@ type graph struct {
 	args, defaults map[string]string
 }
 
-// Expand only literal global ARG defaults in FROM. Command substitutions,
-// environment variables and build secrets never participate in analysis.
+var distrolessNode = regexp.MustCompile(`^gcr\.io/distroless/nodejs[0-9]+(-debian[0-9]+)?([:@]|$)`)
+
+// Expand only literal global ARG defaults in FROM.
 var baseArg = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z_0-9]*)\}?`)
 
 func dockerfile(a *analysis, in Input) {
@@ -131,6 +133,9 @@ func dockerfile(a *analysis, in Input) {
 			if !final.entrySet && (argv[0] == "run" || argv[0] == "task") && officialBase(final.base, "denoland/deno") {
 				argv = append([]string{"deno"}, argv...)
 			}
+			if !final.entrySet && typeScriptFile(argv[0]) && distrolessNode.MatchString(final.base) {
+				argv = append([]string{"node"}, argv...)
+			}
 			command(a, current, argv)
 			// A non-shell wrapper can hide a conventional package launcher.
 			// Use only a weak project hint, without executing its arguments.
@@ -188,8 +193,11 @@ func (g *graph) build(index int) *image {
 		*img = *parent
 		img.dirs = maps.Clone(parent.dirs)
 		img.env = maps.Clone(parent.env)
+		img.created = slices.Clone(parent.created)
 	} else if officialBase(s.BaseName, "golang") || officialBase(s.BaseName, "library/golang") {
 		img.dir = "/go"
+	} else if officialBase(s.BaseName, "php") || officialBase(s.BaseName, "library/php") || officialBase(s.BaseName, "dunglas/frankenphp") {
+		img.dirs["PHP_INI_DIR"] = "/usr/local/etc/php"
 	}
 	g.built[index] = img
 	cmdSet := false
@@ -376,6 +384,17 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 
 			continue
 		}
+		directoryDest := len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir || img.base != "scratch" && slices.Contains(executableDirs, dst)
+		created := slices.Contains(img.created, dst)
+		if from != nil && pm == nil && (strings.HasSuffix(src, ".jar") || strings.Contains(src, "/*/")) {
+			if kind := packagedArtifact(g.a, from.root, src); kind != "" && ((!directoryDest && !created) || literal(path.Base(src))) {
+				if directoryDest || created {
+					l.dst = path.Join(dst, path.Base(src))
+				}
+				l.compiled = kind
+				continue
+			}
+		}
 		// Resolve a requested basename without enumerating wildcard matches.
 		if dir, leaf := path.Split(src); pm == nil && strings.Count(leaf, "*") == 1 &&
 			(strings.HasSuffix(c.DestPath, "/") || dst == img.dir) && literal(strings.Replace(src, "*", "x", 1)) {
@@ -406,7 +425,13 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 				}
 			}
 		}
-		if l.pattern == "" && l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir || (img.base != "scratch" && slices.Contains(executableDirs, dst))) {
+		// mkdir supplies a directory hint, but a generated source may
+		// itself be a directory. Only append a known filename.
+		if created && !directoryDest && from != nil {
+			file, kind := g.a.files.resolve(from.root, l.src)
+			directoryDest = file != "" || kind != "" && kind != "generated"
+		}
+		if l.pattern == "" && l.src != "." && l.src != "/" && (directoryDest || created && c.From == "") {
 			dir := strings.HasSuffix(src, "/") || strings.HasSuffix(l.src, "/.next/standalone")
 			if from != nil {
 				dir = dir || from.dir == l.src || g.a.files.directory(from.root, l.src)

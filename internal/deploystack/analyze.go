@@ -71,7 +71,7 @@ func Analyze(in Input) string {
 	a := &analysis{
 		steps: 2048, bytesLeft: 1 << 20,
 		summary: summary{
-			Schema: 1, Rules: 4, Source: "dockerfile", Analysis: "complete",
+			Schema: 1, Rules: 5, Source: "dockerfile", Analysis: "complete",
 			prediction: prediction{Language: "unknown", Runtime: "unknown", Confidence: "unknown"},
 		},
 	}
@@ -129,22 +129,36 @@ func (a *analysis) observe(t tool) {
 // Prefer runtime observations over build helpers at either output limit.
 func (a *analysis) trimTool() {
 	a.partial("truncated")
-	rank := func(t tool) int {
+	// Prefer a distinct tool over a second sighting of the same command.
+	// Never turn a declaration into evidence of use, or combine phases.
+	drop, lowest := 0, 100
+	for i, t := range a.Tools {
+		rank := 2
 		switch t.Phase {
 		case "startup", "release":
-			return 3
-		case "healthcheck":
-			return 2
-		case "final_stage", "project":
-			return 1
+			rank = 6
+		case "final_stage", "project", "healthcheck":
+			rank = 4
 		}
-
-		return 0
-	}
-	drop := len(a.Tools) - 1
-	for i, t := range a.Tools {
-		if rank(t) < rank(a.Tools[drop]) {
-			drop = i
+		for j, other := range a.Tools {
+			if i == j || t.ID != other.ID {
+				continue
+			}
+			if t.Conditional && !other.Conditional && other.Action == t.Action && other.Phase == t.Phase {
+				rank = 0
+				break
+			}
+			if t.Phase == "build" && other.Phase != "build" {
+				rank = 1
+			}
+		}
+		// Every shell-form RUN contributes an implicit shell. Reserve
+		// scarce space for the actual command inside it.
+		if t.ID == "sh" && t.Action == "invoke" && (t.Phase == "build" || t.Phase == "final_stage") {
+			rank = 0
+		}
+		if rank <= lowest {
+			drop, lowest = i, rank
 		}
 	}
 	a.Tools = slices.Delete(a.Tools, drop, drop+1)

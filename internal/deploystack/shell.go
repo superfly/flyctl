@@ -17,6 +17,7 @@ type scope struct {
 	previous    string
 	conditional bool
 	concurrent  bool
+	supervised  bool
 	depth       int
 	chain       []string
 }
@@ -171,12 +172,30 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 				switch {
 				case argv[0] == "cargo" && argv[len(argv)-1] == "--target" && len(arg.Parts) == 1:
 					v = s.target(arg.Parts[0])
+				case argv[0] == "cargo" && len(arg.Parts) >= 2 && len(arg.Parts) <= 3:
+					if head, ok := arg.Parts[0].(*syntax.Lit); ok && head.Value == "--target=" {
+						var suffix string
+						if len(arg.Parts) == 3 {
+							suffix = word(arg.Parts[2:])
+						}
+						if suffix == "" || literal(suffix) && !strings.Contains(suffix, "/") {
+							v = "--target=" + s.target(arg.Parts[1]) + suffix
+						}
+					}
+				case len(argv) == 2 && (argv[0] == "cp" || argv[0] == "mv") && strings.HasSuffix(argv[1], ".jar") && ctx.depth == 0:
+					// Only the destination of a compiler artifact, never a
+					// command or a local file, may use a stage directory.
+					raw := s.body[arg.Pos().Offset():arg.End().Offset()]
+					if strings.HasPrefix(raw, "$") || strings.HasPrefix(raw, "\"$") {
+						v = directoryPath(raw, ctx.output.dirs)
+					}
 				case len(argv) == 1 && (argv[0] == "cp" || argv[0] == "mv") && len(arg.Parts) == 3:
 					left, lok := arg.Parts[0].(*syntax.Lit)
 					right, rok := arg.Parts[2].(*syntax.Lit)
-					if lok && rok && left.Value == "target/" && strings.HasPrefix(right.Value, "/") &&
-						literal(right.Value) && path.Clean(right.Value) == right.Value {
-						v = left.Value + s.target(arg.Parts[1]) + right.Value
+					if lok && rok && literal(left.Value) && literal(right.Value) && (left.Value == "target/" || strings.HasSuffix(left.Value, "/target/")) && path.Clean(right.Value) == right.Value && !strings.Contains(right.Value, "..") {
+						if target := s.target(arg.Parts[1]); target != dynamic {
+							v = left.Value + target + right.Value
+						}
 					}
 				}
 			}
@@ -206,6 +225,12 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 		switch argv[0] {
 		case "exit", "return":
 			return true
+		case "set":
+			// Only a literal, unconditional prefix can replace the process.
+			// Preserve an opaque command when the prefix is dynamic.
+			if ctx.phase == "startup" && !ctx.conditional && len(argv) >= 3 && argv[1] == "--" && len(c.Args) == 4 && word(c.Args[3].Parts) == "\x00@" && literal(argv[2]) {
+				s.args = slices.Clone(argv[2:])
+			}
 		case "cd":
 			ctx.dir = ""
 			ctx.previous = branch.dir

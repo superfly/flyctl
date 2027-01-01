@@ -212,3 +212,82 @@ func customNextServer(a *analysis, ctx scope) bool {
 
 	return false
 }
+
+// SvelteKit's Node adapter can launch a directory or its index. Bind both
+// to the server hook in the build snapshot, before the sources disappear.
+func svelteBuild(a *analysis, ctx scope) {
+	p := manifest(a, ctx, "package.json")
+	if p == nil || !p.svelte || !p.adapterNode || !regularSource(a, ctx, "src/hooks.server.ts") || regularSource(a, ctx, "src/hooks.server.js") {
+		return
+	}
+	markBundle(ctx, "build")
+	markBundle(ctx, "build/index.js")
+}
+
+// Only a single typed input and explicit executable output establish
+// provenance. Browser bundles and standalone dependencies don't qualify.
+func bunBuild(a *analysis, ctx scope, args []string) {
+	if len(args) == 0 || (args[0] != "compile" && (args[0] != "build" || !slices.Contains(args, "--compile"))) {
+		return
+	}
+	var entry string
+	for i := 1; i < len(args); i++ {
+		key, _, inline := strings.Cut(args[i], "=")
+		switch key {
+		case "--compile", "--minify", "--sourcemap", "--production", "--bytecode":
+		case "--target", "--outfile":
+			if !inline {
+				i++
+			}
+		default:
+			if entry != "" || !typeScriptFile(args[i]) {
+				return
+			}
+			entry = args[i]
+		}
+	}
+	if dst := absolute(ctx.dir, option(args, "--outfile")); dst != "" && entry != "" && regularSource(a, ctx, entry) {
+		ctx.output.root = &layer{prev: ctx.output.root, dst: dst, compiled: "bun-executable"}
+	}
+}
+
+func emittedFile(file string) bool {
+	switch path.Ext(file) {
+	case "", ".js", ".mjs", ".cjs", ".jsx":
+		return true
+	}
+	return false
+}
+
+// With allowJs the same output name can come from either input language.
+// Inferred roots are weak evidence. A JS file there may be a wrapper or a
+// sibling that the compiler didn't include, so don't claim JavaScript.
+func emittedLanguage(a *analysis, project scope, file string, inferred bool) string {
+	ext := path.Ext(file)
+	stem := strings.TrimSuffix(file, ext)
+	jsExt, tsExt := ".js", ".ts"
+	switch ext {
+	case ".mjs":
+		jsExt, tsExt = ".mjs", ".mts"
+	case ".cjs":
+		jsExt, tsExt = ".cjs", ".cts"
+	}
+	js, ts := false, false
+	roots := []string{project.dir}
+	if inferred && path.Base(project.dir) != "src" {
+		roots = append(roots, path.Join(project.dir, "src"))
+	}
+	for _, dir := range roots {
+		project.dir = dir
+		js = js || regularSource(a, project, stem+jsExt) || jsExt == ".js" && regularSource(a, project, stem+".jsx")
+		ts = ts || regularSource(a, project, stem+tsExt) || tsExt == ".ts" && regularSource(a, project, stem+".tsx")
+	}
+	if js == ts || js && inferred {
+		return "generated"
+	}
+	if ts {
+		return "typescript"
+	}
+
+	return "javascript"
+}

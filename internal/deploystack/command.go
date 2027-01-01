@@ -26,6 +26,10 @@ func toolID(name string) string {
 		return "bundler"
 	case "mvn", "mvnw":
 		return "maven"
+	case "xx-go":
+		return "go"
+	case "xx-cargo":
+		return "cargo"
 	case "gradlew":
 		return "gradle"
 	case "nodejs":
@@ -61,6 +65,12 @@ func baseImage(a *analysis, ref string) {
 	switch name {
 	case "node", "bun", "deno":
 		a.Runtime = name
+	case "frankenphp":
+		if officialBase(image, "dunglas/frankenphp") {
+			a.infer("php", "php", 1)
+			// The leading version belongs to FrankenPHP, not PHP.
+			tag = ""
+		}
 	case "python", "ruby", "php":
 		a.infer(name, name, 1)
 	case "golang":
@@ -257,6 +267,11 @@ unwrap:
 	if ctx.output != nil {
 		compile(a, ctx, name, args)
 	}
+	// Bun's built-in compiler takes precedence over a package script
+	// named build. Only "bun run build" invokes that script.
+	if id == "bun" && len(args) > 0 && (args[0] == "build" || args[0] == "compile") {
+		return
+	}
 	if id == "npm" || id == "bun" || id == "yarn" || id == "pnpm" {
 		packageScript(a, ctx, id, args)
 		return
@@ -274,7 +289,7 @@ unwrap:
 		var compiled string
 		if strings.Contains(exe, "/") {
 			_, compiled = a.files.resolve(ctx.root, absolute(ctx.dir, exe))
-		} else if id == "" {
+		} else if id == "" && !slices.Contains([]string{"echo", "printf", "test", "true", "false", "export", "unset", "set", "shift", "read", "wait", "trap", "umask", "local", "ulimit", "pwd"}, name) {
 			for _, dir := range executableDirs {
 				src, kind := a.files.resolve(ctx.root, path.Join(dir, exe))
 				if src != "" || kind != "" && kind != "generated" {
@@ -283,6 +298,11 @@ unwrap:
 					break
 				}
 			}
+		}
+		if compiled == "bun-executable" {
+			add(&a.Evidence, "ts_compile_output")
+			a.infer("typescript", "bun", 3)
+			return
 		}
 		if compiled == "ts-bundle" && a.base.Runtime == "node" && strings.HasSuffix(exe, ".mjs") {
 			add(&a.Evidence, "ts_compile_output")
@@ -322,6 +342,8 @@ func inferExecutable(a *analysis, compiled string) bool {
 
 func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	switch name {
+	case "supervisord", "s6-svscan":
+		services(a, ctx, name, args)
 	case "firebase":
 		if len(args) == 0 || args[0] != "emulators:start" || slices.ContainsFunc(args, func(arg string) bool {
 			return strings.HasPrefix(arg, "--only") || strings.HasPrefix(arg, "--except") || strings.HasPrefix(arg, "--config") || arg == "-c"
@@ -442,6 +464,10 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 					return true
 				}
 			}
+			if compiled == "javascript" {
+				a.infer("javascript", runtime, 2)
+				return true
+			}
 			if compiled == "ts-bundle" {
 				add(&a.Evidence, "ts_compile_output")
 				a.infer("typescript", runtime, 2)
@@ -473,7 +499,7 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 			}
 		}
 		a.infer("javascript", runtime, 2)
-	case "python", "python3", "gunicorn", "uvicorn", "flask", "celery":
+	case "python", "python3", "gunicorn", "uvicorn", "flask", "celery", "uwsgi_python3":
 		strength := 2
 		for _, file := range []string{"pyproject.toml", "requirements.txt", "Pipfile"} {
 			if manifest(a, ctx, file) != nil {
@@ -485,7 +511,7 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	case "ruby", "rails", "puma", "unicorn", "sidekiq", "rake":
 		manifest(a, ctx, "Gemfile")
 		a.infer("ruby", "ruby", 2)
-	case "php", "php-fpm":
+	case "php", "php-fpm", "frankenphp":
 		manifest(a, ctx, "composer.json")
 		a.infer("php", "php", 2)
 	case "mix", "elixir":
@@ -496,6 +522,14 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	case "cargo":
 		a.infer("rust", "native", 2)
 	case "java":
+		if jar := option(args, "-jar"); strings.HasSuffix(jar, ".jar") {
+			_, kind := a.files.resolve(ctx.root, absolute(ctx.dir, jar))
+			if lang, ok := strings.CutPrefix(kind, "jar:"); ok && slices.Contains([]string{"java", "kotlin", "scala"}, lang) {
+				add(&a.Evidence, "compile_output")
+				a.infer(lang, "jvm", 2)
+				return true
+			}
+		}
 		a.infer("unknown", "jvm", 2)
 	case "dotnet":
 		if len(args) > 0 && strings.HasSuffix(args[0], ".dll") {
@@ -513,8 +547,9 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 }
 
 type compilerOptions struct {
-	OutDir string
-	NoEmit *bool
+	OutDir, RootDir string
+	NoEmit, AllowJs *bool
+	inferred        bool
 }
 
 // Only follow literal relative extends files, keeping each inherited
@@ -522,6 +557,7 @@ type compilerOptions struct {
 func tsOptions(a *analysis, ctx scope, name string, depth int) (compilerOptions, bool) {
 	var cfg struct {
 		Extends         string
+		Include         []string
 		CompilerOptions compilerOptions
 	}
 	if depth > 2 {
@@ -542,6 +578,9 @@ func tsOptions(a *analysis, ctx scope, name string, depth int) (compilerOptions,
 	if opts.OutDir != "" {
 		opts.OutDir = absolute(dir, opts.OutDir)
 	}
+	if opts.RootDir != "" {
+		opts.RootDir = absolute(dir, opts.RootDir)
+	}
 	if cfg.Extends != "" {
 		if !strings.HasPrefix(cfg.Extends, "./") && !strings.HasPrefix(cfg.Extends, "../") {
 			a.partial("external_input")
@@ -554,11 +593,30 @@ func tsOptions(a *analysis, ctx scope, name string, depth int) (compilerOptions,
 		if !ok {
 			return compilerOptions{}, false
 		}
+		if opts.AllowJs == nil {
+			opts.AllowJs = parent.AllowJs
+		}
+		if opts.RootDir == "" {
+			opts.RootDir = parent.RootDir
+		}
 		if opts.NoEmit == nil {
 			opts.NoEmit = parent.NoEmit
 		}
 		if opts.OutDir == "" {
 			opts.OutDir = parent.OutDir
+		}
+	}
+
+	// For conventional source trees, use the include as a hint.
+	// It does not guarantee that JavaScript inputs are part of the build.
+	if depth == 0 && opts.RootDir == "" {
+		opts.inferred = true
+		opts.RootDir = dir
+		if len(cfg.Include) == 1 {
+			glob := path.Clean(cfg.Include[0])
+			if glob == "src" || strings.HasPrefix(glob, "src/*") {
+				opts.RootDir = path.Join(dir, "src")
+			}
 		}
 	}
 
@@ -568,20 +626,61 @@ func tsOptions(a *analysis, ctx scope, name string, depth int) (compilerOptions,
 func compile(a *analysis, ctx scope, name string, args []string) {
 	var file, lang string
 	switch name {
-	case "go":
+	case "go", "xx-go":
 		if len(args) > 0 && args[0] == "build" {
 			lang, file = "go", goOutput(a, ctx, args[1:])
+		}
+		if len(args) > 0 && args[0] == "install" && name == "go" && (officialBase(ctx.output.base, "golang") || officialBase(ctx.output.base, "library/golang")) && !ctx.output.env["GOBIN"] && !ctx.output.env["GOPATH"] {
+			if bin := goOutput(a, ctx, args[1:]); bin != "" && path.Base(bin) == bin {
+				lang, file = "go", path.Join("/go/bin", bin)
+			}
+		}
+	case "mkdir":
+		for _, arg := range args {
+			if arg == "-p" {
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				break
+			}
+			if !a.step() {
+				return
+			}
+			if dst := absolute(ctx.dir, arg); dst != "" {
+				ctx.output.created = append(ctx.output.created, dst)
+			}
 		}
 	case "make":
 		makeTarget(a, ctx, args)
 	case "cp", "mv":
 		moveArtifact(a, ctx, name, args)
 	case "cargo", "xx-cargo":
+		if len(args) > 1 && args[0] == "chef" {
+			cargoChef(a, ctx, args[1:])
+			return
+		}
 		if len(args) > 0 && args[0] == "auditable" {
 			args = args[1:]
 		}
 		if len(args) > 0 && (args[0] == "build" || args[0] == "zigbuild") {
 			cargoOutputs(a, ctx, args[1:], name == "xx-cargo")
+		}
+	case "vite":
+		if slices.Equal(args, []string{"build"}) {
+			svelteBuild(a, ctx)
+		}
+	case "bun":
+		bunBuild(a, ctx, args)
+	case "run-s":
+		p := manifest(a, ctx, "package.json")
+		for _, key := range args {
+			if p == nil || !literal(key) || strings.HasPrefix(key, "-") || p.scripts[key] == "" || !a.step() {
+				return
+			}
+			sub := ctx
+			if descend(a, &sub, ctx.dir+"/package.json:"+key) {
+				script(a, sub, p.scripts[key], nil)
+			}
 		}
 	case "nuxt", "nuxi", "ng":
 		if len(args) > 0 && args[0] == "build" {
@@ -635,12 +734,34 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 				break
 			}
 		}
+		if ts.AllowJs != nil && *ts.AllowJs {
+			// In a mixed tree, tsc can copy a JavaScript server verbatim.
+			// Defer the decision until we know the selected entry.
+			if dst := absolute(ctx.dir, file); dst != "" {
+				ctx.output.root = &layer{prev: ctx.output.root, from: ctx.root, src: ts.RootDir, dst: dst, compiled: "allow-js", implicitRoot: ts.inferred}
+			}
+
+			return
+		}
 	case "dotnet":
 		dotnetProject(a, ctx, args)
 	case "mvn", "mvnw":
-		manifest(a, ctx, "pom.xml")
+		p := manifest(a, ctx, "pom.xml")
+		if sel := option(args, "-pl", "--projects"); sel != "" {
+			if !literal(sel) || strings.ContainsAny(sel, ",!") || strings.HasPrefix(sel, "+") {
+				return
+			}
+			ctx.dir = absolute(ctx.dir, sel)
+			p = manifest(a, ctx, "pom.xml")
+		}
+		if p != nil && option(args, "-f", "--file") == "" && slices.ContainsFunc(args, func(arg string) bool { return arg == "package" || arg == "verify" || arg == "install" }) {
+			jarOutput(a, ctx, "target", p.name)
+		}
 	case "gradle", "gradlew":
 		p := manifest(a, ctx, "build.gradle")
+		if (p != nil || regularSource(a, ctx, "build.gradle.kts")) && (slices.Contains(args, "bootJar") || slices.Contains(args, "jar")) {
+			jarOutput(a, ctx, "build/libs", "")
+		}
 		if p != nil && slices.Contains(args, "installDist") {
 			ctx.output.gradleDir = ctx.dir
 			ctx.output.gradleLaunchers = p.launchers

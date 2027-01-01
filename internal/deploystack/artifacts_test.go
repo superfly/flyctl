@@ -1,6 +1,7 @@
 package deploystack
 
 import (
+	"path"
 	"slices"
 	"testing"
 )
@@ -201,5 +202,126 @@ COPY --from=build /build/ /
 CMD ["web"]`)}
 	if s := analyze(t, in); s.Language != "go" {
 		t.Fatal(s)
+	}
+}
+
+// Ensure only the selected Go target, package or installed program can
+// establish the language of the binary copied into the runtime stage.
+func TestGoBuildPaths(t *testing.T) {
+	for _, tc := range []struct{ build, src, want string }{
+		{"make", "/src/server", "go"},
+		{"make ui", "/src/server", "unknown"},
+		{"make clean build", "/src/server", "go"},
+		{"make build OUT=elsewhere", "/src/server", "unknown"},
+		{"xx-go build -o /out/api", "/out/api", "go"},
+		{"go build -o /out/ ./cmd/...", "/out/api", "go"},
+		{"go build -o /out/ ./cmd/...", "/out/worker", "unknown"},
+		{"go install .", "/go/bin/service", "go"},
+	} {
+		in := Input{Dockerfile: []byte("FROM golang AS b\nWORKDIR /src\nCOPY . .\nRUN " + tc.build + "\nFROM scratch\nRUN mkdir /app\nCOPY --from=b " + tc.src + " /app\nENTRYPOINT [\"/entry.sh\"]\nCOPY entry.sh /entry.sh"),
+			Context: fixture(map[string]string{
+				"entry.sh": "#!/bin/sh\nset -- /app/" + path.Base(tc.src) + " \"$@\"\nexec \"$@\"",
+				"go.mod":   "module example.com/service\n", "cmd/api/main.go": "",
+				"Makefile": "OUT := server\n.PHONY: build\nbuild: $(OUT) # package\n$(OUT): go.mod\n\tgo build -o $(OUT) .\nui:\n\tnpm run build\n",
+			})}
+		if s := analyze(t, in); s.Language != tc.want {
+			t.Errorf("%s -> %s: %+v", tc.build, tc.src, s)
+		}
+	}
+}
+
+// Ensure cargo-chef transfers only metadata, a real compilation selects
+// its named bin, and the target wildcard cannot match another profile.
+func TestCargoRecipe(t *testing.T) {
+	for _, tc := range []struct{ step, src, want string }{
+		{"", "/app/target/*/release/web", "unknown"},
+		{"RUN cargo build --release --target \"$(cat /platform)\"", "/app/target/*/release/web", "rust"},
+		{"RUN cargo build --release --target \"$(cat /platform)\"", "/app/target/*/debug/web", "unknown"},
+		{"RUN cargo build --release --target \"$(cat /platform)\"", "/app/target/*/release/unrelated", "unknown"},
+		{"RUN cargo build --release --target=$ARCH-linux && cp /app/target/$ARCH-linux/release/web /bin/site", "/bin/site", "rust"},
+	} {
+		in := Input{Dockerfile: []byte("FROM rust AS plan\nCOPY Cargo.toml /Cargo.toml\nRUN cargo chef prepare --recipe-path plan.json\nFROM rust AS build\nWORKDIR /app\nCOPY --from=plan /plan.json plan.json\nRUN cargo chef cook --recipe-path plan.json\n" + tc.step + "\nFROM scratch\nCOPY --from=build " + tc.src + " /web\nCMD [\"/web\"]"),
+			Context: fixture(map[string]string{"Cargo.toml": "[package]\nname='service'\n[[bin]]\nname='web'\npath='src/main.rs'"})}
+		if s := analyze(t, in); s.Language != tc.want {
+			t.Errorf("%s -> %s: %+v", tc.step, tc.src, s)
+		}
+	}
+}
+
+// Ensure a launched JAR inherits the packaged project's source language,
+// while an unrelated archive or a mixed source tree remains ambiguous.
+func TestJVMSource(t *testing.T) {
+	for _, tc := range []struct{ file, extra, output, want string }{
+		{"src/main/java/Main.java", "", "target/*.jar", "java"},
+		{"src/main/kotlin/Main.kt", "", "target/*.jar", "kotlin"},
+		{"src/main/java/Main.java", "src/main/kotlin/Main.kt", "target/*.jar", "unknown"},
+		{"src/main/java/Main.java", "", "target/other.jar", "unknown"},
+		{"src/test/java/Main.java", "", "target/*.jar", "unknown"},
+	} {
+		files := map[string]string{"pom.xml": "<project><artifactId>server</artifactId></project>", tc.file: ""}
+		if tc.extra != "" {
+			files[tc.extra] = ""
+		}
+		in := Input{Dockerfile: []byte("FROM maven AS build\nWORKDIR /app\nCOPY . .\nRUN mvn -B package\nFROM eclipse-temurin:21\nCOPY --from=build /app/" + tc.output + " /app.jar\nCMD java -jar /app.jar"), Context: fixture(files)}
+		if s := analyze(t, in); s.Language != tc.want || s.Runtime != "jvm" {
+			t.Errorf("%+v: %+v", tc, s)
+		}
+	}
+}
+
+// Ensure an extra Cargo binary doesn't hide the default main, and a
+// renamed main or opt-out doesn't invent a second executable.
+func TestCargoDefaultBin(t *testing.T) {
+	for _, tc := range []struct{ manifest, want string }{
+		{"[[bin]]\nname='migrate'", "rust"},
+		{"[[bin]]\nname='service'\npath='src/main.rs'", "unknown"},
+		{"autobins=false\n[[bin]]\nname='migrate'", "unknown"},
+	} {
+		in := Input{Dockerfile: []byte("FROM alpine AS b\nWORKDIR /src\nCOPY . .\nRUN cargo build --release\nFROM scratch\nCOPY --from=b /src/target/release/api /api\nCMD [\"/api\"]"),
+			Context: fixture(map[string]string{"Cargo.toml": "[package]\nname='api'\n" + tc.manifest, "src/main.rs": ""})}
+		if s := analyze(t, in); s.Language != tc.want {
+			t.Fatalf("%s: %+v", tc.manifest, s)
+		}
+	}
+}
+
+// Ensure Make merges prerequisite-only declarations and never guesses a
+// default recipe past an unresolved target or an explicit default goal.
+func TestMakeSelectedTarget(t *testing.T) {
+	for _, tc := range []struct{ prefix, want string }{
+		{"", "go"}, {".DEFAULT_GOAL := ui\n", "unknown"}, {"$(TARGET):\n", "unknown"},
+	} {
+		in := Input{Dockerfile: []byte("FROM alpine\nCOPY . .\nRUN make\nCMD [\"/api\"]"), Context: fixture(map[string]string{"Makefile": tc.prefix + "build:\n\tgo build -o api .\nbuild: generate\nui:\n\techo ui\n"})}
+		if s := analyze(t, in); s.Language != tc.want {
+			t.Fatalf("%s: %+v", tc.prefix, s)
+		}
+	}
+}
+
+// Ensure directory destinations preserve the artifact basename without
+// treating an opaque generated directory as a single file.
+func TestArtifactDirectories(t *testing.T) {
+	for _, tc := range []struct{ build, copy, launch, want string }{
+		{"cargo build --release --bin api --target $TARGET", "/src/target/*/release/api /usr/local/bin", "api", "rust"},
+		{"mvn package && cp target/app.jar /out/", "/out/app.jar /app.jar", "java -jar /app.jar", "java"},
+		{"npm run build", "/src/build /srv/app", "node /srv/app/index.js", "unknown"},
+	} {
+		in := Input{Dockerfile: []byte("FROM alpine AS b\nWORKDIR /src\nCOPY . .\nRUN " + tc.build + "\nFROM alpine\nRUN mkdir -p /srv/app\nCOPY --from=b " + tc.copy + "\nCMD " + tc.launch), Context: fixture(map[string]string{
+			"pom.xml": "<project><artifactId>app</artifactId></project>", "src/main/java/Main.java": "",
+		})}
+		if s := analyze(t, in); s.Language != tc.want {
+			t.Fatalf("%+v: %+v", tc, s)
+		}
+	}
+}
+
+// Ensure a Maven reactor selector that can't identify one module still
+// records root dependencies without attributing its sources to the JAR.
+func TestMavenReactor(t *testing.T) {
+	in := Input{Dockerfile: []byte("FROM alpine\nCOPY . .\nRUN mvn -pl api,shared package\nCMD java -jar target/api.jar"), Context: fixture(map[string]string{
+		"pom.xml": "<project><artifactId>api</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId></dependency></dependencies></project>", "src/main/java/Main.java": "",
+	})}
+	if s := analyze(t, in); s.Language != "unknown" || !slices.Contains(s.Frameworks, "spring") {
+		t.Fatalf("reactor: %+v", s)
 	}
 }

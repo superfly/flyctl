@@ -14,11 +14,11 @@ import (
 )
 
 type project struct {
-	launchers                         []string
-	next, svelte, typed, nuxt, analog bool
-	workspaces, deps                  []string
-	name, main                        string
-	scripts                           map[string]string
+	launchers                                      []string
+	next, svelte, adapterNode, typed, nuxt, analog bool
+	workspaces, deps                               []string
+	name, main                                     string
+	scripts                                        map[string]string
 }
 
 // Keys are exact ecosystem names. Values are fixed wire IDs. Never export a
@@ -91,6 +91,7 @@ func parseManifest(a *analysis, ctx scope, name string, record bool) *project {
 				}
 			}
 			for _, deps := range []map[string]any{pkg.Dependencies, pkg.DevDependencies} {
+				p.adapterNode = p.adapterNode || deps["@sveltejs/adapter-node"] != nil
 				p.typed = p.typed || deps["typescript"] != nil
 				p.nuxt = p.nuxt || deps["nuxt"] != nil
 				p.analog = p.analog || deps["@analogjs/platform"] != nil
@@ -106,8 +107,13 @@ func parseManifest(a *analysis, ctx scope, name string, record bool) *project {
 	case "pyproject.toml", "Pipfile", "Cargo.toml":
 		var doc struct {
 			Package struct {
-				Name string `toml:"name"`
+				Name     string `toml:"name"`
+				AutoBins *bool  `toml:"autobins"`
 			} `toml:"package"`
+			Bins []struct {
+				Name string `toml:"name"`
+				Path string `toml:"path"`
+			} `toml:"bin"`
 			Dependencies map[string]any `toml:"dependencies"`
 			Packages     map[string]any `toml:"packages"`
 			Project      struct {
@@ -122,6 +128,16 @@ func parseManifest(a *analysis, ctx scope, name string, record bool) *project {
 		err = toml.Unmarshal(data, &doc)
 		if name == "Cargo.toml" {
 			p.name = doc.Package.Name
+			implicit := doc.Package.AutoBins == nil || *doc.Package.AutoBins
+			for _, bin := range doc.Bins {
+				p.launchers = append(p.launchers, bin.Name)
+				if path.Clean(bin.Path) == "src/main.rs" || bin.Name == p.name {
+					implicit = false
+				}
+			}
+			if implicit && p.name != "" {
+				p.launchers = append(p.launchers, p.name)
+			}
 			deps = slices.Collect(maps.Keys(doc.Dependencies))
 		} else {
 			for key := range doc.Packages {
@@ -187,12 +203,18 @@ func parseManifest(a *analysis, ctx scope, name string, record bool) *project {
 		requirementLines(a, ctx, name, string(data), 0)
 	case "pom.xml":
 		var pom struct {
+			Artifact     string `xml:"artifactId"`
+			FinalName    string `xml:"build>finalName"`
 			Dependencies []struct {
 				Group string `xml:"groupId"`
 				Scope string `xml:"scope"`
 			} `xml:"dependencies>dependency"`
 		}
 		err = xml.Unmarshal(data, &pom)
+		p.name = strings.TrimSpace(pom.Artifact)
+		if pom.FinalName != "" {
+			p.name = strings.TrimSuffix(strings.TrimSpace(pom.FinalName), "-${project.version}")
+		}
 		for _, dep := range pom.Dependencies {
 			if dep.Scope != "test" {
 				deps = append(deps, dep.Group)
@@ -302,7 +324,7 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 		workspaceBuild(ctx, "vp", args[2:])
 		return
 	}
-	if ctx.output != nil && id == "pnpm" && slices.Equal(args, []string{"-r", "build"}) {
+	if ctx.output != nil && id == "pnpm" && (slices.Equal(args, []string{"-r", "build"}) || slices.Equal(args, []string{"-r", "run", "build"})) {
 		workspaceBuild(ctx, id, args)
 		return
 	}
@@ -414,6 +436,17 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 		if shorthand && (id == "pnpm" || id == "yarn") && ctx.output != nil && (key == "nx" || key == "turbo" || key == "tsup" || key == "tsdown" || key == "esbuild") {
 			compile(a, ctx, key, args[1:])
 			return
+		}
+		if shorthand && (id == "pnpm" || id == "yarn") && key == "prisma" && p != nil {
+			command(a, ctx, args)
+			return
+		}
+		if id == "bun" && ctx.phase == "startup" && path.Ext(key) == "" {
+			_, kind := a.files.resolve(ctx.root, absolute(ctx.dir, key))
+			if kind == "typescript" || kind == "ts-bundle" {
+				runtimeCommand(a, ctx, id, args)
+				return
+			}
 		}
 		if id == "bun" && ctx.phase == "startup" && slices.Contains([]string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cts"}, path.Ext(key)) {
 			runtimeCommand(a, ctx, id, args)

@@ -24,14 +24,15 @@ const (
 // Each instruction adds a mapping to the previous snapshot. A RUN sees only
 // earlier copies, and a bind mount is discarded at the end of that RUN.
 type layer struct {
-	prev, from *layer
-	src, dst   string
-	excluded   *exclusions
-	mount      bool
-	byName     bool
-	pattern    string
-	compiled   string
-	external   bool
+	prev, from   *layer
+	src, dst     string
+	excluded     *exclusions
+	mount        bool
+	byName       bool
+	implicitRoot bool
+	pattern      string
+	compiled     string
+	external     bool
 }
 
 type files struct {
@@ -150,7 +151,7 @@ func (f *files) directory(l *layer, name string) bool {
 			return true
 		}
 		if p.dst == name && p.compiled != "" {
-			return p.compiled == "typescript" || p.compiled == "publish" || p.compiled == "nest" || p.compiled == "deploy"
+			return p.compiled == "go-packages" || p.compiled == "typescript" || p.compiled == "allow-js" || p.compiled == "publish" || p.compiled == "nest" || p.compiled == "deploy"
 		}
 	}
 	src, compiled := f.resolve(l, name)
@@ -194,14 +195,49 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 		if current.external {
 			return "", "", true
 		}
+		if strings.HasPrefix(current.compiled, "jar-dir:") {
+			if path.Ext(name) == ".jar" {
+				if kind := packagedArtifact(f.a, current, name); kind != "" {
+					return "", kind, true
+				}
+			}
+
+			continue
+		}
+		if current.compiled == "go-packages" {
+			if path.Dir(name) == current.dst {
+				base := path.Base(name)
+				pkg := scope{root: current.from, dir: path.Join(current.src, base)}
+				if regularSource(f.a, pkg, "main.go") || regularSource(f.a, pkg, base+".go") {
+					return "", "go", true
+				}
+			}
+
+			continue
+		}
+		if current.compiled == "allow-js" {
+			if name != current.dst && emittedFile(name) {
+				kind := emittedLanguage(f.a, scope{dir: current.src, root: current.from}, strings.TrimPrefix(name, prefix), current.implicitRoot)
+				return "", kind, true
+			}
+
+			continue
+		}
 		if current.compiled == "nest" {
-			if f.startup && (path.Ext(name) == ".js" || path.Ext(name) == "") {
+			if f.startup && emittedFile(name) {
 				project := scope{dir: current.dst, root: current.from}
 				opts, ok := tsOptions(f.a, project, path.Join(project.dir, "tsconfig.build.json"), 0)
 				if opts.OutDir == "" {
 					opts.OutDir = path.Join(project.dir, "dist")
 				}
 				if ok && (opts.NoEmit == nil || !*opts.NoEmit) && strings.HasPrefix(name, opts.OutDir+"/") {
+					if opts.AllowJs != nil && *opts.AllowJs {
+						if opts.RootDir != "" {
+							project.dir = opts.RootDir
+						}
+						return "", emittedLanguage(f.a, project, strings.TrimPrefix(name, opts.OutDir+"/"), opts.inferred), true
+					}
+
 					return "", "typescript", true
 				}
 			}
