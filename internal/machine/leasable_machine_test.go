@@ -1342,3 +1342,42 @@ func TestSmokeLateRecoveryMiss(t *testing.T) {
 		assert.Equal(t, int32(2), fresh.Load())
 	})
 }
+
+// Ensure a failed recovery connection cannot displace a working pool or
+// hide a retryable server response, regardless of which reply arrives first.
+func TestSmokeKeepsWorkingPool(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failFirst   bool
+		pooledDelay time.Duration
+	}{
+		{"slow success", false, 7 * time.Second},
+		{"server error first", true, 5100 * time.Millisecond},
+		{"dial error first", true, 5500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var pooled atomic.Int32
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					if flapsutil.IsFreshRead(ctx) {
+						time.Sleep(200 * time.Millisecond)
+						return nil, &net.OpError{Op: "dial", Err: errors.New("no route to host")}
+					}
+					if pooled.Add(1) == 1 {
+						time.Sleep(tc.pooledDelay)
+						if tc.failFirst {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+						}
+						return &fly.Machine{ID: id}, nil
+					}
+
+					return startedMachine(id), nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				assert.NoError(t, lm.waitForSmokeChecks(t.Context()))
+				assert.Equal(t, int32(2), pooled.Load())
+			})
+		})
+	}
+}

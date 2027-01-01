@@ -541,17 +541,18 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 }
 
 // A slow response can still be valid. Give it the full window while
-// allowing one overlapping GET on a separate connection. Once the second
-// GET starts the caller cancels the losing read and retires this pool.
+// allowing one overlapping GET on a separate connection. The boolean
+// tells the caller to isolate later reads only if that route won.
 func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline time.Time, b *backoff.Backoff, observed bool) (*fly.Machine, error, bool) {
 	type result struct {
-		m   *fly.Machine
-		err error
+		m     *fly.Machine
+		err   error
+		fresh bool
 	}
 	done := make(chan result, 2)
 	get := func(ctx context.Context) {
 		m, err := lm.flapsClient.Get(ctx, lm.appName, id)
-		done <- result{m, err}
+		done <- result{m, err, flapsutil.IsFreshRead(ctx)}
 	}
 	go get(ctx)
 	timer := time.NewTimer(min(smokeWindow/2, time.Until(deadline)/2))
@@ -564,18 +565,19 @@ func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline ti
 			return nil, ctx.Err(), false
 		}
 	}
-	fresh := flapsutil.WithFreshRead(ctx)
+	fresh, cancel := context.WithCancel(flapsutil.WithFreshRead(ctx))
+	defer cancel()
 	go get(fresh)
 	// Retry a transient error on the isolated connection while the other
 	// request is pending. Keep at most two in flight and remember a 404
 	// even when the other read only returns at the deadline.
 	var retry <-chan time.Time
-	var lastErr error
+	var failure result
 	for {
 		select {
 		case r := <-done:
-			if ctx.Err() != nil && lastErr != nil {
-				return nil, lastErr, true
+			if ctx.Err() != nil && failure.err != nil {
+				return nil, failure.err, failure.fresh
 			}
 			// Let the outer loop reserve its final version check after a late
 			// lookup miss. A transport error on one connection cannot rule out
@@ -583,24 +585,28 @@ func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline ti
 			var apiErr *flaps.FlapsError
 			if r.err == nil || (observed && isMachineLookupMiss(r.err)) ||
 				(errors.As(r.err, &apiErr) && apiErr.ResponseStatusCode >= 400 && !isNotFoundErr(r.err) && !flapsutil.IsTransientFlapsError(r.err)) {
-				return r.m, r.err, true
+				return r.m, r.err, r.fresh
 			}
-			if lastErr == nil || isNotFoundErr(r.err) {
-				lastErr = r.err
+			// Keep the strongest available evidence in either arrival order.
+			// A lookup miss takes precedence, then a retryable API failure,
+			// then a connection failure.
+			if failure.err == nil || isNotFoundErr(r.err) ||
+				(!isNotFoundErr(failure.err) && !flapsutil.IsTransientFlapsError(failure.err) && flapsutil.IsTransientFlapsError(r.err)) {
+				failure = r
 			}
 			if retry != nil { // Both attempts failed.
-				return nil, lastErr, true
+				return nil, failure.err, failure.fresh
 			}
 			retry = time.After(lm.nextRetryDelay(b))
 		case <-retry:
 			if ctx.Err() != nil {
-				return nil, lastErr, true
+				return nil, failure.err, failure.fresh
 			}
 			retry = nil
 			go get(fresh)
 		case <-ctx.Done():
-			if lastErr != nil {
-				return nil, lastErr, true
+			if failure.err != nil {
+				return nil, failure.err, failure.fresh
 			}
 			return nil, ctx.Err(), true
 		}
