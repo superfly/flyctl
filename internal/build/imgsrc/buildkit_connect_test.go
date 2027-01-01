@@ -105,7 +105,7 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 				return &buildkitConn{Conn: conn, span: span}, nil
 			})
 			repairs := 0
-			c, fallback, err := probeBuildkit(ctx, "tcp://builder.test:1234", 350*time.Millisecond, true, func() error { repairs++; return nil }, dial)
+			c, fallback, err := probeBuildkit(ctx, "tcp://builder.test:1234", 350*time.Millisecond, true, func() bool { repairs++; return false }, dial)
 			require.Equal(t, int(tc.dials)-1, repairs)
 			if c != nil {
 				defer c.Close()
@@ -138,32 +138,35 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 	}
 }
 
-// Ensure recovery starts a stopped BuildKit Machine but leaves a running
-// Machine and an incompatible builder untouched.
-func TestWakeStoppedBuilder(t *testing.T) {
+// Ensure a preface failure hands confirmed builder problems to the
+// existing repair path. A healthy builder only needs a new connection.
+func TestBuilderRepairAfterPrefaceFailure(t *testing.T) {
 	for _, tc := range []struct {
 		state  string
 		port   int
-		starts int
+		repair bool
 	}{
-		{"stopped", 1234, 1}, {"started", 1234, 0}, {"stopped", 2375, 0},
+		{"stopped", 1234, true}, {"starting", 1234, true}, {"stopping", 1234, true},
+		{"created", 1234, true}, {"started", 1234, false}, {"stopped", 2375, true},
 	} {
-		starts := 0
-		api := &mock.FlapsClient{
-			ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
-				return []*fly.Machine{{ID: "m1", State: tc.state, Config: &fly.MachineConfig{Services: []fly.MachineService{{InternalPort: tc.port}}}}}, nil
-			},
-			StartFunc: func(_ context.Context, name, id, _ string) (*fly.MachineStartResponse, error) {
-				require.Equal(t, "existing", name)
-				require.Equal(t, "m1", id)
-				starts++
-				return nil, nil
-			},
-			WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
-		}
+		api := &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			return []*fly.Machine{{ID: "m1", State: tc.state, Config: &fly.MachineConfig{Services: []fly.MachineService{{InternalPort: tc.port}}}}}, nil
+		}}
 		ctx := flapsutil.NewContextWithClient(testingContext(t), api)
 		b := &BuildkitBuilder{provisioner: &Provisioner{buildkitImage: "builder"}}
-		require.NoError(t, b.wakeStoppedBuilder(ctx, &flaps.App{Name: "existing"}))
-		require.Equal(t, tc.starts, starts)
+		var dials atomic.Int32
+		dial := client.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			dials.Add(1)
+			return nil, errors.New("error reading server preface: EOF")
+		})
+		needsRepair := func() bool { return b.builderNeedsRepair(ctx, &flaps.App{Name: "existing"}) }
+		_, fallback, err := probeBuildkit(ctx, "tcp://builder.test:1234", time.Second, true, needsRepair, dial)
+		require.Error(t, err)
+		require.Equal(t, tc.repair, fallback)
+		if tc.repair {
+			require.Equal(t, int32(1), dials.Load())
+		} else {
+			require.Equal(t, int32(2), dials.Load())
+		}
 	}
 }

@@ -19,7 +19,6 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/moby/buildkit/client"
 	"github.com/opencontainers/go-digest"
-	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/helpers"
@@ -167,21 +166,14 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 
 const buildkitConnectTimeout = 90 * time.Second
 
-// A stopped shared builder may have accepted the connection through
-// Flycast. Retain the existing start path without replacing its cache.
-func (r *BuildkitBuilder) wakeStoppedBuilder(ctx context.Context, app *flaps.App) error {
+// Only return to provisioning when validation independently confirms
+// a builder problem. EnsureBuilder owns all wait, start and replacement
+// decisions and must run under the original caller deadline.
+func (r *BuildkitBuilder) builderNeedsRepair(ctx context.Context, app *flaps.App) bool {
 	ctx = requestauth.WithOrganizations(ctx, r.provisioner.orgID)
-	machine, err := r.provisioner.validateBuilder(ctx, app)
-	if !errors.Is(err, BuilderMachineNotStarted) {
-		// An inconclusive check still permits the read-only reconnect.
-		return nil
-	}
-	switch machine.State {
-	case fly.MachineStateStopped, fly.MachineStateSuspended:
-		return startOrRestartBuilderMachine(ctx, app.Name, machine)
-	}
-
-	return nil
+	_, err := r.provisioner.validateBuilder(ctx, app)
+	var invalid ValidateBuilderError
+	return err != nil && (errors.As(err, &invalid) || isAppNotFound(err))
 }
 
 func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, appName string, budget time.Duration) (*client.Client, error) {
@@ -229,11 +221,11 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 	updateProgress(ctx, "Connecting to buildkit daemon at %s...", r.addr)
 	// A direct probe with a WireGuard fallback still needs to try that route.
 	retry := app != nil || !r.connectOverWireguard
-	var beforeRetry func() error
+	var needsRepair func() bool
 	if !ensureBuilder && app != nil && app.AppRole == appRoleRemoteBuilder && r.provisioner.buildkitImage != "" && r.addr == fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort) {
-		beforeRetry = func() error { return r.wakeStoppedBuilder(ctx, app) }
+		needsRepair = func() bool { return r.builderNeedsRepair(ctx, app) }
 	}
-	buildkitClient, fallback, err := probeBuildkit(ctx, r.addr, 25*time.Second, retry, beforeRetry, opts...)
+	buildkitClient, fallback, err := probeBuildkit(ctx, r.addr, 25*time.Second, retry, needsRepair, opts...)
 	if err != nil {
 		if !fallback || ctx.Err() != nil {
 			return nil, fmt.Errorf("failed to connect to buildkit: %w", err)
@@ -281,7 +273,7 @@ func (c *buildkitConn) Read(p []byte) (int, error) {
 
 // Only Info is replayable. A failed reconnect must not trigger provisioning
 // or discard the existing builder. The bool permits the legacy route fallback.
-func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retry bool, beforeRetry func() error, opts ...client.ClientOpt) (*client.Client, bool, error) {
+func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retry bool, needsRepair func() bool, opts ...client.ClientOpt) (*client.Client, bool, error) {
 	span := trace.SpanFromContext(ctx)
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -315,10 +307,8 @@ func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retr
 		if !retry || attempt > 1 || (!preface && !stalled && !dialTimeout) {
 			return nil, attempt == 1, err
 		}
-		if beforeRetry != nil {
-			if err := beforeRetry(); err != nil {
-				return nil, false, fmt.Errorf("starting existing builder: %w", err)
-			}
+		if needsRepair != nil && needsRepair() {
+			return nil, true, err
 		}
 	}
 }
