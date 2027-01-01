@@ -7,8 +7,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
@@ -230,4 +234,71 @@ func TestGetOrganizationDNSRetryTrace(t *testing.T) {
 	require.Contains(t, event.Attributes, attribute.Bool("lookup.retried_after_dns", true))
 	require.Contains(t, event.Attributes, attribute.Bool("lookup.succeeded", true))
 	require.NotContains(t, fmt.Sprint(event.Attributes), "127.0.0.1")
+}
+
+// Ensure the list deadline covers headers and body, permits one isolated retry,
+// and preserves an earlier caller cancellation and non-retryable responses.
+func TestListOrganizationsStalls(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		status                        int
+		stallBody, stallAgain, cancel bool
+		wantCalls                     int
+		wantErr                       string
+	}{
+		{name: "headers", wantCalls: 2},
+		{name: "body", stallBody: true, wantCalls: 2},
+		{name: "both attempts", stallBody: true, stallAgain: true, wantCalls: 2, wantErr: "deadline exceeded"},
+		{name: "caller deadline", stallBody: true, cancel: true, wantCalls: 1, wantErr: "deadline exceeded"},
+		{name: "forbidden", status: 403, wantCalls: 1, wantErr: "403"},
+		{name: "invalid JSON", status: 200, wantCalls: 1, wantErr: "decode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addresses := make(chan string, 8)
+			var calls atomic.Int32
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				addresses <- r.RemoteAddr
+				n := calls.Add(1)
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					return
+				}
+				if n == 1 || tc.stallAgain {
+					if tc.stallBody {
+						fmt.Fprint(w, `{"organizations":[]}`)
+						w.(http.Flusher).Flush()
+					}
+					<-r.Context().Done()
+					return
+				}
+				fmt.Fprint(w, `{"organizations":[{"slug":"example"}]}`)
+			}))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			defer server.Close()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+			deadline := 3 * time.Second
+			if tc.cancel {
+				deadline = 140 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(ctx, deadline)
+			defer cancel()
+			base, err := url.Parse(server.URL)
+			require.NoError(t, err)
+			c, err := NewWithOptions(ctx, NewClientOpts{BaseURL: base, Transport: server.Client().Transport})
+			require.NoError(t, err)
+			orgs, err := c.listOrganizations(ctx, false, 300*time.Millisecond)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, orgs, 1)
+				require.Equal(t, "example", orgs[0].Slug)
+			}
+			require.EqualValues(t, tc.wantCalls, calls.Load())
+			if tc.wantCalls == 2 {
+				require.NotEqual(t, <-addresses, <-addresses)
+			}
+		})
+	}
 }

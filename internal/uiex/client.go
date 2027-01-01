@@ -71,7 +71,10 @@ func NewWithOptions(ctx context.Context, opts NewClientOpts) (*Client, error) {
 	}
 
 	// Observe cancellation before otelhttp ends the HTTP span.
-	transport := tracing.NewTransport(requestauth.Transport(opts.Transport))
+	if opts.Transport == nil {
+		opts.Transport = http.DefaultTransport
+	}
+	transport := tracing.NewTransport(requestauth.Transport(listTransport{opts.Transport}))
 	// Clients are constructed before deploy initializes the global propagator.
 	transport = httptracing.NewTransport(otelhttp.NewTransport(transport,
 		otelhttp.WithPropagators(propagation.NewCompositeTextMapPropagator(
