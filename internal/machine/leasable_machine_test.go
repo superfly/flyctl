@@ -391,35 +391,45 @@ func TestSmokeCheckRestart(t *testing.T) {
 		name     string
 		wantErr  string
 		wantWait time.Duration
+		second   *fly.MachineExitEvent
 	}{
-		{"crash loop", "appears to be crashing", 11 * time.Second},
-		{"recovered", "", 18 * time.Second},
-		{"truncated history", "", 20 * time.Second},
-		{"canceled", "context canceled", 11 * time.Second},
-		{"requested stop", "", 10 * time.Second},
-		{"previous launch", "", 10 * time.Second},
-		{"other version", "", 10 * time.Second},
+		{"crash loop", "appears to be crashing", 11 * time.Second, &fly.MachineExitEvent{ExitCode: 1, Restarting: true}},
+		{"retries exhausted", "appears to be crashing", 11 * time.Second, &fly.MachineExitEvent{ExitCode: 1}},
+		{"first exit truncated", "appears to be crashing", 11 * time.Second, &fly.MachineExitEvent{ExitCode: 1}},
+		{"stop after restart", "", 20 * time.Second, &fly.MachineExitEvent{ExitCode: 1, RequestedStop: true}},
+		{"clean exit after restart", "", 20 * time.Second, &fly.MachineExitEvent{}},
+		{"already recovered", "", 10 * time.Second, nil},
+		{"recovered", "", 18 * time.Second, nil},
+		{"truncated history", "", 20 * time.Second, nil},
+		{"canceled", "context canceled", 11 * time.Second, nil},
+		{"requested stop", "", 10 * time.Second, nil},
+		{"previous launch", "", 10 * time.Second, nil},
+		{"other version", "", 10 * time.Second, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
 				begin := time.Now()
+				launch := begin
+				if tc.name == "already recovered" {
+					launch = launch.Add(-time.Minute)
+				}
 				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
 					if err := ctx.Err(); err != nil {
 						return nil, err
 					}
 					m := target
 					m.Events = []*fly.MachineEvent{
-						{Type: "start", Timestamp: begin.UnixMilli()},
-						{Type: "launch", Timestamp: begin.Add(-time.Second).UnixMilli()},
+						{Type: "start", Timestamp: launch.UnixMilli()},
+						{Type: "launch", Timestamp: launch.Add(-time.Second).UnixMilli()},
 					}
-					elapsed := time.Since(begin)
+					elapsed := time.Since(launch)
 					if elapsed < 5*time.Second {
 						return &m, nil
 					}
 					exit := &fly.MachineExitEvent{ExitCode: 1, Restarting: true, RequestedStop: tc.name == "requested stop"}
 					req := &fly.MachineRequest{RestartCount: 1, ExitEvent: exit}
-					event := &fly.MachineEvent{Type: "exit", Timestamp: begin.Add(5 * time.Second).UnixMilli(), Request: req}
+					event := &fly.MachineEvent{ID: "first", Type: "exit", Timestamp: launch.Add(5 * time.Second).UnixMilli(), Request: req}
 					if tc.name == "previous launch" {
 						req.RestartCount = 2
 						event.Timestamp = begin.Add(-2 * time.Second).UnixMilli()
@@ -435,14 +445,21 @@ func TestSmokeCheckRestart(t *testing.T) {
 						m.State = "starting"
 						return &m, nil
 					}
-					start := &fly.MachineEvent{Type: "start", Timestamp: begin.Add(7 * time.Second).UnixMilli()}
+					start := &fly.MachineEvent{Type: "start", Status: "started", Timestamp: launch.Add(7 * time.Second).UnixMilli()}
 					m.Events = append([]*fly.MachineEvent{start}, m.Events...)
-					if tc.name == "truncated history" {
+					if tc.name == "truncated history" || tc.name == "already recovered" {
 						m.Events = m.Events[:2]
 					}
-					if tc.name == "crash loop" && elapsed >= 11*time.Second {
-						second := &fly.MachineRequest{RestartCount: 2, MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: exit}}
-						m.Events = append([]*fly.MachineEvent{{Type: "exit", Timestamp: time.Now().UnixMilli(), Request: second}}, m.Events...)
+					if tc.second != nil && elapsed >= 11*time.Second {
+						second := &fly.MachineRequest{RestartCount: 1, MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: tc.second}}
+						if tc.second.Restarting {
+							second.RestartCount++
+						}
+						if tc.name == "first exit truncated" {
+							m.Events = m.Events[:1]
+						}
+						m.State = fly.MachineStateStopped
+						m.Events = append([]*fly.MachineEvent{{ID: "second", Type: "exit", Status: "stopped", Timestamp: launch.Add(11 * time.Second).UnixMilli(), Request: second}}, m.Events...)
 					}
 
 					return &m, nil
@@ -464,6 +481,115 @@ func TestSmokeCheckRestart(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The API returns only five events. A retry can have a different slice
+// of the same Machine's history on each read.
+func TestSmokeCheckTerminalHistory(t *testing.T) {
+	type events = []*fly.MachineEvent
+	first := &fly.MachineEvent{ID: "a", Type: "exit", Timestamp: 10, Request: &fly.MachineRequest{
+		RestartCount: 1, ExitEvent: &fly.MachineExitEvent{ExitCode: 1, Restarting: true},
+	}}
+	launch := &fly.MachineEvent{Type: "launch", Timestamp: 15}
+	stop := &fly.MachineEvent{Type: "exit", Timestamp: 17, Request: &fly.MachineRequest{
+		ExitEvent: &fly.MachineExitEvent{ExitCode: 1, Restarting: true, RequestedStop: true},
+	}}
+	clean := &fly.MachineEvent{Type: "exit", Timestamp: 18, Request: &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{}}}
+	start := &fly.MachineEvent{Type: "start", Timestamp: 20}
+	last := &fly.MachineEvent{ID: "b", Type: "exit", Timestamp: 30, Request: &fly.MachineRequest{
+		RestartCount: 1, MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: &fly.MachineExitEvent{ExitCode: 1}},
+	}}
+	multiple := &fly.MachineEvent{ID: "c", Type: "exit", Timestamp: 30, Request: &fly.MachineRequest{
+		RestartCount: 2, ExitEvent: &fly.MachineExitEvent{ExitCode: 1},
+	}}
+	tag := &fly.MachineEvent{Type: "metadata_update", Status: "stopped", Timestamp: 31}
+	newStart := &fly.MachineEvent{Type: "start", Timestamp: 40}
+	duplicate := *first
+	duplicate.ID = last.ID
+	for _, tc := range []struct {
+		name                  string
+		target, poll, current events
+		fail                  bool
+	}{
+		{"both crashes", nil, nil, events{last, start, first}, true},
+		{"both already in target", events{last, start, first}, nil, events{last, start, first}, true},
+		{"multiple retries", nil, nil, events{multiple}, true},
+		{"restart only in target", events{start, first}, nil, events{last}, true},
+		{"restart only in poll", nil, events{first}, events{last}, true},
+		{"later poll has both exits", nil, events{last}, events{last, start, first}, true},
+		{"same terminal in both", events{last, start, first}, nil, events{last}, true},
+		{"metadata after exit", events{start, first}, nil, events{tag, last}, true},
+		{"missing first exit", nil, nil, events{last, start}, false},
+		{"same ID twice", nil, nil, events{last, start, &duplicate}, false},
+		{"new launch in target", events{start, launch, first}, nil, events{last}, false},
+		{"new launch in current", nil, events{first}, events{last, start, launch, first}, false},
+		{"new launch in poll", events{first}, events{launch}, events{last}, false},
+		{"stop in target", events{stop, first}, nil, events{last}, false},
+		{"stop in current", events{first}, nil, events{multiple, stop}, false},
+		{"stop in poll", events{first}, events{stop}, events{last}, false},
+		{"stop fell out after terminal", events{first}, events{last, start, stop}, events{tag, last}, false},
+		{"launch fell out after terminal", events{first}, events{last, start, launch}, events{tag, last}, false},
+		{"clean exit in poll", events{first}, events{clean}, events{last}, false},
+		{"requested restart", nil, nil, events{last, start, stop}, false},
+		{"stale after start", events{newStart, last, first}, nil, events{last, first}, false},
+		{"later start in poll", events{first}, events{newStart}, events{multiple}, false},
+		{"recovered", nil, nil, events{newStart, multiple}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStopped, Events: tc.target}
+			var history smokeHistory
+			if tc.poll != nil {
+				_, err := history.checkExit(target, &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStopped, Events: tc.poll})
+				assert.NoError(t, err)
+			}
+			current := &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStopped, Events: tc.current}
+			_, err := history.checkExit(target, current)
+			if tc.fail {
+				assert.ErrorContains(t, err, "appears to be crashing")
+			} else {
+				assert.NoError(t, err)
+				// A second read must not forget a stop or launch from a prior poll.
+				_, err = history.checkExit(target, current)
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestSmokeCheckRestartPolicy(t *testing.T) {
+	target := &fly.Machine{ID: "m1", Version: "v1"}
+	current := &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStopped, Events: []*fly.MachineEvent{{
+		Type: "exit", Timestamp: 30, Request: &fly.MachineRequest{
+			RestartCount: 2, ExitEvent: &fly.MachineExitEvent{ExitCode: 1},
+		},
+	}}}
+	for _, policy := range []fly.MachineRestartPolicy{fly.MachineRestartPolicyAlways, fly.MachineRestartPolicyNo, fly.MachineRestartPolicyOnFailure} {
+		current.Config = &fly.MachineConfig{Restart: &fly.MachineRestart{Policy: policy}}
+		var history smokeHistory
+		_, err := history.checkExit(target, current)
+		if policy == fly.MachineRestartPolicyOnFailure {
+			assert.ErrorContains(t, err, "appears to be crashing")
+		} else {
+			assert.NoError(t, err)
+		}
+	}
+}
+
+func TestSmokeCheckRetryTarget(t *testing.T) {
+	target := &fly.Machine{ID: "m1", Version: "v1", Events: []*fly.MachineEvent{{
+		Type: "exit", Timestamp: time.Now().Add(-time.Second).UnixMilli(), Request: &fly.MachineRequest{
+			RestartCount: 1, ExitEvent: &fly.MachineExitEvent{ExitCode: 1, Restarting: true},
+		},
+	}}}
+	current := &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted}
+	var history smokeHistory
+	restart, err := history.checkExit(target, current)
+	assert.NoError(t, err)
+	assert.Same(t, target.Events[0], restart)
+	target.Events[0].Timestamp = time.Now().Add(-time.Minute).UnixMilli()
+	restart, err = history.checkExit(target, current)
+	assert.NoError(t, err)
+	assert.Nil(t, restart)
 }
 
 func TestSmokeCheckLateLookupMiss(t *testing.T) {
