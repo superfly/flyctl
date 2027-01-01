@@ -11,6 +11,7 @@ import (
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/internal/wireguard"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type reportedTunnelError struct{ error }
@@ -32,7 +33,10 @@ func IsReportedTunnelError(err error) bool {
 func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppCompact, network string, quiet bool) (*Client, Dialer, error) {
 	io := iostreams.FromContext(ctx)
 
+	span := trace.SpanFromContext(ctx)
+	span.AddEvent("agent.startup.start")
 	agentclient, err := Establish(ctx, client)
+	span.AddEvent("agent.startup.finish")
 	slug := app.Organization.Slug
 	name := app.Name
 	if err != nil {
@@ -43,7 +47,9 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 		return nil, nil, tracing.WithWorkflowErrorFallback(errors.Wrap(err, "can't establish agent"), tracing.WorkflowErrorWireGuardAgent)
 	}
 
+	span.AddEvent("agent.establish.start")
 	dialer, err := agentclient.Dialer(ctx, slug, network)
+	span.AddEvent("agent.establish.finish")
 	if err != nil {
 		captureError(ctx, err, "agent-remote", slug, name)
 
@@ -61,7 +67,10 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 		io.StartProgressIndicatorMsg("Connecting to tunnel")
 		defer io.StopProgressIndicator()
 	}
-	if err := agentclient.WaitForTunnel(ctx, tunnelOrg(dialer.State(), slug), network); err != nil {
+	span.AddEvent("agent.probe.start")
+	err = agentclient.WaitForTunnel(ctx, tunnelOrg(dialer.State(), slug), network)
+	span.AddEvent("agent.probe.finish")
+	if err != nil {
 		captureError(ctx, err, "agent-remote", slug, name)
 
 		code := tracing.WorkflowErrorWireGuardTunnelProbe

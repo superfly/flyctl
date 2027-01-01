@@ -53,6 +53,10 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 
 	res, err := c.Ping(ctx)
 	if err != nil {
+		// A canceled ping does not mean the local agent needs to be started.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if !TokenModeEnabled() {
 			if err := prune(); err != nil {
 				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardPeerValidation)

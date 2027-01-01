@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/containerd/containerd/api/services/content/v1"
@@ -25,10 +27,14 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/terminal"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var _ imageBuilder = (*BuildkitBuilder)(nil)
@@ -130,7 +136,7 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 
 	streams.StartProgressIndicator()
 
-	buildkitClient, err := r.connectClient(ctx, app, opts.AppName)
+	buildkitClient, err := r.connectClient(ctx, app, opts.AppName, buildkitConnectTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create buildkit client: %w", err)
 	}
@@ -158,7 +164,19 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 	return image, nil
 }
 
-func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, appName string) (*client.Client, error) {
+const buildkitConnectTimeout = 90 * time.Second
+
+// Only return to provisioning when validation independently confirms
+// a builder problem. EnsureBuilder owns all wait, start and replacement
+// decisions and must run under the original caller deadline.
+func (r *BuildkitBuilder) builderNeedsRepair(ctx context.Context, app *flaps.App) bool {
+	ctx = requestauth.WithOrganizations(ctx, r.provisioner.orgID)
+	_, err := r.provisioner.validateBuilder(ctx, app)
+	var invalid ValidateBuilderError
+	return err != nil && (errors.As(err, &invalid) || isAppNotFound(err))
+}
+
+func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, appName string, budget time.Duration) (*client.Client, error) {
 	ensureBuilder := false
 	var err error
 	if r.addr == "" || r.replacement != nil {
@@ -172,6 +190,14 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 		r.addr = fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort)
 		ensureBuilder = true
 	}
+	// Share one budget across agent startup, tunnel probing and Info,
+	// including a change of route. Provisioning and the build itself
+	// keep the caller's deadline.
+	caller := ctx
+	ctx, cancel := context.WithTimeoutCause(ctx, budget, fmt.Errorf("connecting to BuildKit: %w", context.DeadlineExceeded))
+	defer cancel()
+	ctx, span := tracing.GetTracer().Start(ctx, "buildkit.connect")
+	defer span.End()
 	var opts []client.ClientOpt
 	if app != nil {
 		apiClient := flyutil.ClientFromContext(ctx)
@@ -180,18 +206,30 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 			return nil, fmt.Errorf("failed wireguard connection: %w", err)
 		}
 		opts = append(opts, client.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp", addr)
+			// The agent acknowledges a connection only after its upstream dial.
+			span.AddEvent("buildkit.dial.start")
+			conn, err := dialer.DialContext(ctx, "tcp", addr)
+			span.AddEvent("buildkit.dial.finish", trace.WithAttributes(attribute.Bool("success", err == nil)))
+			if err != nil {
+				return nil, err
+			}
+
+			return &buildkitConn{Conn: conn, span: span}, nil
 		}))
 	}
 
 	updateProgress(ctx, "Connecting to buildkit daemon at %s...", r.addr)
-	buildkitClient, err := client.New(buildkitTracingContext(ctx), r.addr, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create buildkit client: %w", err)
+	// A direct probe with a WireGuard fallback still needs to try that route.
+	retry := app != nil || !r.connectOverWireguard
+	var needsRepair func() bool
+	if !ensureBuilder && app != nil && app.AppRole == appRoleRemoteBuilder && r.provisioner.buildkitImage != "" && r.addr == fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort) {
+		needsRepair = func() bool { return r.builderNeedsRepair(ctx, app) }
 	}
-	_, err = buildkitClient.Info(ctx)
+	buildkitClient, fallback, err := probeBuildkit(ctx, r.addr, 25*time.Second, retry, needsRepair, opts...)
 	if err != nil {
-		_ = buildkitClient.Close()
+		if !fallback || ctx.Err() != nil {
+			return nil, fmt.Errorf("failed to connect to buildkit: %w", err)
+		}
 		if !r.connectOverWireguard {
 			return nil, fmt.Errorf("failed to connect to buildkit at %s: %w", r.addr, err)
 		}
@@ -202,17 +240,77 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 				return nil, fmt.Errorf("failed to get app: %w", err)
 			}
 
-			return r.connectClient(ctx, app, appName)
+			deadline, _ := ctx.Deadline()
+
+			return r.connectClient(caller, app, appName, time.Until(deadline))
 		} else if !ensureBuilder && r.provisioner.buildkitImage != "" { // Retry with ensureBuilder
 			r.addr = ""
 
-			return r.connectClient(ctx, nil, appName)
+			// A different builder gets its own connection budget after provisioning.
+			return r.connectClient(caller, nil, appName, buildkitConnectTimeout)
 		} else {
 			return nil, fmt.Errorf("failed to connect to buildkit: %w", err)
 		}
 	}
 
 	return buildkitClient, nil
+}
+
+// Record the first response separately from the agent's dial acknowledgment.
+type buildkitConn struct {
+	net.Conn
+	span  trace.Span
+	first sync.Once
+}
+
+func (c *buildkitConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.first.Do(func() { c.span.AddEvent("buildkit.first_byte") })
+	}
+	return n, err
+}
+
+// Only Info is replayable. A failed reconnect must not trigger provisioning
+// or discard the existing builder. The bool permits the legacy route fallback.
+func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retry bool, needsRepair func() bool, opts ...client.ClientOpt) (*client.Client, bool, error) {
+	span := trace.SpanFromContext(ctx)
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		c, err := client.New(buildkitTracingContext(ctx), addr, opts...)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to create buildkit client: %w", err)
+		}
+		read, cancel := context.WithTimeout(ctx, timeout)
+		span.AddEvent("buildkit.info.start", trace.WithAttributes(attribute.Int("attempt", attempt)))
+		_, err = c.Info(read)
+		stalled := read.Err() == context.DeadlineExceeded && status.Code(err) == codes.DeadlineExceeded
+		cancel()
+		span.AddEvent("buildkit.info.finish", trace.WithAttributes(attribute.Bool("success", err == nil)))
+		if err == nil {
+			return c, false, nil
+		}
+		_ = c.Close()
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		code := status.Code(err)
+		if code == codes.Unauthenticated || code == codes.PermissionDenied {
+			return nil, false, err
+		}
+		// A gRPC dial can reach its own deadline before Info does.
+		dialTimeout := code == codes.Unavailable && strings.Contains(err.Error(), "Error while dialing:") &&
+			(strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "i/o timeout"))
+		preface := code == codes.Unavailable && strings.Contains(err.Error(), "error reading server preface")
+		if !retry || attempt > 1 || (!preface && !stalled && !dialTimeout) {
+			return nil, attempt == 1, err
+		}
+		if needsRepair != nil && needsRepair() {
+			return nil, true, err
+		}
+	}
 }
 
 func updateProgress(ctx context.Context, msg string, a ...any) {
