@@ -238,6 +238,10 @@ func isMachineLookupMiss(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found"
 }
 
+// FailedCandidateError means the accepted version failed and the previous
+// version is still current. A previous-version read alone can race promotion.
+type FailedCandidateError struct{ error }
+
 // VerifyUpdateApplied checks the current version after a successful wait or
 // when the pinned version disappeared or entered a terminal state. The caller
 // supplies the same deadline used for the state wait.
@@ -329,7 +333,17 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 				}
 			}
 
-			return nil, false, fmt.Errorf("machine %s update failed: machine remains on previous version %s (state: %s)", target.ID, currentVersion, current.State)
+			err := fmt.Errorf("machine %s update failed: machine remains on previous version %s (state: %s)", target.ID, currentVersion, current.State)
+			// A failed launch can precede the revert or a newer update may
+			// already own the replacing state.
+			settled := current.State == fly.MachineStateStarted || current.State == fly.MachineStateStopped || current.State == fly.MachineStateSuspended
+			if settled && current.HostStatus == fly.HostStatusOk && current.ID == target.ID && previous.ID == target.ID &&
+				previous.Version != "" && current.Version == previous.Version && current.InstanceID == current.Version &&
+				(previous.InstanceID == "" || previous.InstanceID == current.Version) {
+				return nil, false, &FailedCandidateError{err}
+			}
+
+			return nil, false, err
 		default:
 			return nil, false, fmt.Errorf("machine %s update was superseded: expected version %s, found %s (state: %s)", target.ID, version, currentVersion, current.State)
 		}

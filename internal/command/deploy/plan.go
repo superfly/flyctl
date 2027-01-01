@@ -545,6 +545,8 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 func (md *machineDeployment) updateMachineGroups(ctx context.Context, machPairByProcessGroup map[string][]machinePairing, machineLogger *MachineLogger) error {
 	pgroup := errgroup.Group{}
 	pgroup.SetLimit(rollingStrategyMaxConcurrentGroups)
+	var firstUnpack sync.Once
+	var unpackErr error
 
 	for _, machineTuples := range machPairByProcessGroup {
 		pgroup.Go(func() error {
@@ -575,6 +577,13 @@ func (md *machineDeployment) updateMachineGroups(ctx context.Context, machPairBy
 			err := eg.Wait()
 			if err != nil {
 				tracing.RecordErrorEvent(ctx, trace.SpanFromContext(ctx), err)
+				// Independent groups finish even after the first error. Don't
+				// replay a failed image because another group failed faster.
+				var failed *mach.FailedCandidateError
+				var terminal *unrecoverableError
+				if errors.As(err, &failed) && errors.As(err, &terminal) {
+					firstUnpack.Do(func() { unpackErr = err })
+				}
 			}
 			if err != nil && strings.Contains(err.Error(), "lease currently held by") {
 				return &unrecoverableError{err: err}
@@ -584,7 +593,13 @@ func (md *machineDeployment) updateMachineGroups(ctx context.Context, machPairBy
 		})
 	}
 
-	return pgroup.Wait()
+	err := pgroup.Wait()
+	var terminal *unrecoverableError
+	if unpackErr != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.As(err, &terminal) {
+		return unpackErr
+	}
+
+	return err
 }
 
 func isMissingLeaseTarget(err error) bool {
@@ -1115,7 +1130,7 @@ func (md *machineDeployment) checkUpdatedMachine(ctx context.Context, oldMachine
 	checkReadiness := !healthcheckResult.machineChecksPassed || !healthcheckResult.smokeChecksPassed
 	if inPlaceUpdate && (skipLaunch || !checkReadiness) {
 		waitErr := lm.WaitForState(readinessCtx, "settled", waitTimeout, mach.WithVersion(machine.Version))
-		if _, err := mach.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, oldMachine, machine, waitErr); err != nil {
+		if err := md.verifyDeployUpdate(readinessCtx, oldMachine, machine, waitErr); err != nil {
 			return err
 		}
 	} else if checkReadiness {
@@ -1126,7 +1141,7 @@ func (md *machineDeployment) checkUpdatedMachine(ctx context.Context, oldMachine
 		}
 		state, err := waitForMachineState(readinessCtx, lm, []string{"stopped", "started", "suspended"}, waitTimeout, sl, waitOpts...)
 		if inPlaceUpdate {
-			_, err = mach.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, oldMachine, machine, err)
+			err = md.verifyDeployUpdate(readinessCtx, oldMachine, machine, err)
 		}
 		if err != nil {
 			tracing.RecordErrorEvent(ctx, span, err)
