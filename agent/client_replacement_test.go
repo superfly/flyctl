@@ -25,12 +25,75 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("FLY_AGENT_TEST_SERVE") == "1" && len(os.Args) == 4 && os.Args[1] == "agent" && os.Args[2] == "run" {
+		if err := serveTestAgent(); err != nil {
+			_ = os.WriteFile(os.Args[3], []byte(err.Error()), 0o600)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if os.Getenv("FLY_AGENT_TEST_DUPLICATE") == "1" && len(os.Args) == 4 && os.Args[1] == "agent" && os.Args[2] == "run" {
 		// Like a child that cannot acquire the daemon lock, leave the
 		// replacement serving the socket instead of running tests again.
 		os.Exit(1)
 	}
 	os.Exit(m.Run())
+}
+
+func serveTestAgent() error {
+	l, err := listenAt(PathToSocket())
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	// Startup polling and the final version check each ping this child.
+	for range 2 {
+		ping, err := acceptRequest(l, "ping")
+		if err != nil {
+			return err
+		}
+		if err := replyToPing(ping, buildinfo.Version().String()); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func TestEstablishStartsSameExecutableInLaterSecond(t *testing.T) {
+	t.Setenv("FLY_CONFIG_DIR", t.TempDir())
+	flyctl.InitConfig()
+	t.Setenv(IsolatedEnvKey, "0")
+	t.Setenv("FLY_AGENT_TEST_SERVE", "1")
+	dir, err := os.MkdirTemp("", "dev-agent-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "agent.sock")
+	t.Setenv(SocketPathEnvKey, socket)
+
+	old, err := listenAt(socket)
+	require.NoError(t, err)
+	defer old.Close()
+	played := make(chan error, 1)
+	go func() {
+		kill, err := pingedThenKilled(old)
+		if err == nil {
+			_ = old.Close()
+			err = kill.Close()
+		}
+		played <- err
+	}()
+
+	// Unstamped development versions used to be derived at process init.
+	// Force the child to initialize in a later second than this parent.
+	time.Sleep(time.Until(time.Unix(time.Now().Unix()+1, 0)) + 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("fo1_a")})
+	c, err := Establish(ctx, nil)
+	require.NoError(t, <-played)
+	require.NoError(t, err)
+	require.NotNil(t, c)
 }
 
 func TestEstablishChecksReplacementVersion(t *testing.T) {
