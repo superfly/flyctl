@@ -35,10 +35,12 @@ func TestConnectWSLeavesResolutionToDialer(t *testing.T) {
 
 func TestLegacyGatewayDNSRetry(t *testing.T) {
 	const gateway = "gateway.test"
-	temporary := &net.DNSError{IsTemporary: true, Err: "server misbehaving"}
-	again := &net.DNSError{IsTemporary: true}
-	notFound := &net.DNSError{IsNotFound: true}
-	permanent := &net.DNSError{Err: temporary.Err}
+	temporary := &net.DNSError{Name: gateway, IsTemporary: true, Err: "server misbehaving"}
+	again := &net.DNSError{Name: gateway, IsTemporary: true}
+	notFound := &net.DNSError{Name: gateway, IsNotFound: true}
+	permanent := &net.DNSError{Name: gateway, Err: temporary.Err}
+	timeout := &net.DNSError{Name: gateway, IsTemporary: true, IsTimeout: true}
+	other := &net.DNSError{Name: "other.test", IsTemporary: true}
 
 	for _, tc := range []struct {
 		name                string
@@ -49,22 +51,25 @@ func TestLegacyGatewayDNSRetry(t *testing.T) {
 	}{
 		{name: "recovers", answers: []error{temporary, nil}},
 		{name: "persistent", answers: []error{temporary, again}, want: again},
-		{name: "timeout", answers: []error{&net.DNSError{IsTimeout: true}, nil}},
+		{name: "timeout", answers: []error{timeout}, want: timeout},
+		{name: "other host", answers: []error{other}, want: other},
 		{name: "not found", answers: []error{notFound}, want: notFound},
 		{name: "permanent", answers: []error{permanent}, want: permanent},
 		{name: "proxy", answers: []error{temporary}, proxy: true, want: temporary},
 		{name: "redirect", answers: []error{temporary}, redirect: true, want: temporary},
 		{name: "short deadline", answers: []error{temporary}, budget: time.Second, want: temporary},
+		{name: "earlier deadline", answers: []error{temporary, nil}, budget: 1500 * time.Millisecond},
 		{name: "canceled", answers: []error{temporary}, cancelAfter: 50 * time.Millisecond, want: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				budget := tc.budget
-				if budget == 0 {
-					budget = 3 * time.Second
-				}
-				ctx, cancel := context.WithTimeout(t.Context(), budget)
+				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				if tc.budget > 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tc.budget)
+					defer stop()
+				}
 				if tc.cancelAfter > 0 {
 					time.AfterFunc(tc.cancelAfter, cancel)
 				}
@@ -77,10 +82,13 @@ func TestLegacyGatewayDNSRetry(t *testing.T) {
 					cause := tc.answers[calls]
 					calls++
 					got, _ := ctx.Deadline()
-					require.Equal(t, deadline, got)
 					if calls > 1 {
 						require.Greater(t, time.Since(start), time.Second)
+						if limit := time.Now().Add(time.Second); deadline.IsZero() || limit.Before(deadline) {
+							deadline = limit
+						}
 					}
+					require.Equal(t, deadline, got)
 					hooks := httptrace.ContextClientTrace(ctx)
 					host := gateway
 					if tc.proxy {
