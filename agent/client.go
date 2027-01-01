@@ -130,10 +130,21 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// wait for the agent to exit
 	waitUntilDeleted(ctx, PathToSocket(), time.Second)
 
-	started, err := startDaemon(ctx)
-	if _, busy := err.(alreadyStartingError); busy {
-		started = newClient("unix", PathToSocket())
-		_, err = started.pingStarted(ctx, err)
+	// Another command may already have replaced the old agent and released
+	// the start lock. Check before starting another process, without killing
+	// an incompatible replacement.
+	started := newClient("unix", PathToSocket())
+	_, err = started.pingCurrent(ctx)
+	if err != nil && !errors.Is(err, errAgentVersionMismatch) && ctx.Err() == nil {
+		started, err = startDaemon(ctx)
+		if _, busy := err.(alreadyStartingError); busy {
+			started = newClient("unix", PathToSocket())
+			_, err = started.pingStarted(ctx, err)
+		} else if err == nil {
+			// Startup can also find a replacement that arrived after our
+			// check. A successful dial alone doesn't verify its version.
+			_, err = started.pingCurrent(ctx)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -148,6 +159,22 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 // agent is ready, so check once. If there is no agent of this version to use,
 // startErr is reported and returned.
 func (c *Client) pingStarted(ctx context.Context, startErr error) (PingResponse, error) {
+	res, err := c.pingCurrent(ctx)
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	if err != nil {
+		sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
+
+		return res, startErr
+	}
+
+	return res, nil
+}
+
+var errAgentVersionMismatch = errors.New("running agent version does not match current flyctl")
+
+func (c *Client) pingCurrent(ctx context.Context) (PingResponse, error) {
 	probe, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 
@@ -155,13 +182,14 @@ func (c *Client) pingStarted(ctx context.Context, startErr error) (PingResponse,
 	if ctx.Err() != nil {
 		return res, ctx.Err()
 	}
-	if err != nil || res.Version != buildinfo.Version().String() {
-		sentry.CaptureException(startErr, sentry.WithTraceID(ctx))
-
-		return res, startErr
+	if err != nil && probe.Err() != nil {
+		return res, probe.Err()
+	}
+	if err == nil && res.Version != buildinfo.Version().String() {
+		err = fmt.Errorf("%w: got %q, want %q", errAgentVersionMismatch, res.Version, buildinfo.Version())
 	}
 
-	return res, nil
+	return res, err
 }
 
 // agentGone reports whether a request failed in a way that means its agent has

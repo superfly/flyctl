@@ -177,10 +177,14 @@ func acceptRequest(l net.Listener, want string) (net.Conn, error) {
 
 // replyToPing answers as a background agent of the given version, then hangs up.
 func replyToPing(conn net.Conn, version string) error {
+	// TokenMode skips the peer check, which would need an API client.
+	return replyToPingResponse(conn, PingResponse{Version: version, Background: true, TokenMode: true})
+}
+
+func replyToPingResponse(conn net.Conn, response PingResponse) error {
 	defer conn.Close()
 
-	// TokenMode skips the peer check, which would need an API client.
-	reply, err := json.Marshal(PingResponse{Version: version, Background: true, TokenMode: true})
+	reply, err := json.Marshal(response)
 	if err != nil {
 		return err
 	}
