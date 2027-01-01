@@ -303,8 +303,9 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 	if options.version != "" {
 		waitOpts = append(waitOpts, flaps.WithWaitVersion(options.version))
 	}
+	var poll stateWait
 	for {
-		err := waitForStateOnce(waitCtx, lm.flapsClient, lm.appName, lm.Machine().ID, waitOpts...)
+		err := poll.once(waitCtx, lm.flapsClient, lm.appName, lm.Machine().ID, waitOpts...)
 		notFoundResponse := isNotFoundErr(err)
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
@@ -539,6 +540,96 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 	return err
 }
 
+// A slow response can still be valid. Give it the full window while
+// allowing one overlapping GET on a separate connection. The boolean
+// tells the caller to isolate later reads only if that route won.
+func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline time.Time, b *backoff.Backoff, observed bool) (*fly.Machine, error, bool) {
+	type result struct {
+		m     *fly.Machine
+		err   error
+		fresh bool
+	}
+	done := make(chan result, 2)
+	get := func(ctx context.Context) {
+		m, err := lm.flapsClient.Get(ctx, lm.appName, id)
+		done <- result{m, err, flapsutil.IsFreshRead(ctx)}
+	}
+	go get(ctx)
+	timer := time.NewTimer(min(smokeWindow/2, time.Until(deadline)/2))
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.m, r.err, false
+	case <-timer.C:
+		if ctx.Err() != nil {
+			return nil, ctx.Err(), false
+		}
+	}
+	fresh, cancel := context.WithCancel(flapsutil.WithFreshRead(ctx))
+	defer cancel()
+	go get(fresh)
+	// Retry on the route that answered, keeping at most one request on
+	// each route. A 404 must survive the other read hitting its deadline.
+	var retry <-chan time.Time
+	var retryCtx context.Context
+	var failure result
+	// A server response is stronger evidence than a dial error, even if
+	// both are retryable. A missing Machine needs special treatment below.
+	priority := func(err error) int {
+		var api *flaps.FlapsError
+		switch {
+		case isNotFoundErr(err):
+			return 4
+		case errors.As(err, &api) && api.ResponseStatusCode > 0:
+			return 3
+		case flapsutil.IsTransientFlapsError(err):
+			return 2
+		case err != nil:
+			return 1
+		default:
+			return 0
+		}
+	}
+	for {
+		select {
+		case r := <-done:
+			if ctx.Err() != nil && failure.err != nil {
+				return nil, failure.err, failure.fresh
+			}
+			// Let the outer loop reserve its final version check after a late
+			// lookup miss. A transport error on one connection cannot rule out
+			// a successful answer on the other.
+			var apiErr *flaps.FlapsError
+			if r.err == nil || (observed && isMachineLookupMiss(r.err)) ||
+				(errors.As(r.err, &apiErr) && apiErr.ResponseStatusCode >= 400 && !isNotFoundErr(r.err) && !flapsutil.IsTransientFlapsError(r.err)) {
+				return r.m, r.err, r.fresh
+			}
+			if rank, previous := priority(r.err), priority(failure.err); rank > previous || (rank == previous && !r.fresh) {
+				failure = r
+			}
+			if retry != nil { // Both attempts failed.
+				return nil, failure.err, failure.fresh
+			}
+			retryCtx = ctx
+			if r.fresh {
+				retryCtx = fresh
+			}
+			retry = time.After(lm.nextRetryDelay(b))
+		case <-retry:
+			if ctx.Err() != nil {
+				return nil, failure.err, failure.fresh
+			}
+			retry = nil
+			go get(retryCtx)
+		case <-ctx.Done():
+			if failure.err != nil {
+				return nil, failure.err, failure.fresh
+			}
+			return nil, ctx.Err(), true
+		}
+	}
+}
+
 func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "wait_for_smoke_checks")
 	defer span.End()
@@ -568,12 +659,27 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	observed, finalRead, extended := false, false, false
 	var history smokeHistory
 	var notFoundErr error
+	var seen bool
+	readCtx, stopReads := context.WithCancel(waitCtx)
+	defer stopReads()
 	for {
 		var machine *fly.Machine
 		// The window can close during a delay. A read after that can only fail.
 		err := waitCtx.Err()
 		if err == nil {
-			machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+			if finalRead || flapsutil.IsFreshRead(waitCtx) || time.Until(deadline) < time.Second {
+				machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+			} else {
+				var recovered bool
+				machine, err, recovered = lm.smokeRead(readCtx, target.ID, deadline, b, observed)
+				if recovered {
+					stopReads()
+					// Canceling an HTTP/2 stream leaves its connection in the pool.
+					// Isolate later reads as well, including any restart extension.
+					ctx = flapsutil.WithFreshRead(ctx)
+					waitCtx = flapsutil.WithFreshRead(waitCtx)
+				}
+			}
 		}
 		switch {
 		case finalRead:
@@ -590,11 +696,17 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 			tracing.RecordCancellation(waitCtx, span)
 			return waitCtx.Err()
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
+			if isNotFoundErr(err) {
+				notFoundErr = err
+			}
 			if notFoundErr != nil {
 				tracing.RecordErrorEvent(waitCtx, span, notFoundErr)
 				return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, notFoundErr)
 			}
 			tracing.RecordCancellation(waitCtx, span)
+			if !seen {
+				return fmt.Errorf("could not observe machine %s during smoke checks: %w", target.ID, waitCtx.Err())
+			}
 
 			return nil
 		case isNotFoundErr(err):
@@ -634,6 +746,7 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 		}
 
 		notFoundErr = nil
+		seen = seen || (machine != nil && machine.ID == target.ID && (version == "" || updateVersion(machine) == version))
 		observed = started(machine)
 		restart, err := history.checkExit(target, machine)
 		if err != nil {
@@ -641,7 +754,7 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 
 			return err
 		}
-		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > smokeWindow && (version == "" || observed) {
+		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > smokeWindow && machine.ID == target.ID && (version == "" || observed) {
 			return nil
 		}
 		if restart != nil && !extended && (!observed || !recoveredSmokeRestart(machine, restart)) {
@@ -651,6 +764,8 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 			waitCtx, stop = context.WithDeadlineCause(ctx, deadline.Add(smokeWindow), timeout)
 			defer stop()
 			deadline, _ = waitCtx.Deadline()
+			readCtx, stopReads = context.WithCancel(waitCtx)
+			defer stopReads()
 			extended, finalRead = true, false
 		}
 		if finalRead {

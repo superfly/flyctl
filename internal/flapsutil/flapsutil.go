@@ -44,6 +44,17 @@ func NewClientWithOptions(ctx context.Context, opts flaps.NewClientOpts) (*flaps
 	return flaps.NewWithOptions(ctx, opts)
 }
 
+type freshReadKey struct{}
+
+// WithFreshRead isolates a recovery GET from pooled connections without
+// closing any sockets shared with other requests.
+func WithFreshRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshReadKey{}, true)
+}
+
+// IsFreshRead reports whether this GET must bypass the original pool.
+func IsFreshRead(ctx context.Context) bool { return ctx.Value(freshReadKey{}) == true }
+
 type startEventKey struct{}
 
 // WithSingleStart prevents transport replay, even when the caller has no

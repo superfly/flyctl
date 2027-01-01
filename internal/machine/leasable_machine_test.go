@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
@@ -1105,6 +1106,288 @@ func TestWaitForHealthchecksToPass_HealthReads(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			assert.Equal(t, len(tc.reads), calls)
+		})
+	}
+}
+
+// Ensure a smoke window cannot pass without reading the deployed Machine,
+// even if its first status request takes the entire window.
+func TestSmokeObservationDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recover bool
+		version string
+		wantErr bool
+	}{
+		{"unreadable", false, "", true},
+		{"recovered", true, "current", false},
+		{"different version", true, "other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				start := time.Now()
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					if calls.Add(1) == 1 || !tc.recover {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					m := startedMachine(id)
+					m.State = fly.MachineStateStarted
+					m.HostStatus = fly.HostStatusOk
+					m.Version = tc.version
+
+					return m, nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1", Version: "current"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				err := lm.waitForSmokeChecks(t.Context())
+				if tc.wantErr {
+					assert.ErrorContains(t, err, "could not observe")
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.LessOrEqual(t, time.Since(start), smokeWindow)
+				if tc.name != "different version" {
+					assert.Equal(t, int32(2), calls.Load())
+				}
+			})
+		})
+	}
+}
+
+// Ensure three healthy Machines cannot hide a fourth that crashes after
+// a stalled read recovers. The original pool remains unusable throughout.
+func TestSmokeCrashAfterRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		begin := time.Now()
+		results := make(chan error, 4)
+		for _, id := range []string{"a", "b", "c", "d"} {
+			go func() {
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					m := startedMachine(id)
+					m.State, m.HostStatus, m.Version = fly.MachineStateStarted, fly.HostStatusOk, "v1"
+					if id != "d" {
+						return m, nil
+					}
+					if !flapsutil.IsFreshRead(ctx) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					m.Events[0].Timestamp = time.Now().UnixMilli()
+					if time.Since(begin) >= 6*time.Second {
+						req := &fly.MachineRequest{RestartCount: 2, ExitEvent: &fly.MachineExitEvent{ExitCode: 1, Restarting: true}}
+						m.Events = append([]*fly.MachineEvent{{Type: "exit", Timestamp: time.Now().UnixMilli(), Request: req}}, m.Events...)
+					}
+
+					return m, nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: id, Version: "v1"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				results <- lm.waitForSmokeChecks(t.Context())
+			}()
+		}
+		failures := 0
+		for range 4 {
+			if err := <-results; err != nil {
+				failures++
+				assert.ErrorContains(t, err, "appears to be crashing")
+			}
+		}
+		assert.Equal(t, 1, failures)
+	})
+}
+
+// Ensure a normal server timeout following a local stall does not send
+// the next long poll back to the original connection.
+func TestWaitRecoveryAfterServerTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		client := &mock.FlapsClient{WaitFunc: func(ctx context.Context, _, _ string, _ ...flaps.WaitOption) error {
+			calls++
+			switch calls {
+			case 1:
+				<-ctx.Done()
+				return ctx.Err()
+			case 2:
+				assert.True(t, flapsutil.IsFreshRead(ctx))
+				return context.DeadlineExceeded
+			default:
+				assert.True(t, flapsutil.IsFreshRead(ctx))
+				return nil
+			}
+		}}
+		var poll stateWait
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		assert.ErrorIs(t, poll.once(ctx, client, "app", "m1"), context.DeadlineExceeded)
+		assert.ErrorIs(t, poll.once(ctx, client, "app", "m1"), context.DeadlineExceeded)
+		assert.NoError(t, poll.once(ctx, client, "app", "m1"))
+		assert.Equal(t, 3, calls)
+	})
+}
+
+// Ensure a slow but valid first response can still win, and a quick
+// transient error does not use up recovery for a later stalled read.
+func TestSmokeSlowStatus(t *testing.T) {
+	for _, tc := range []string{"slow success", "slow success with failed recovery", "recovery dial failed", "transient then stall", "empty response"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					n := calls.Add(1)
+					switch tc {
+					case "slow success", "slow success with failed recovery", "recovery dial failed":
+						if tc == "recovery dial failed" && flapsutil.IsFreshRead(ctx) {
+							return nil, &net.OpError{Op: "dial", Err: errors.New("no route to host")}
+						}
+						if tc == "slow success with failed recovery" && flapsutil.IsFreshRead(ctx) {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+						}
+						select {
+						case <-time.After(7 * time.Second):
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					case "transient then stall":
+						if n == 1 {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+						}
+						if !flapsutil.IsFreshRead(ctx) {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+					case "empty response":
+						return nil, nil
+					}
+
+					return startedMachine(id), nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				begin := time.Now()
+				err := lm.waitForSmokeChecks(t.Context())
+				if tc == "empty response" {
+					assert.ErrorContains(t, err, "incomplete machine")
+					return
+				}
+				assert.NoError(t, err)
+				assert.Less(t, time.Since(begin), smokeWindow)
+			})
+		})
+	}
+}
+
+// Ensure a fast recovery error is handled while there is still time to
+// retry. A late 404 must not be erased by an earlier healthy observation.
+func TestSmokeRecoveryErrors(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			var pooled, fresh atomic.Int32
+			client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+				if flapsutil.IsFreshRead(ctx) {
+					n := fresh.Add(1)
+					if missing {
+						return nil, notFoundErr()
+					}
+					if n == 1 {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+					}
+
+					return startedMachine(id), nil
+				}
+				if pooled.Add(1) == 1 && missing {
+					return &fly.Machine{ID: id}, nil
+				}
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			}}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+			lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+			err := lm.waitForSmokeChecks(t.Context())
+			if missing {
+				assert.ErrorContains(t, err, "machine not found")
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.GreaterOrEqual(t, fresh.Load(), int32(2))
+		})
+	}
+}
+
+// Ensure a recovery 404 after a confirmed start gets the reserved final
+// check even if waiting for the next retry would exhaust the window.
+func TestSmokeLateRecoveryMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
+		var pooled, fresh atomic.Int32
+		client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+			if flapsutil.IsFreshRead(ctx) {
+				if fresh.Add(1) == 1 {
+					return nil, notFoundErr()
+				}
+				return &target, nil
+			}
+			if pooled.Add(1) == 1 {
+				return &target, nil
+			}
+			<-ctx.Done()
+
+			return nil, ctx.Err()
+		}}
+		lm := newTestLeasableMachine(client, &target)
+		lm.retryDelay = func(time.Duration) time.Duration { return 8 * time.Second }
+		assert.NoError(t, lm.waitForSmokeChecks(t.Context()))
+		assert.Equal(t, int32(2), fresh.Load())
+	})
+}
+
+// Ensure a failed recovery connection cannot displace a working pool or
+// hide a retryable server response, regardless of which reply arrives first.
+func TestSmokeKeepsWorkingPool(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failFirst   bool
+		pooledDelay time.Duration
+	}{
+		{"slow success", false, 7 * time.Second},
+		{"server error first", true, 5100 * time.Millisecond},
+		{"dial error first", true, 5500 * time.Millisecond},
+		{"transient dial first", true, 5500 * time.Millisecond},
+		{"silent recovery connection", true, 5100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var pooled atomic.Int32
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					if flapsutil.IsFreshRead(ctx) {
+						if tc.name == "silent recovery connection" {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						time.Sleep(200 * time.Millisecond)
+						if tc.name == "transient dial first" {
+							return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+						}
+
+						return nil, &net.OpError{Op: "dial", Err: errors.New("no route to host")}
+					}
+					if pooled.Add(1) == 1 {
+						time.Sleep(tc.pooledDelay)
+						if tc.failFirst {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+						}
+						return &fly.Machine{ID: id}, nil
+					}
+
+					return startedMachine(id), nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				assert.NoError(t, lm.waitForSmokeChecks(t.Context()))
+				assert.Equal(t, int32(2), pooled.Load())
+			})
 		})
 	}
 }
