@@ -71,6 +71,7 @@ func (t listTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			return isolated.RoundTrip(r)
 		}
 	}
+
 	return t.base.RoundTrip(r)
 }
 
@@ -104,6 +105,7 @@ func (c *Client) listOrganizations(ctx context.Context, admin bool, attempt time
 		if err != nil {
 			return nil, fmt.Errorf("failed to read response body: %w", err)
 		}
+
 		return body, nil
 	}
 	first, stop := context.WithTimeout(ctx, attempt)
@@ -124,6 +126,7 @@ func (c *Client) listOrganizations(ctx context.Context, admin bool, attempt time
 	if err = json.Unmarshal(body, &response); err != nil {
 		return nil, fmt.Errorf("failed to decode response, please try again: %w", err)
 	}
+
 	return response.Organizations, nil
 }
 

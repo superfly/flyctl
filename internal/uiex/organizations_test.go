@@ -269,6 +269,7 @@ func TestListOrganizationsStalls(t *testing.T) {
 						w.(http.Flusher).Flush()
 					}
 					<-r.Context().Done()
+
 					return
 				}
 				fmt.Fprint(w, `{"organizations":[{"slug":"example"}]}`)
@@ -300,5 +301,39 @@ func TestListOrganizationsStalls(t *testing.T) {
 				require.NotEqual(t, <-addresses, <-addresses)
 			}
 		})
+	}
+}
+
+// Ensure a cut-off body can recover, but an HTTP retry already performed
+// by the underlying transport doesn't lead to a third list request.
+func TestListOrganizationsTruncated(t *testing.T) {
+	for _, gateway := range []bool{false, true} {
+		var calls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			if gateway && n == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			if n == 1 || gateway {
+				w.Header().Set("Content-Length", "100")
+				fmt.Fprint(w, "{")
+				return
+			}
+			fmt.Fprint(w, `{"organizations":[]}`)
+		}))
+		ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+		base, err := url.Parse(server.URL)
+		require.NoError(t, err)
+		client, err := NewWithOptions(ctx, NewClientOpts{BaseURL: base})
+		require.NoError(t, err)
+		_, err = client.ListOrganizations(ctx, false)
+		server.Close()
+		if gateway {
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		} else {
+			require.NoError(t, err)
+		}
+		require.EqualValues(t, 2, calls.Load())
 	}
 }
