@@ -173,6 +173,8 @@ type machineDeployment struct {
 	releaseCommandMachine machine.MachineSet
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
 	availableVolumeCounts map[string]map[string]int
+	// appVolumes are all of the app's volumes, usable or not.
+	appVolumes            []fly.Volume
 	inventoryRegions      *flaps.RegionData
 	stageGroupChange      bool
 	filteredStages        []*fly.Machine
@@ -760,6 +762,7 @@ func (md *machineDeployment) setVolumes(ctx context.Context) error {
 	}
 
 	md.volumeRegions = createdVolumeRegions(volumes)
+	md.appVolumes = volumes
 	unattached := lo.Filter(volumes, func(v fly.Volume, _ int) bool {
 		return v.AttachedAllocation == nil && v.AttachedMachine == nil && v.HostStatus == "ok"
 	})
@@ -794,6 +797,28 @@ func consumeAvailableVolumeCount(counts map[string]map[string]int, name, region 
 	}
 
 	return taken
+}
+
+// missingVolumeError marks err, a deploy's refusal for lack of unattached
+// volumes called name in regions, as expected: the message says how to create
+// them. That may be the wrong advice if the app has one there on an unhealthy
+// host, or one in any region attached to a Machine this deploy doesn't see: an
+// incomplete Machine list makes an existing group look new, and new groups only
+// look in the primary region. Then err is returned as is and goes to Sentry.
+func (md *machineDeployment) missingVolumeError(err error, name string, regions ...string) error {
+	machineIDs := lo.Map(md.machineSet.GetMachines(), func(lm machine.LeasableMachine, _ int) string {
+		return lm.Machine().ID
+	})
+	if lo.ContainsBy(md.appVolumes, func(v fly.Volume) bool {
+		unhealthy := v.HostStatus != "ok" && slices.Contains(regions, v.Region)
+		unseen := v.AttachedMachine != nil && !slices.Contains(machineIDs, *v.AttachedMachine)
+
+		return v.Name == name && (unhealthy || unseen)
+	}) {
+		return err
+	}
+
+	return flyerr.Expected(err)
 }
 
 func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
@@ -881,23 +906,23 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				regions := needsVol[volSrc]
 				needsPerRegion := lo.CountValues(regions)
 
-				var missing []string
+				var missing, missingRegions []string
 				regionNames := lo.Keys(needsPerRegion)
 				slices.Sort(regionNames)
 				for _, rn := range regionNames {
 					requested := needsPerRegion[rn]
 					if count := requested - consumeAvailableVolumeCount(rolloutVolumes, volSrc, rn, requested); count > 0 {
 						missing = append(missing, fmt.Sprintf("%s=%d", rn, count))
+						missingRegions = append(missingRegions, rn)
 					}
 				}
 				if len(missing) > 0 {
 					// TODO: May change this by a prompt to create new volumes right away (?)
-					// A matching volume may be on an unreachable host.
-					return fmt.Errorf(
+					return md.missingVolumeError(fmt.Errorf(
 						"Process group '%s' needs volumes with name '%s' to fulfill mounts defined in fly.toml; "+
 							"Run `fly volume create %s -r REGION -n COUNT` for the following regions and counts: %s",
 						groupName, volSrc, volSrc, strings.Join(missing, " "),
-					)
+					), volSrc, missingRegions...)
 				}
 			}
 
@@ -910,9 +935,10 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 			for _, m := range groupConfig.Mounts {
 				region := md.appConfig.PrimaryRegion
 				if consumeAvailableVolumeCount(rolloutVolumes, m.Source, region, 1) == 0 {
-					return fmt.Errorf(
+					return md.missingVolumeError(fmt.Errorf(
 						"creating a new machine in group '%s' requires an unattached '%s' volume in region '%s'. Create it with `fly volume create %s --region %s`",
-						groupName, m.Source, region, m.Source, region)
+						groupName, m.Source, region, m.Source, region,
+					), m.Source, region)
 				}
 			}
 		}
