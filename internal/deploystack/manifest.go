@@ -14,10 +14,11 @@ import (
 )
 
 type project struct {
-	launchers    []string
-	next, svelte bool
-	name, main   string
-	scripts      map[string]string
+	launchers                         []string
+	next, svelte, typed, nuxt, analog bool
+	workspaces, deps                  []string
+	name, main                        string
+	scripts                           map[string]string
 }
 
 // Keys are exact ecosystem names. Values are fixed wire IDs. Never export a
@@ -51,6 +52,12 @@ var (
 )
 
 func manifest(a *analysis, ctx scope, name string) *project {
+	return parseManifest(a, ctx, name, true)
+}
+
+// Inspecting workspace candidates is separate from recording declarations
+// for a package selected by a command.
+func parseManifest(a *analysis, ctx scope, name string, record bool) *project {
 	data := a.files.read(ctx.root, absolute(ctx.dir, name), false)
 	if data == nil || !a.consume(len(data)) {
 		return nil
@@ -61,7 +68,8 @@ func manifest(a *analysis, ctx scope, name string) *project {
 	switch name {
 	case "package.json", "composer.json":
 		var pkg struct {
-			Main            string
+			Name, Main      string
+			Workspaces      json.RawMessage
 			Scripts         map[string]string
 			Dependencies    map[string]any
 			DevDependencies map[string]any
@@ -73,7 +81,20 @@ func manifest(a *analysis, ctx scope, name string) *project {
 			deps = slices.Collect(maps.Keys(php.Require))
 		} else {
 			err = json.Unmarshal(data, &pkg)
-			p.main = pkg.Main
+			p.name, p.main = pkg.Name, pkg.Main
+			if len(pkg.Workspaces) != 0 {
+				// A literal directory in the workspace list can select a
+				// package by path even if its npm name has a scope.
+				var dirs []string
+				if json.Unmarshal(pkg.Workspaces, &dirs) == nil {
+					p.workspaces = dirs
+				}
+			}
+			for _, deps := range []map[string]any{pkg.Dependencies, pkg.DevDependencies} {
+				p.typed = p.typed || deps["typescript"] != nil
+				p.nuxt = p.nuxt || deps["nuxt"] != nil
+				p.analog = p.analog || deps["@analogjs/platform"] != nil
+			}
 			p.scripts = pkg.Scripts
 			_, p.next = pkg.Dependencies["next"]
 			_, p.svelte = pkg.Dependencies["@sveltejs/kit"]
@@ -201,13 +222,20 @@ func manifest(a *analysis, ctx scope, name string) *project {
 		a.partial("parse_error")
 		return nil
 	}
+	p.deps = deps
+	if record {
+		recordDependencies(a, deps)
+	}
+
+	return &p
+}
+
+func recordDependencies(a *analysis, deps []string) {
 	add(&a.Evidence, "manifest")
 	slices.Sort(deps)
 	for _, dep := range deps {
 		declare(a, dep)
 	}
-
-	return &p
 }
 
 // Gradle defaults to the distribution name. With explicitly named
@@ -266,6 +294,14 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	if len(args) == 0 {
 		return
 	}
+	if ctx.output != nil && id == "npm" && len(args) == 3 && args[0] == "run" && args[1] == "build" && (args[2] == "--ws" || args[2] == "--workspaces") {
+		buildWorkspaces(a, ctx)
+		return
+	}
+	if ctx.output != nil && id == "pnpm" && len(args) > 2 && args[0] == "exec" && args[1] == "vp" {
+		workspaceBuild(ctx, "vp", args[2:])
+		return
+	}
 	if ctx.output != nil && id == "pnpm" && slices.Equal(args, []string{"-r", "build"}) {
 		workspaceBuild(ctx, id, args)
 		return
@@ -287,6 +323,7 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	// Selectors may precede or follow a script name. Do not apply a
 	// selector to the root manifest or parse flags passed to a script.
 	var selected string
+	var byName bool
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		key, value, inline := strings.Cut(args[i], "=")
@@ -301,7 +338,16 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 				value = args[i]
 			}
 			workspace := key == "--workspace" || key == "-w" || key == "--filter" || key == "-F"
-			if selected != "" || !literal(value) || (workspace && !strings.HasPrefix(value, "./")) {
+			if workspace && !strings.HasPrefix(value, "./") && ctx.output != nil && literal(value) && !strings.Contains(value, "/") && value != ".." && value != "." {
+				switch {
+				case id == "pnpm" && (key == "--filter" || key == "-F"):
+					byName = true
+				case id == "npm" && (key == "--workspace" || key == "-w"):
+					root := manifest(a, ctx, "package.json")
+					workspace = root == nil || !slices.Contains(root.workspaces, value)
+				}
+			}
+			if selected != "" || !literal(value) || (workspace && !byName && !strings.HasPrefix(value, "./")) {
 				a.partial("dynamic_path")
 				return
 			}
@@ -324,7 +370,19 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	if len(args) == 0 {
 		return
 	}
-	p := manifest(a, ctx, "package.json")
+	p := parseManifest(a, ctx, "package.json", !byName)
+	if byName {
+		if p == nil || p.name != selected {
+			a.partial("dynamic_path")
+			return
+		}
+		// A matching name establishes the selected project.
+		recordDependencies(a, p.deps)
+		if args[0] == "deploy" {
+			pnpmDeploy(ctx, args[1:])
+			return
+		}
+	}
 	lock := map[string]string{"npm": "package-lock.json", "pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock", "bun": "bun.lock"}[id]
 	if src, _ := a.files.resolve(ctx.root, absolute(ctx.dir, lock)); src != "" {
 		if info := a.files.info(src); info != nil && info.Mode().IsRegular() {
@@ -366,6 +424,17 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 		}
 
 		return
+	}
+	if ctx.output != nil && key == "build" && p.typed && typeScriptFile(p.main) && path.Clean(p.main) == "src/index.ts" && typedEntry(a, ctx, "src/index") {
+		// A custom build script can hide its compiler. Only connect
+		// the package's typed main to the corresponding emitted file.
+		for _, scriptName := range []string{"start", "start:prod"} {
+			launch := strings.Fields(p.scripts[scriptName])
+			if launchesIndex(launch) {
+				markBundle(ctx, "dist/index.js")
+				break
+			}
+		}
 	}
 	if !descend(a, &ctx, ctx.dir+"/package.json:"+key) {
 		return

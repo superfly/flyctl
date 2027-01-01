@@ -71,7 +71,7 @@ func Analyze(in Input) string {
 	a := &analysis{
 		steps: 2048, bytesLeft: 1 << 20,
 		summary: summary{
-			Schema: 1, Rules: 3, Source: "dockerfile", Analysis: "complete",
+			Schema: 1, Rules: 4, Source: "dockerfile", Analysis: "complete",
 			prediction: prediction{Language: "unknown", Runtime: "unknown", Confidence: "unknown"},
 		},
 	}

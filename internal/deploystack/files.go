@@ -28,6 +28,7 @@ type layer struct {
 	src, dst   string
 	excluded   *exclusions
 	mount      bool
+	byName     bool
 	pattern    string
 	compiled   string
 	external   bool
@@ -41,6 +42,7 @@ type files struct {
 	checkAliases  bool
 	stats         map[string]fs.FileInfo
 	cache         map[string][]byte
+	binaries      map[string]bool
 	probes, count int
 }
 
@@ -148,7 +150,7 @@ func (f *files) directory(l *layer, name string) bool {
 			return true
 		}
 		if p.dst == name && p.compiled != "" {
-			return p.compiled == "typescript" || p.compiled == "publish"
+			return p.compiled == "typescript" || p.compiled == "publish" || p.compiled == "nest" || p.compiled == "deploy"
 		}
 	}
 	src, compiled := f.resolve(l, name)
@@ -191,6 +193,37 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 		}
 		if current.external {
 			return "", "", true
+		}
+		if current.compiled == "nest" {
+			if f.startup && (path.Ext(name) == ".js" || path.Ext(name) == "") {
+				project := scope{dir: current.dst, root: current.from}
+				opts, ok := tsOptions(f.a, project, path.Join(project.dir, "tsconfig.build.json"), 0)
+				if opts.OutDir == "" {
+					opts.OutDir = path.Join(project.dir, "dist")
+				}
+				if ok && (opts.NoEmit == nil || !*opts.NoEmit) && strings.HasPrefix(name, opts.OutDir+"/") {
+					return "", "typescript", true
+				}
+			}
+
+			continue
+		}
+		if current.compiled == "deploy" {
+			// pnpm deploy copies a packaged subset. Only carry the
+			// package manifest and previously linked compiler outputs.
+			if name == current.dst {
+				continue
+			}
+			rel := strings.TrimPrefix(name, prefix)
+			src, kind, _ := f.lookup(current.from, path.Join(current.src, rel))
+			if rel == "package.json" {
+				return src, "", true
+			}
+			if kind == "typescript" || kind == "ts-bundle" {
+				return "", kind, true
+			}
+
+			continue
 		}
 		if current.compiled == "workspace" {
 			if workspaceEntry(f.a, current, name) {
@@ -277,6 +310,10 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 
 func (f *files) read(l *layer, name string, required bool) []byte {
 	src, _ := f.resolve(l, name)
+	return f.readSource(src, required)
+}
+
+func (f *files) readSource(src string, required bool) []byte {
 	if src == "" || f.root == nil {
 		if required {
 			f.a.partial("missing_file")
@@ -381,6 +418,42 @@ func (f *files) ambiguous(parts []string, info fs.FileInfo) bool {
 		}
 
 		return false
+	}
+
+	return false
+}
+
+// Only inspect a resolved startup executable too large to be a context
+// script. Use the same root, exclusions, file budget and symlink checks.
+func (f *files) goExecutable(src string) bool {
+	if src == "" {
+		return false
+	}
+	info := f.info(src)
+	if info == nil || !info.Mode().IsRegular() || info.Size() <= maxFileSize {
+		return false
+	}
+	if goFile, ok := f.binaries[src]; ok {
+		return goFile
+	}
+	if f.count >= maxFiles {
+		f.a.partial("limit")
+		return false
+	}
+	f.count++
+	if f.binaries == nil {
+		f.binaries = make(map[string]bool)
+	}
+	f.binaries[src] = false
+	fd, err := f.root.Open(src)
+	if err != nil {
+		return false
+	}
+	defer fd.Close()
+	r, ok := fd.(io.ReaderAt)
+	if ok && goELF(r, info.Size()) {
+		f.binaries[src] = true
+		return true
 	}
 
 	return false

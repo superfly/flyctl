@@ -284,6 +284,11 @@ unwrap:
 				}
 			}
 		}
+		if compiled == "ts-bundle" && a.base.Runtime == "node" && strings.HasSuffix(exe, ".mjs") {
+			add(&a.Evidence, "ts_compile_output")
+			a.infer("typescript", "node", 2)
+			return
+		}
 		if inferExecutable(a, compiled) {
 			return
 		}
@@ -317,6 +322,20 @@ func inferExecutable(a *analysis, compiled string) bool {
 
 func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	switch name {
+	case "firebase":
+		if len(args) == 0 || args[0] != "emulators:start" || slices.ContainsFunc(args, func(arg string) bool {
+			return strings.HasPrefix(arg, "--only") || strings.HasPrefix(arg, "--except") || strings.HasPrefix(arg, "--config") || arg == "-c"
+		}) || !firebaseFunctions(a, ctx) {
+			return false
+		}
+		a.infer("typescript", "node", 2)
+		add(&a.Evidence, "ts_compile_output")
+	case "pm2":
+		if len(args) < 2 || args[0] != "start" || !pm2TypeScript(a, ctx, args[1]) {
+			return false
+		}
+		a.infer("typescript", "node", 2)
+		add(&a.Evidence, "ts_compile_output")
 	case "tsx", "ts-node", "ts-node-esm":
 		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 			key, _, inline := strings.Cut(args[0], "=")
@@ -330,6 +349,11 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 			default:
 				return false
 			}
+		}
+		if name == "tsx" && len(args) != 0 && path.Clean(args[0]) == "server.js" && customNextServer(a, ctx) {
+			// A custom JS launcher can front a typed Next app.
+			a.infer("typescript", "node", 1)
+			return true
 		}
 		if len(args) == 0 || !typeScriptFile(args[0]) {
 			return false
@@ -355,6 +379,15 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 		inferNext(a, nextLanguage(a, ctx, false), rt)
 	case "node", "nodejs", "deno", "bun":
 		runtime := toolID(name)
+		if name == "deno" && len(args) > 0 && args[0] == "task" {
+			if denoTask(a, ctx, args[1:]) {
+				a.infer("typescript", "deno", 3)
+			} else {
+				a.infer("unknown", "deno", 2)
+			}
+
+			return true
+		}
 		p := manifest(a, ctx, "package.json")
 		if len(args) > 0 && args[0] == "run" && (name == "deno" || name == "bun") {
 			args = args[1:]
@@ -550,6 +583,10 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 		if len(args) > 0 && (args[0] == "build" || args[0] == "zigbuild") {
 			cargoOutputs(a, ctx, args[1:], name == "xx-cargo")
 		}
+	case "nuxt", "nuxi", "ng":
+		if len(args) > 0 && args[0] == "build" {
+			serverBundle(a, ctx, name)
+		}
 	case "esbuild", "tsup", "tsdown":
 		bundle(a, ctx, name, args)
 	case "nx", "turbo":
@@ -562,6 +599,9 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 			return
 		}
 		project := "tsconfig.json"
+		if name == "nest" && regularSource(a, ctx, "tsconfig.build.json") {
+			project = "tsconfig.build.json"
+		}
 		for i, v := range args {
 			if (v == "-p" || v == "--project") && i+1 < len(args) {
 				project = args[i+1]
@@ -576,6 +616,12 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 			project = path.Join(project, "tsconfig.json")
 		}
 		ts, ok := tsOptions(a, ctx, absolute(ctx.dir, project), 0)
+		if !ok && name == "nest" && project == "tsconfig.build.json" && len(args) == 1 && a.files.count >= maxFiles-2 {
+			// A build can run out of reads while resolving extends.
+			// Retry this config only if its output is selected at startup.
+			ctx.output.root = &layer{prev: ctx.output.root, from: ctx.root, dst: ctx.dir, compiled: "nest"}
+			return
+		}
 		if !ok || ts.NoEmit != nil && *ts.NoEmit {
 			return
 		}

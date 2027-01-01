@@ -128,7 +128,7 @@ func dockerfile(a *analysis, in Input) {
 			add(&a.Evidence, "entrypoint_exec")
 			// The official Deno image supplies the entrypoint. A bare
 			// "run" in any other image is not a Deno invocation.
-			if !final.entrySet && argv[0] == "run" && officialBase(final.base, "denoland/deno") {
+			if !final.entrySet && (argv[0] == "run" || argv[0] == "task") && officialBase(final.base, "denoland/deno") {
 				argv = append([]string{"deno"}, argv...)
 			}
 			command(a, current, argv)
@@ -250,7 +250,12 @@ func (g *graph) build(index int) *image {
 		case *instructions.CopyCommand:
 			g.copy(img, index, c)
 		case *instructions.AddCommand:
-			// ADD may fetch a URL or extract an archive. Do not follow it.
+			// Only the context root is unambiguously a local directory.
+			if len(c.SourcePaths) == 1 && (c.SourcePaths[0] == "." || c.SourcePaths[0] == "./") && len(c.SourceContents) == 0 && c.Checksum == "" {
+				g.copy(img, index, &instructions.CopyCommand{SourcesAndDest: c.SourcesAndDest, ExcludePatterns: c.ExcludePatterns})
+				continue
+			}
+			// Other ADD sources may fetch a URL or extract an archive.
 			img.root = &layer{prev: img.root, dst: absolute(img.dir, c.DestPath), external: true}
 			g.a.partial("external_input")
 		case *instructions.RunCommand:
@@ -262,7 +267,7 @@ func (g *graph) build(index int) *image {
 }
 
 // Resolve only a leading path component with a literal absolute value.
-// Never substitute into commands or local build-context source names.
+// Never substitute into commands.
 func directoryPath(s string, dirs map[string]string) string {
 	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
 		s = s[1 : len(s)-1]
@@ -293,6 +298,43 @@ func argv(shell []string, c instructions.ShellDependantCmdLine) []string {
 	return c.CmdLine
 }
 
+// Only expand declared platform selectors with known values. Never
+// guess a remote builder's platform from the machine running flyctl.
+var platformArg = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z_0-9]*\}|\$[A-Za-z_][A-Za-z_0-9]*`)
+
+func platformSource(src string, vars, overrides map[string]string) string {
+	if len(src) > 4096 {
+		return src
+	}
+	return platformArg.ReplaceAllStringFunc(src, func(token string) string {
+		key := strings.Trim(token, "{}$")
+		value, declared := vars[key]
+		if !declared {
+			return token
+		}
+		switch key {
+		case "TARGETOS", "OS":
+			if value == "linux" {
+				return value
+			}
+		case "TARGETARCH", "ARCH":
+			if value == "amd64" || value == "arm64" {
+				return value
+			}
+		case "TARGETPLATFORM":
+			if value == "linux/amd64" || value == "linux/arm64" {
+				return value
+			}
+		case "TARGETVARIANT":
+			if v, known := overrides[key]; known && value == v && (v == "" || v == "v8") {
+				return v
+			}
+		}
+
+		return token
+	})
+}
+
 func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 	dst := absolute(img.dir, directoryPath(c.DestPath, img.dirs))
 	pm, err := newExclusions(c.ExcludePatterns)
@@ -317,6 +359,8 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 	for _, src := range c.SourcePaths {
 		if from != nil {
 			src = directoryPath(src, img.dirs)
+		} else if c.From == "" && strings.Contains(src, "$") {
+			src = platformSource(src, img.dirs, g.args)
 		}
 		if !g.a.step() {
 			break

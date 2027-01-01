@@ -67,6 +67,21 @@ func workspaceBuild(ctx scope, name string, args []string) {
 	}
 	var selected string
 	switch {
+	case name == "vp" && args[0] == "run" && args[len(args)-1] == "bundle":
+		// Multiple literal filters select separate workspace packages.
+		if len(args) < 4 || len(args)%2 != 0 {
+			return
+		}
+		for i := 1; i < len(args)-1; i += 2 {
+			if args[i] != "--filter" || !literal(args[i+1]) || strings.ContainsAny(args[i+1], "/!{}.") {
+				return
+			}
+		}
+		for i := 2; i < len(args); i += 2 {
+			ctx.output.root = &layer{prev: ctx.output.root, from: ctx.root, dst: ctx.dir, compiled: "workspace", src: args[i], byName: true}
+		}
+
+		return
 	case name == "pnpm" && slices.Equal(args, []string{"-r", "build"}):
 	case name == "nx" && args[0] == "run" && len(args) > 1:
 		parts := strings.Split(args[1], ":")
@@ -125,6 +140,13 @@ func workspaceEntry(a *analysis, l *layer, file string) bool {
 		return false
 	}
 	ctx := scope{root: l.from, dir: project}
+	if l.byName {
+		p := parseManifest(a, ctx, "package.json", false)
+		if p == nil || p.name != l.src {
+			return false
+		}
+		recordDependencies(a, p.deps)
+	}
 	if !typedEntry(a, ctx, "src/"+stem) {
 		return false
 	}

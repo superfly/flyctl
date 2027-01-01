@@ -18,7 +18,7 @@ func analyze(t *testing.T, in Input) summary {
 		t.Fatalf("invalid summary: %s", raw)
 	}
 	var s summary
-	if err := json.Unmarshal([]byte(raw), &s); err != nil || s.Schema != 1 || s.Rules != 3 {
+	if err := json.Unmarshal([]byte(raw), &s); err != nil || s.Schema != 1 || s.Rules != 4 {
 		t.Fatalf("bad wire format: %s (%v)", raw, err)
 	}
 

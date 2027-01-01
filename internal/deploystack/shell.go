@@ -41,7 +41,13 @@ func follow(a *analysis, ctx scope, name string, args []string, explicit bool) {
 	if !descend(a, &ctx, file) {
 		return
 	}
-	data := a.files.read(ctx.root, file, true)
+	src, _ := a.files.resolve(ctx.root, file)
+	if !explicit && ctx.phase == "startup" && a.files.goExecutable(src) {
+		a.infer("go", "native", 3)
+		add(&a.Evidence, "compile_output")
+		return
+	}
+	data := a.files.readSource(src, true)
 	if data == nil {
 		return
 	}
