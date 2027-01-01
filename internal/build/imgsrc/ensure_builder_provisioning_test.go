@@ -96,7 +96,7 @@ func TestEnsureBuilderDuringProvisioning(t *testing.T) {
 				org := &uiex.Organization{Slug: "org", InternalNumericID: 7}
 				ensure := func() {
 					p := NewBuildkitProvisioner(org, "", DefaultBuildkitImage)
-					machine, app, err := p.EnsureBuilder(ctx, "iad", false)
+					machine, app, err := p.EnsureBuilder(ctx, "iad", nil)
 					if err != nil || app == nil || app.Name != apps[0].Name || machine == nil || machine.ID != "machine" {
 						t.Errorf("EnsureBuilder returned machine=%v app=%v err=%v", machine, app, err)
 					}
@@ -161,7 +161,7 @@ func TestEnsureBuilderStopsWaiting(t *testing.T) {
 				ctx, command := tracing.CMDSpan(ctx, "cmd.deploy")
 				defer command.End()
 				start := time.Now()
-				_, _, err := p.EnsureBuilder(ctx, "iad", false)
+				_, _, err := p.EnsureBuilder(ctx, "iad", nil)
 				require.ErrorIs(t, err, ErrWaitingForBuilder)
 				span := builderSpan(t, recorder, "ensure_builder")
 				require.Equal(t, codes.Error, span.Status().Code)

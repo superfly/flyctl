@@ -393,7 +393,7 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			if tc.stall {
 				ctx = depotClientOnlyDeadline{ctx}
 			}
-			c, _, err := connectDepotSDKWithRetry(ctx, machine.buildkitClient, meta, 10*time.Millisecond)
+			c, _, err := machine.connectDepotSDKWithRetry(ctx, machine.buildkitClient, meta, 10*time.Millisecond)
 			spans := recorder.Ended()
 			require.NotEmpty(t, spans)
 			span := spans[len(spans)-1]
@@ -436,7 +436,7 @@ func TestDepotConnectionTrace(t *testing.T) {
 		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 		calls := 0
-		_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+		_, _, err := new(depotWorker).connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
 			calls++
 			switch calls {
 			case 1:
@@ -485,7 +485,7 @@ func TestDepotProxyRefusalAfterContextEnds(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
 				meta := &uiex.BuilderMeta{}
-				_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+				_, _, err := new(depotWorker).connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
 					if tc.want == context.Canceled {
 						cancel()
 					}
@@ -534,6 +534,40 @@ func TestDirectUnknownAuthority(t *testing.T) {
 	require.False(t, worker.directUnknownAuthority(err))
 }
 
+func TestDepotCertificateAfterStartup(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	const eof = `connection error: desc = "transport: authentication handshake failed: EOF"`
+	startup := status.Error(codes.Unavailable, eof)
+	rejected := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`)
+	for _, tc := range []struct {
+		name   string
+		middle error
+		want   bool
+	}{
+		{"startup EOFs", startup, true},
+		{"partial handshake", status.Error(codes.Unavailable, strings.Replace(eof, "EOF", "unexpected EOF", 1)), false},
+		{"extra detail", status.Error(codes.Unavailable, eof+" more"), false},
+		{"wrong code", status.Error(codes.PermissionDenied, eof), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			replies := []error{startup, tc.middle, startup, rejected}
+			worker := &depotWorker{client: newDepotSolveClient(t, ctx, &probedDepotWorker{reply: func() error {
+				err := replies[0]
+				replies = replies[1:]
+
+				return err
+			}})}
+			worker.machine.Cert = "configured"
+			_, _, err := worker.connectDepotSDKWithRetry(ctx, worker.buildkitClient, &uiex.BuilderMeta{}, 0)
+			require.ErrorContains(t, err, "unknown authority")
+			require.Equal(t, tc.want, worker.directUnknownAuthority(err))
+		})
+	}
+}
+
 func TestDepotTLSHandshakeEOFLimit(t *testing.T) {
 	fakeDepotAPI(t, serveDepotHandshakeEOF(t, "builder.test"))
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -543,7 +577,7 @@ func TestDepotTLSHandshakeEOFLimit(t *testing.T) {
 	defer func() { require.NoError(t, machine.release()) }()
 
 	var attempts int
-	_, _, err = connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
+	_, _, err = new(depotWorker).connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
 		attempts++
 		return machine.buildkitClient(ctx)
 	}, &uiex.BuilderMeta{}, 10*time.Millisecond)
@@ -557,7 +591,7 @@ func TestDepotTLSHandshakeEOFLimitRequiresConsecutiveFailures(t *testing.T) {
 	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
 	other := status.Error(codes.Unavailable, "worker still starting")
 	var attempts int
-	_, _, err := connectDepotSDKWithRetry(t.Context(), func(context.Context) (*client.Client, error) {
+	_, _, err := new(depotWorker).connectDepotSDKWithRetry(t.Context(), func(context.Context) (*client.Client, error) {
 		attempts++
 		if attempts == depotTLSHandshakeEOFLimit {
 			return nil, other

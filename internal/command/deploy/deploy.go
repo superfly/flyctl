@@ -445,7 +445,7 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 	span := trace.SpanFromContext(ctx)
 	httpFailover := flag.GetHTTPSFailover(ctx)
 	usingWireguard := flag.GetWireguard(ctx)
-	recreateBuilder := flag.GetRecreateBuilder(ctx)
+	builders := imgsrc.NewBuilderSession(app, flag.GetRecreateBuilder(ctx))
 
 	// Fetch an image ref or build from source to get the final image reference to deploy
 	dockerfileMaterializer := imgsrc.NewDockerfileMaterializer()
@@ -454,7 +454,7 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 	if flag.GetString(ctx, "depot") == "auto" {
 		depotFallback = new(imgsrc.DepotFallback)
 	}
-	img, usedWireguard, err := determineImage(ctx, app, appConfig, source, usingWireguard, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
+	img, usedWireguard, err := determineImage(ctx, app, appConfig, source, usingWireguard, builders, dockerfileMaterializer, depotFallback, &depotProgress)
 	if err != nil && ctx.Err() != nil {
 		// BuildKit's cancellation error may not wrap context.Canceled. Keep
 		// the CLI's cancellation exit behavior without attempting another build.
@@ -477,7 +477,7 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 				span.AddEvent("using http failover")
 			}
 			wireguardErr := err
-			img, _, err = determineImage(ctx, app, appConfig, source, retryWG, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
+			img, _, err = determineImage(ctx, app, appConfig, source, retryWG, builders, dockerfileMaterializer, depotFallback, &depotProgress)
 			mode := "https"
 			if retryWG {
 				mode = "wireguard"
@@ -619,6 +619,7 @@ func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assign
 // transport failure after the build. Never start a new build after cancellation.
 func canRetryBuild(ctx context.Context, err error) bool {
 	return ctx.Err() == nil && !errors.Is(err, imgsrc.ErrWaitingForBuilder) &&
+		!errors.Is(err, imgsrc.ErrBuilderReplacement) && !errors.Is(err, imgsrc.ErrBuilderIdentity) &&
 		!imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
 }
 

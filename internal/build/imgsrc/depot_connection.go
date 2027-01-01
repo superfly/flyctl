@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"go.opentelemetry.io/otel/attribute"
@@ -25,11 +26,11 @@ var errDepotProxyForbidden = errors.New("proxy refused CONNECT (HTTP 403). Check
 
 // Keep the one-second readiness retry and retain the last completed error when
 // cancellation wins.
-func connectDepotSDK(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
-	return connectDepotSDKWithRetry(ctx, getClient, meta, time.Second)
+func (w *depotWorker) connectDepotSDK(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
+	return w.connectDepotSDKWithRetry(ctx, getClient, meta, time.Second)
 }
 
-func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
+func (w *depotWorker) connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot.connect_worker")
 	if deadline, ok := ctx.Deadline(); ok {
 		span.SetAttributes(attribute.Int64("depot.connect.budget_ms", max(0, time.Until(deadline).Milliseconds())))
@@ -81,6 +82,9 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 			started = time.Now()
 			hostname, err = workerHostname(withReadinessProbe(ctx), c)
 			probeTime += time.Since(started)
+			if st, ok := grpcerrors.AsGRPCStatus(err); ok && st.Code() == codes.Unavailable && st.Message() == buildkitStartupEOF {
+				w.startupEOFs++
+			}
 		}
 		if err == nil {
 			return c, hostname, nil

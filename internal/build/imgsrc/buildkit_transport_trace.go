@@ -8,22 +8,36 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// sentAfterClose is gRPC's error for a write to a stream the client has already
+// closed.
+const sentAfterClose = "SendMsg called after CloseSend"
+
+const buildkitStartupEOF = `connection error: desc = "transport: authentication handshake failed: EOF"`
+
 type buildkitTransportSpan struct {
 	trace.Span
 	// readinessProbe is set for the ListWorkers calls that connectDepotSDK
 	// retries until a new worker is up.
 	readinessProbe bool
+	// session is set for Session calls, the only ones flyctl streams to.
+	session bool
 }
 
 // otelgrpc supplies the status description immediately before the final RPC
 // code. Keep the hint on that attempt, never on a potentially recovered build.
 func (s buildkitTransportSpan) SetStatus(code codes.Code, description string) {
 	if code == codes.Error {
+		// flyctl closes the Session stream when it's done with it, and a last
+		// write can still follow. That isn't a failure. An error flyctl has
+		// already read from the stream ends the span first, so it's still recorded.
+		if s.session && description == sentAfterClose {
+			return
+		}
 		if stage, reason := buildkitTransportHint(description); stage != "" {
 			s.SetAttributes(attribute.String("buildkit.rpc.transport_stage", stage), attribute.String("buildkit.rpc.transport_reason", reason))
 			// A starting worker can close before replying. The "eof" hint
 			// also covers unexpected EOF during a partial handshake.
-			if s.readinessProbe && description == `connection error: desc = "transport: authentication handshake failed: EOF"` {
+			if s.readinessProbe && description == buildkitStartupEOF {
 				return
 			}
 		}

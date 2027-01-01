@@ -86,24 +86,7 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		return nil, err
 	}
 
-	tr := TunnelTraceFromContext(ctx)
-	if tr != nil {
-		tr.EndpointLookup.Start = time.Now()
-	}
-	endpointIPs, err := net.DefaultResolver.LookupIPAddr(ctx, endpointHost)
-	if tr != nil {
-		tr.EndpointLookup.Finish(err)
-		if err != nil {
-			tr.EndpointFailure = endpointLookupFailure(err, wswg)
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	endpointIP := endpointIPs[rand.Intn(len(endpointIPs))].IP
-	endpointAddr := net.JoinHostPort(endpointIP.String(), endpointPort)
-
+	var endpointAddr string
 	var wscancel context.CancelFunc
 	if wswg {
 		lifetimeCtx, cancel := context.WithCancelCause(context.Background())
@@ -116,6 +99,24 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		}
 
 		endpointAddr = fmt.Sprintf("127.0.0.1:%d", port)
+	} else {
+		tr := TunnelTraceFromContext(ctx)
+		if tr != nil {
+			tr.EndpointLookup.Start = time.Now()
+		}
+		endpointIPs, err := net.DefaultResolver.LookupIPAddr(ctx, endpointHost)
+		if tr != nil {
+			tr.EndpointLookup.Finish(err)
+			if err != nil {
+				tr.EndpointFailure = endpointLookupFailure(err, false)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		endpointIP := endpointIPs[rand.Intn(len(endpointIPs))].IP
+		endpointAddr = net.JoinHostPort(endpointIP.String(), endpointPort)
 	}
 
 	tunnel, err := newTunnel(ctx, state, cfg, endpointAddr, wscancel)

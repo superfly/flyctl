@@ -41,16 +41,17 @@ type BuildkitBuilder struct {
 
 	// provisioner is used to provision a builder machine if needed.
 	provisioner *Provisioner
+	replacement *BuilderReplacement
 }
 
 // NewBuildkitBuilder creates a builder that directly uses Buildkit instead of Docker Engine.
 // addr is the address of the deamon (e.g. "foobar.flycast:1234" which is optional).
-func NewBuildkitBuilder(addr string, provisioner *Provisioner, connectOverWireguard bool) *BuildkitBuilder {
+func NewBuildkitBuilder(addr string, provisioner *Provisioner, connectOverWireguard bool, replacement *BuilderReplacement) *BuildkitBuilder {
 	if !provisioner.UseBuildkit() {
 		panic("provisioner must be configured to use Buildkit")
 	}
 
-	return &BuildkitBuilder{addr: addr, provisioner: provisioner, connectOverWireguard: connectOverWireguard}
+	return &BuildkitBuilder{addr: addr, provisioner: provisioner, connectOverWireguard: connectOverWireguard, replacement: replacement}
 }
 
 func (r *BuildkitBuilder) Name() string { return "Buildkit" }
@@ -119,7 +120,7 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 			return nil, fmt.Errorf("the private BuildKit builder requires WireGuard; omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false")
 		}
 		return nil, fmt.Errorf("the private BuildKit builder requires WireGuard; omit --buildkit to use the HTTPS remote builder with --wg=false")
-	} else if flag.GetRecreateBuilder(ctx) {
+	} else if r.replacement != nil {
 		return nil, fmt.Errorf("--recreate-builder requires WireGuard for the private BuildKit builder; omit --recreate-builder to connect directly to the configured BuildKit endpoint")
 	}
 
@@ -158,13 +159,12 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 }
 
 func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, appName string) (*client.Client, error) {
-	recreateBuilder := flag.GetRecreateBuilder(ctx)
 	ensureBuilder := false
 	var err error
-	if r.addr == "" || recreateBuilder {
+	if r.addr == "" || r.replacement != nil {
 		updateProgress(ctx, "Updating remote builder...")
 		_, app, err = r.provisioner.EnsureBuilder(
-			ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), recreateBuilder,
+			ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), r.replacement,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to ensure BuildKit builder: %w", err)

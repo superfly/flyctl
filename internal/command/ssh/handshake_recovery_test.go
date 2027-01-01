@@ -117,14 +117,26 @@ func serveConsoleSSH(t *testing.T, listener net.Listener, dropFirst bool) (<-cha
 			completed <- err
 			return
 		}
-		defer channel.Close()
 		for request := range channelRequests {
+			if err := request.Reply(true, nil); err != nil {
+				completed <- err
+				return
+			}
 			if request.Type != "exec" {
-				_ = request.Reply(true, nil)
 				continue
 			}
-			_ = request.Reply(true, nil)
-			_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{}))
+			if _, err := channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{})); err != nil {
+				completed <- err
+				return
+			}
+			if err := channel.Close(); err != nil {
+				completed <- err
+				return
+			}
+
+			// Keep the tunnel open until the client reads exit-status and
+			// answers the channel close, bounded by the connection deadline.
+			gossh.DiscardRequests(channelRequests)
 			completed <- nil
 
 			return
