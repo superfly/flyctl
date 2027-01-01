@@ -1002,10 +1002,74 @@ func TestValidateVolumeConfigReplacementChecksCountByRegion(t *testing.T) {
 	err = md.validateVolumeConfig(context.Background())
 	require.ErrorContains(t, err, "Process group 'worker' needs volumes with name 'data'")
 	require.ErrorContains(t, err, "qmx=1")
-	require.False(t, flyerr.IsExpected(err))
+	require.True(t, flyerr.IsExpected(err))
 
 	md.availableVolumeCounts["data"]["qmx"] = 2
 	require.NoError(t, md.validateVolumeConfig(context.Background()))
+}
+
+func TestMissingVolumeIsExpectedUnlessOneIsOutOfReach(t *testing.T) {
+	seen, unseen := "machine-seen", "machine-unseen"
+
+	cases := []struct {
+		name     string
+		volumes  []fly.Volume
+		expected bool
+	}{
+		{"no volumes", nil, true},
+		{"other region", []fly.Volume{{Name: "data", Region: "syd", HostStatus: "unreachable"}}, true},
+		{"other name", []fly.Volume{{Name: "logs", Region: "qmx", HostStatus: "unreachable"}}, true},
+		{"attached to a seen Machine", []fly.Volume{{Name: "data", Region: "qmx", HostStatus: "ok", AttachedMachine: &seen}}, true},
+		{"attached to an unseen Machine", []fly.Volume{{Name: "data", Region: "qmx", HostStatus: "ok", AttachedMachine: &unseen}}, false},
+		{"attached to an unseen Machine in another region", []fly.Volume{{Name: "data", Region: "syd", HostStatus: "ok", AttachedMachine: &unseen}}, false},
+		{"other name attached to an unseen Machine", []fly.Volume{{Name: "logs", Region: "qmx", HostStatus: "ok", AttachedMachine: &unseen}}, true},
+		{"unreachable host", []fly.Volume{{Name: "data", Region: "qmx", HostStatus: "unreachable"}}, false},
+		{"attached on an unreachable host", []fly.Volume{{Name: "data", Region: "qmx", HostStatus: "unreachable", AttachedMachine: &seen}}, false},
+		{"unknown host status", []fly.Volume{{Name: "data", Region: "qmx", HostStatus: "unknown"}}, false},
+	}
+	groups := []struct {
+		name    string
+		process string
+		message string
+	}{
+		{"new group", "worker", "requires an unattached 'data' volume in region 'qmx'"},
+		{"existing group", "app", "Process group 'app' needs volumes with name 'data'"},
+	}
+
+	for _, group := range groups {
+		for _, tc := range cases {
+			t.Run(group.name+"/"+tc.name, func(t *testing.T) {
+				md, err := stabMachineDeployment(&appconfig.Config{
+					PrimaryRegion: "qmx",
+					Processes:     map[string]string{group.process: "/bin/start"},
+					Mounts:        []appconfig.Mount{{Source: "data", Destination: "/data", Processes: []string{group.process}}},
+				})
+				require.NoError(t, err)
+				ios, _, _, _ := iostreams.Test()
+				md.machineSet = machine.NewMachineSet(nil, ios, "", []*fly.Machine{
+					{
+						ID:     "machine-without-volume",
+						Region: "qmx",
+						Config: &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"}},
+					},
+					{
+						ID:     seen,
+						Region: "qmx",
+						Config: &fly.MachineConfig{
+							Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"},
+							Mounts:   []fly.MachineMount{{Name: "data", Path: "/data"}},
+						},
+					},
+				}, true)
+				md.flapsClient = &volumeListFlapsClient{volumes: tc.volumes}
+				require.NoError(t, md.setVolumes(t.Context()))
+
+				err = md.validateVolumeConfig(t.Context())
+				require.ErrorContains(t, err, group.message)
+				require.Equal(t, tc.expected, flyerr.IsExpected(err))
+			})
+		}
+	}
 }
 
 func Test_launchInputForRestart_nilConfig(t *testing.T) {
