@@ -13,8 +13,12 @@ import (
 )
 
 type image struct {
+	entrySet                  bool
 	root                      *layer
 	dir, base                 string
+	releaseDir, releaseName   string
+	gradleDir                 string
+	gradleLaunchers           []string
 	shell, entry, cmd, health []string
 }
 
@@ -118,7 +122,17 @@ func dockerfile(a *analysis, in Input) {
 		argv := append(slices.Clone(final.entry), final.cmd...)
 		if len(argv) > 0 {
 			add(&a.Evidence, "entrypoint_exec")
+			// The official Deno image supplies the entrypoint. A bare
+			// "run" in any other image is not a Deno invocation.
+			if !final.entrySet && argv[0] == "run" && officialBase(final.base, "denoland/deno") {
+				argv = append([]string{"deno"}, argv...)
+			}
 			command(a, current, argv)
+			// A non-shell wrapper can hide a conventional package launcher.
+			// Use only a weak project hint, without executing its arguments.
+			if a.strength == 0 && (a.Runtime == "bun" || a.Runtime == "node") && len(final.entry) == 1 && strings.HasSuffix(final.entry[0], ".js") && packageStart(final.cmd) {
+				a.infer(nextLanguage(a, current, true), a.Runtime, 1)
+			}
 		}
 	} else {
 		add(&a.Evidence, "process_command")
@@ -129,24 +143,7 @@ func dockerfile(a *analysis, in Input) {
 			}
 			a.prediction = a.base
 			command(a, current, argv)
-			// Each process has equal weight even if one has a stronger manifest.
-			switch {
-			case combined.strength >= 2 && a.strength >= 2 && combined.Language != a.Language:
-				combined.Language, combined.Confidence, combined.strength = "mixed", "low", 3
-				if combined.Runtime != a.Runtime {
-					combined.Runtime = "unknown"
-					combined.Major = 0
-				}
-			case combined.strength >= 2 && a.strength >= 2 && combined.Runtime != a.Runtime:
-				combined.Runtime = "unknown"
-				combined.Major = 0
-				if a.strength > combined.strength {
-					combined.strength = a.strength
-					combined.Confidence = a.Confidence
-				}
-			case a.strength > combined.strength || combined.Language == "":
-				combined = a.prediction
-			}
+			combined = combine(combined, a.prediction)
 		}
 		if combined.Language != "" {
 			a.prediction = combined
@@ -185,6 +182,8 @@ func (g *graph) build(index int) *image {
 	img := &image{base: s.BaseName, dir: "/", shell: []string{"/bin/sh", "-c"}}
 	if parent := g.previous(s.BaseName, index); parent != nil {
 		*img = *parent
+	} else if officialBase(s.BaseName, "golang") || officialBase(s.BaseName, "library/golang") {
+		img.dir = "/go"
 	}
 	g.built[index] = img
 	cmdSet := false
@@ -194,13 +193,18 @@ func (g *graph) build(index int) *image {
 		}
 		switch c := inst.(type) {
 		case *instructions.WorkdirCommand:
-			img.dir = absolute(img.dir, c.Path)
+			dir := c.Path
+			if len(dir) >= 2 && (dir[0] == '"' || dir[0] == '\'') && dir[0] == dir[len(dir)-1] {
+				dir = dir[1 : len(dir)-1]
+			}
+			img.dir = absolute(img.dir, dir)
 			if img.dir == "" {
 				g.a.partial("dynamic_path")
 			}
 		case *instructions.ShellCommand:
 			img.shell = c.Shell
 		case *instructions.EntrypointCommand:
+			img.entrySet = true
 			img.entry = argv(img.shell, c.ShellDependantCmdLine)
 			if !cmdSet {
 				img.cmd = nil
@@ -268,6 +272,20 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 		}
 		l := &layer{prev: img.root, dst: dst, excluded: pm}
 		img.root = l
+		if from != nil && pm == nil && copyDistribution(g.a, img, from, src, dst) {
+			if literal(src) {
+				l.from, l.src = from.root, src
+			} else {
+				l.external = true
+			}
+
+			continue
+		}
+		// Resolve only a single basename against a trailing wildcard.
+		if pm == nil && strings.HasSuffix(src, "/*") && strings.HasSuffix(c.DestPath, "/") && literal(strings.TrimSuffix(src, "*")) {
+			l.star = true
+			src = strings.TrimSuffix(src, "*")
+		}
 		if !literal(src) || strings.Contains("/"+src+"/", "/../") {
 			l.external = true
 			g.a.partial("dynamic_path")
@@ -280,10 +298,20 @@ func (g *graph) copy(img *image, index int, c *instructions.CopyCommand) {
 				l.external = true
 			} else {
 				l.from = from.root
+				if pm == nil && strings.HasSuffix(l.src, "/.next/standalone") {
+					project := scope{dir: path.Dir(path.Dir(l.src)), root: from.root}
+					lang := nextLanguage(g.a, project, false)
+					img.root = &layer{prev: l, dst: path.Join(dst, "server.js"), compiled: "next:" + lang}
+					// A workspace can retain its path relative to the
+					// monorepo's build root inside the standalone tree.
+					if sub, ok := strings.CutPrefix(project.dir, from.dir+"/"); from.dir != "" && ok {
+						img.root = &layer{prev: img.root, dst: path.Join(dst, sub, "server.js"), compiled: "next:" + lang}
+					}
+				}
 			}
 		}
 		if l.src != "." && l.src != "/" && (len(c.SourcePaths) > 1 || strings.HasSuffix(c.DestPath, "/") || dst == img.dir || (img.base != "scratch" && slices.Contains(executableDirs, dst))) {
-			dir := strings.HasSuffix(src, "/")
+			dir := strings.HasSuffix(src, "/") || strings.HasSuffix(l.src, "/.next/standalone")
 			if from != nil {
 				dir = dir || from.dir == l.src || g.a.files.directory(from.root, l.src)
 			}
@@ -341,4 +369,11 @@ func (g *graph) run(img *image, index int, c *instructions.RunCommand) {
 		return
 	}
 	command(g.a, ctx, argv(img.shell, c.ShellDependantCmdLine))
+}
+
+func officialBase(ref, repository string) bool {
+	ref, _, _ = strings.Cut(strings.TrimPrefix(ref, "docker.io/"), "@")
+	name, _, _ := strings.Cut(ref, ":")
+
+	return name == repository
 }

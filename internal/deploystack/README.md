@@ -37,6 +37,23 @@ to the current directory.
   raw paths, private names, file contents, arguments and error text. Inspect
   the encoded output in tests when adding a rule.
 
+## Language inference
+
+Rules revision 2 keeps schema 1 and uses the existing catalog. A Node, Bun or
+Deno base identifies the runtime. The selected entrypoint, project and build
+output determine whether there is evidence for JavaScript or TypeScript.
+For Next.js, check the matched project’s manifest and conventional page or
+layout filenames. A standalone server file is generated JavaScript and can
+come from either source language. Ignore a TypeScript dependency on its own.
+
+Follow literal Go output names (including simple Go recipes on the selected
+Make target), named Cargo binaries, published .NET assemblies, Gradle launchers
+and Mix release paths to the process that uses them. A copy of certificates,
+frontend assets or an unused binary cannot establish the server language.
+For a trailing directory wildcard, check one requested basename at a time.
+All context probes use the same ignore checks and shared limits as script and
+manifest resolution. The analyzer never evaluates Make, Gradle or project code.
+
 This is a static approximation. Dynamic dispatch, arbitrary shell expansion,
 generated or downloaded files, ambiguous workspaces, external stage contents,
 custom executable search paths and defaults from an image's metadata may

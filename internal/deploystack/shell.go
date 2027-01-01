@@ -16,6 +16,7 @@ type scope struct {
 	phase, dir  string
 	previous    string
 	conditional bool
+	concurrent  bool
 	depth       int
 	chain       []string
 }
@@ -119,15 +120,17 @@ type shell struct {
 	functions map[string]*syntax.Stmt
 }
 
-func (s *shell) list(ctx scope, stmts []*syntax.Stmt) {
+func (s *shell) list(ctx scope, stmts []*syntax.Stmt) bool {
 	for _, stmt := range stmts {
 		if !s.a.step() {
-			return
+			return false
 		}
 		if s.stmt(&ctx, stmt) {
-			return
+			return true
 		}
 	}
+
+	return false
 }
 
 func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
@@ -207,9 +210,17 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 			s.stmt(&right, c.Y)
 		}
 	case *syntax.IfClause:
+		// An exhaustive dispatcher in which every arm execs or exits
+		// cannot fall through to a trailing fallback command.
+		terminal := true
 		for clause := c; clause != nil && s.a.step(); clause = clause.Else {
 			s.list(branch, clause.Cond)
-			s.list(branch, clause.Then)
+			if !s.list(branch, clause.Then) {
+				terminal = false
+			}
+			if len(clause.Cond) == 0 {
+				return terminal
+			}
 		}
 	case *syntax.CaseClause:
 		for _, item := range c.Items {
@@ -227,4 +238,39 @@ func (s *shell) stmt(ctx *scope, stmt *syntax.Stmt) bool {
 	}
 
 	return false
+}
+
+// concurrently takes separate shell commands as positional arguments. Stop
+// on unknown options so their values cannot be reinterpreted as commands.
+func concurrentScripts(a *analysis, ctx scope, args []string) {
+	// Inline child commands share the caller's script depth. Bound
+	// nested lists separately so a child can still call a package script.
+	if ctx.concurrent {
+		a.partial("limit")
+		return
+	}
+	ctx.concurrent = true
+	var combined prediction
+	previous := a.prediction
+	for len(args) > 0 {
+		key, _, inline := strings.Cut(args[0], "=")
+		switch key {
+		case "-k", "--kill-others", "--kill-others-on-fail":
+		case "-n", "--names", "--kill-signal", "-c", "--prefix-colors", "-p", "--prefix":
+			if !inline && len(args) > 1 {
+				args = args[1:]
+			}
+		default:
+			if strings.HasPrefix(key, "-") || strings.Contains(args[0], dynamic) {
+				a.partial("dynamic_command")
+				a.prediction = previous
+				return
+			}
+			a.prediction = a.base
+			script(a, ctx, args[0], nil)
+			combined = combine(combined, a.prediction)
+		}
+		args = args[1:]
+	}
+	a.prediction = combine(previous, combined)
 }

@@ -24,12 +24,12 @@ const (
 // Each instruction adds a mapping to the previous snapshot. A RUN sees only
 // earlier copies, and a bind mount is discarded at the end of that RUN.
 type layer struct {
-	prev, from *layer
-	src, dst   string
-	excluded   *exclusions
-	mount      bool
-	compiled   string
-	external   bool
+	prev, from  *layer
+	src, dst    string
+	excluded    *exclusions
+	mount, star bool
+	compiled    string
+	external    bool
 }
 
 type files struct {
@@ -144,7 +144,7 @@ func (f *files) directory(l *layer, name string) bool {
 			return true
 		}
 		if p.dst == name && p.compiled != "" {
-			return p.compiled == "typescript"
+			return p.compiled == "typescript" || p.compiled == "publish"
 		}
 	}
 	src, compiled := f.resolve(l, name)
@@ -182,6 +182,21 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 		if current.external {
 			return "", "", true
 		}
+		if current.compiled == "cross-rust" {
+			if path.Base(name) == current.src && path.Dir(name) != current.dst && name != current.dst {
+				return "", current.compiled, true
+			}
+			continue
+		}
+		if current.compiled == "publish" {
+			if path.Dir(name) == current.dst {
+				if lang := publishedLanguage(f.a, current, name); lang != "" {
+					return "", lang, true
+				}
+			}
+
+			continue
+		}
 		if current.compiled != "" {
 			// An outDir describes possible JavaScript artifacts, not a
 			// replacement for unrelated scripts or manifests in that tree.
@@ -196,6 +211,9 @@ func (f *files) lookup(l *layer, name string) (string, string, bool) {
 		rel := ""
 		if name != current.dst {
 			rel = strings.TrimPrefix(name, prefix)
+		}
+		if current.star && (rel == "" || strings.Contains(rel, "/") || current.from == nil && f.root == nil) {
+			return "", "", true
 		}
 		if excluded(current.excluded, rel) || excluded(current.excluded, path.Join(current.src, rel)) {
 			continue
@@ -360,4 +378,14 @@ func (f *files) open(name string) []byte {
 	}
 
 	return data
+}
+
+func regularSource(a *analysis, ctx scope, name string) bool {
+	src, _ := a.files.resolve(ctx.root, absolute(ctx.dir, name))
+	if src == "" {
+		return false
+	}
+	info := a.files.info(src)
+
+	return info != nil && info.Mode().IsRegular()
 }

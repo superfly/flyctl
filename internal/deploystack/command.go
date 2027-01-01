@@ -60,7 +60,7 @@ func baseImage(a *analysis, ref string) {
 	}
 	switch name {
 	case "node", "bun", "deno":
-		a.infer("javascript", name, 1)
+		a.Runtime = name
 	case "python", "ruby", "php":
 		a.infer(name, name, 1)
 	case "golang":
@@ -104,7 +104,7 @@ func command(a *analysis, ctx scope, argv []string) {
 	}
 	for len(argv) > 0 {
 		name := path.Base(argv[0])
-		if name != "exec" && name != "env" && name != "tini" && name != "command" {
+		if name != "exec" && name != "env" && name != "tini" && name != "dumb-init" && name != "command" {
 			break
 		}
 		if name == "tini" {
@@ -174,6 +174,11 @@ func command(a *analysis, ctx scope, argv []string) {
 		return
 	}
 	switch name {
+	case "concurrently":
+		if ctx.phase == "startup" {
+			concurrentScripts(a, ctx, args)
+		}
+		return
 	case ".", "source":
 		if len(args) > 0 {
 			follow(a, ctx, args[0], args[1:], true)
@@ -227,9 +232,7 @@ func command(a *analysis, ctx scope, argv []string) {
 				}
 			}
 		}
-		if compiled == "go" || compiled == "rust" {
-			add(&a.Evidence, "compile_output")
-			a.infer(compiled, "native", 3)
+		if inferExecutable(a, compiled) {
 			return
 		}
 	}
@@ -238,8 +241,66 @@ func command(a *analysis, ctx scope, argv []string) {
 	}
 }
 
+// Only internal artifact types with a known runtime can determine
+// the language of a directly executed binary.
+func inferExecutable(a *analysis, compiled string) bool {
+	switch compiled {
+	case "java":
+		a.infer("java", "jvm", 2)
+	case "cross-rust":
+		a.infer("rust", "native", 2)
+	case "elixir":
+		a.infer("elixir", "beam", 2)
+	case "csharp", "fsharp":
+		a.infer(compiled, "dotnet", 3)
+	case "go", "rust":
+		a.infer(compiled, "native", 3)
+	default:
+		return false
+	}
+	add(&a.Evidence, "compile_output")
+
+	return true
+}
+
 func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	switch name {
+	case "tsx", "ts-node", "ts-node-esm":
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			key, _, inline := strings.Cut(args[0], "=")
+			args = args[1:]
+			switch key {
+			case "--env-file", "--tsconfig", "-r", "--require", "-P", "--project", "--import":
+				if !inline && len(args) > 0 {
+					args = args[1:]
+				}
+			case "--transpile-only", "--transpileOnly", "-T", "--esm":
+			default:
+				return false
+			}
+		}
+		if len(args) == 0 || !typeScriptFile(args[0]) {
+			return false
+		}
+		a.infer("typescript", "node", 3)
+	case "next":
+		if len(args) == 0 || args[0] != "start" {
+			return false
+		}
+		for args = args[1:]; len(args) > 0; args = args[1:] {
+			key, _, inline := strings.Cut(args[0], "=")
+			if !slices.Contains([]string{"-p", "--port", "-H", "--hostname", "--keepAliveTimeout"}, key) {
+				return false
+			}
+			if !inline && len(args) > 1 {
+				args = args[1:]
+			}
+		}
+		rt := "node"
+		if a.base.Runtime == "bun" {
+			rt = "bun"
+		}
+		inferNext(a, nextLanguage(a, ctx, false), rt)
 	case "node", "nodejs", "deno", "bun":
 		runtime := toolID(name)
 		manifest(a, ctx, "package.json")
@@ -263,7 +324,14 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 		}
 		if len(args) > 0 {
 			_, compiled := a.files.resolve(ctx.root, absolute(ctx.dir, args[0]))
-			if compiled == "typescript" || strings.HasSuffix(args[0], ".ts") || strings.HasSuffix(args[0], ".tsx") {
+			if lang, next := strings.CutPrefix(compiled, "next:"); next {
+				if lang == "typescript" {
+					add(&a.Evidence, "ts_compile_output")
+				}
+				inferNext(a, lang, runtime)
+				return true
+			}
+			if compiled == "typescript" || typeScriptFile(args[0]) || name == "deno" && denoURL(args[0]) {
 				a.infer("typescript", runtime, 3)
 				if compiled == "typescript" {
 					add(&a.Evidence, "ts_compile_output")
@@ -297,6 +365,12 @@ func runtimeCommand(a *analysis, ctx scope, name string, args []string) bool {
 	case "java":
 		a.infer("unknown", "jvm", 2)
 	case "dotnet":
+		if len(args) > 0 && strings.HasSuffix(args[0], ".dll") {
+			_, lang := a.files.resolve(ctx.root, absolute(ctx.dir, args[0]))
+			if lang == "csharp" || lang == "fsharp" {
+				return inferExecutable(a, lang)
+			}
+		}
 		a.infer("unknown", "dotnet", 2)
 	default:
 		return false
@@ -362,34 +436,15 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 	var file, lang string
 	switch name {
 	case "go":
-		if len(args) == 0 || args[0] != "build" {
-			return
+		if len(args) > 0 && args[0] == "build" {
+			lang, file = "go", goOutput(a, ctx, args[1:])
 		}
-		manifest(a, ctx, "go.mod")
-		lang = "go"
-		for i, v := range args {
-			if v == "-o" && i+1 < len(args) {
-				file = args[i+1]
-				break
-			}
-			if strings.HasPrefix(v, "-o=") {
-				file = v[3:]
-				break
-			}
+	case "make":
+		makeTarget(a, ctx, args)
+	case "cargo", "xx-cargo":
+		if len(args) > 0 && args[0] == "build" {
+			lang, file = "rust", cargoOutput(a, ctx, args[1:], name == "xx-cargo")
 		}
-	case "cargo":
-		if len(args) == 0 || args[0] != "build" {
-			return
-		}
-		m := manifest(a, ctx, "Cargo.toml")
-		if m == nil || m.name == "" || strings.Contains(m.name, "/") {
-			return
-		}
-		profile := "debug"
-		if slices.Contains(args, "--release") {
-			profile = "release"
-		}
-		lang, file = "rust", path.Join("target", profile, m.name)
 	case "tsc", "nest":
 		if name == "nest" && !slices.Contains(args, "build") {
 			return
@@ -426,17 +481,20 @@ func compile(a *analysis, ctx scope, name string, args []string) {
 			}
 		}
 	case "dotnet":
-		for _, v := range args {
-			if strings.HasSuffix(v, ".csproj") || strings.HasSuffix(v, ".fsproj") {
-				manifest(a, ctx, v)
-			}
-		}
+		dotnetProject(a, ctx, args)
 	case "mvn", "mvnw":
 		manifest(a, ctx, "pom.xml")
 	case "gradle", "gradlew":
-		manifest(a, ctx, "build.gradle")
+		p := manifest(a, ctx, "build.gradle")
+		if p != nil && slices.Contains(args, "installDist") {
+			ctx.output.gradleDir = ctx.dir
+			ctx.output.gradleLaunchers = p.launchers
+		}
 	case "mix":
 		manifest(a, ctx, "mix.exs")
+		if len(args) > 0 && args[0] == "release" {
+			mixRelease(ctx.output, ctx.dir, args[1:])
+		}
 	case "bundle":
 		manifest(a, ctx, "Gemfile")
 	case "composer":
@@ -499,4 +557,58 @@ func install(a *analysis, ctx scope, id string, args []string) {
 			a.observe(tool{key, ctx.phase, "install_requested", ctx.conditional})
 		}
 	}
+}
+
+// A URL suffix is evidence only. Never resolve or fetch a remote module.
+func denoURL(arg string) bool {
+	if !strings.HasPrefix(arg, "https://") && !strings.HasPrefix(arg, "http://") {
+		return false
+	}
+	base, _, _ := strings.Cut(arg, "?")
+	base, _, _ = strings.Cut(base, "#")
+
+	return typeScriptFile(path.Base(base))
+}
+
+func typeScriptFile(name string) bool {
+	return literal(name) && slices.Contains([]string{".ts", ".tsx", ".mts", ".cts"}, path.Ext(name))
+}
+
+func inferNext(a *analysis, lang, runtime string) {
+	if lang == "unknown" {
+		// A generated server.js tells us the runtime, but cannot
+		// conflict with a known source language in another process.
+		a.infer(lang, runtime, 1)
+		return
+	}
+	a.infer(lang, runtime, 2)
+}
+
+func packageStart(argv []string) bool {
+	return len(argv) >= 2 && slices.Contains([]string{"bun", "npm", "pnpm", "yarn"}, argv[0]) &&
+		(slices.Equal(argv[1:], []string{"run", "start"}) || slices.Equal(argv[1:], []string{"start"}))
+}
+
+// A dev dependency or tsconfig alone also occurs in JavaScript projects.
+// Check conventional app entry files in this project's build snapshot.
+// Only check file metadata, without reading source or listing directories.
+func nextLanguage(a *analysis, ctx scope, checkStart bool) string {
+	p := manifest(a, ctx, "package.json")
+	if p == nil || !p.next || checkStart && p.scripts["start"] != "next start" {
+		return "unknown"
+	}
+	config := regularSource(a, ctx, "tsconfig.json")
+	for _, dir := range []string{"", "src"} {
+		for _, file := range []string{"app/layout", "app/page", "pages/_app", "pages/index"} {
+			base := path.Join(dir, file)
+			if config && regularSource(a, ctx, base+".tsx") {
+				return "typescript"
+			}
+			if regularSource(a, ctx, base+".jsx") || regularSource(a, ctx, base+".js") {
+				return "javascript"
+			}
+		}
+	}
+
+	return "unknown"
 }

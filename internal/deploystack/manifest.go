@@ -14,8 +14,10 @@ import (
 )
 
 type project struct {
-	name    string
-	scripts map[string]string
+	launchers []string
+	next      bool
+	name      string
+	scripts   map[string]string
 }
 
 // Keys are exact ecosystem names. Values are fixed wire IDs. Never export a
@@ -42,6 +44,8 @@ func declare(a *analysis, name string) {
 var (
 	gemLine     = regexp.MustCompile(`(?m)^\s*gem\s+['"]([a-zA-Z0-9_-]+)['"]`)
 	mixLine     = regexp.MustCompile(`(?m)^\s*\{:(\w+),`)
+	gradleName  = regexp.MustCompile(`(?m)^\s*applicationName\s*=\s*['"]([\w.-]+)['"]`)
+	gradleMain  = regexp.MustCompile(`(?m)^\s*mainClass(?:\.set\(|\s*=\s*)['"]([a-zA-Z_][\w.]*)['"]`)
 	gradleLine  = regexp.MustCompile(`(?m)^\s*(?:implementation|api|runtimeOnly)[ (]+['"]([^:]+):`)
 	packageName = regexp.MustCompile(`^([a-zA-Z0-9_.-]+)(?:$|[\[;~!=<> ])`)
 )
@@ -68,6 +72,7 @@ func manifest(a *analysis, ctx scope, name string) *project {
 		} else {
 			err = json.Unmarshal(data, &pkg)
 			p.scripts = pkg.Scripts
+			_, p.next = pkg.Dependencies["next"]
 			deps = slices.Collect(maps.Keys(pkg.Dependencies))
 		}
 	case "pyproject.toml", "Pipfile", "Cargo.toml":
@@ -109,6 +114,9 @@ func manifest(a *analysis, ctx scope, name string) *project {
 		var mod *modfile.File
 		mod, err = modfile.ParseLax("go.mod", data, nil)
 		if err == nil {
+			if mod.Module != nil {
+				p.name = mod.Module.Mod.Path
+			}
 			for _, dep := range mod.Require {
 				if !dep.Indirect {
 					deps = append(deps, dep.Mod.Path)
@@ -140,6 +148,9 @@ func manifest(a *analysis, ctx scope, name string) *project {
 			}
 		}
 	case "mix.exs", "build.gradle":
+		if name == "build.gradle" {
+			p.launchers = gradleLaunchers(a, ctx, data)
+		}
 		re := map[string]*regexp.Regexp{"mix.exs": mixLine, "build.gradle": gradleLine}[name]
 		for _, match := range re.FindAllSubmatch(data, -1) {
 			deps = append(deps, string(match[1]))
@@ -165,11 +176,13 @@ func manifest(a *analysis, ctx scope, name string) *project {
 		}
 		var net struct {
 			SDK      string `xml:"Sdk,attr"`
+			Assembly string `xml:"PropertyGroup>AssemblyName"`
 			Packages []struct {
 				Include string `xml:"Include,attr"`
 			} `xml:"ItemGroup>PackageReference"`
 		}
 		err = xml.Unmarshal(data, &net)
+		p.name = strings.TrimSpace(net.Assembly)
 		if net.SDK == "Microsoft.NET.Sdk.Web" {
 			deps = append(deps, "Microsoft.AspNetCore.App")
 		}
@@ -188,6 +201,29 @@ func manifest(a *analysis, ctx scope, name string) *project {
 	}
 
 	return &p
+}
+
+// Gradle defaults to the distribution name. With explicitly named
+// CreateStartScripts tasks, use only names matching a verified main class.
+func gradleLaunchers(a *analysis, ctx scope, data []byte) []string {
+	var launchers []string
+	names := gradleName.FindAllSubmatch(data, 8)
+	for _, m := range gradleMain.FindAllSubmatch(data, 8) {
+		class := strings.ReplaceAll(string(m[1]), ".", "/")
+		if !regularSource(a, ctx, "src/main/java/"+class+".java") {
+			continue
+		}
+		if len(names) == 0 {
+			return []string{""}
+		}
+		for _, name := range names {
+			if string(name[1]) == path.Base(class) {
+				add(&launchers, path.Base(class))
+			}
+		}
+	}
+
+	return launchers
 }
 
 func requirements(a *analysis, ctx scope, file string, depth int) {
@@ -291,7 +327,7 @@ func packageScript(a *analysis, ctx scope, id string, args []string) {
 	}
 	key := args[0]
 	if p == nil || p.scripts[key] == "" {
-		if id == "bun" && ctx.phase == "startup" && slices.Contains([]string{".ts", ".tsx", ".js", ".jsx", ".mjs"}, path.Ext(key)) {
+		if id == "bun" && ctx.phase == "startup" && slices.Contains([]string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".cts"}, path.Ext(key)) {
 			runtimeCommand(a, ctx, id, args)
 			return
 		}

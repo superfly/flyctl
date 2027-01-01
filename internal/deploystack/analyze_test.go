@@ -18,7 +18,7 @@ func analyze(t *testing.T, in Input) summary {
 		t.Fatalf("invalid summary: %s", raw)
 	}
 	var s summary
-	if err := json.Unmarshal([]byte(raw), &s); err != nil || s.Schema != 1 || s.Rules != 1 {
+	if err := json.Unmarshal([]byte(raw), &s); err != nil || s.Schema != 1 || s.Rules != 2 {
 		t.Fatalf("bad wire format: %s (%v)", raw, err)
 	}
 
@@ -512,5 +512,143 @@ ENTRYPOINT ["./start.sh"]`), Context: fixture(map[string]string{
 	in.Processes = [][]string{{"deno", "run", "main.ts"}}
 	if s := analyze(t, in); s.Language != "typescript" || slices.Contains(s.Evidence, "ts_compile_output") {
 		t.Errorf("direct TypeScript: %+v", s)
+	}
+}
+
+// Ensure a Next.js bundle is attributed to the app that produced it.
+// A compiler dependency or config file alone cannot identify the language.
+func TestNextStandalone(t *testing.T) {
+	in := Input{Dockerfile: []byte(`FROM node AS build
+WORKDIR /src
+COPY . .
+RUN npm run build
+FROM node:22
+WORKDIR /app
+COPY --from=build /src/.next/standalone ./
+CMD ["node","server.js"]`), Context: fixture(map[string]string{
+		"package.json":       `{"dependencies":{"next":"1"},"devDependencies":{"typescript":"1"},"scripts":{"build":"next build"}}`,
+		"tsconfig.json":      `{"compilerOptions":{"noEmit":true}}`,
+		"src/app/layout.tsx": "SENTINEL",
+	})}
+	if s := analyze(t, in); s.Language != "typescript" || s.Major != 22 || !slices.Contains(s.Evidence, "ts_compile_output") {
+		t.Fatalf("standalone app: %+v", s)
+	}
+	in.Processes = [][]string{{"node", "helper.js"}}
+	if s := analyze(t, in); s.Language != "javascript" {
+		t.Fatalf("unrelated startup: %+v", s)
+	}
+	in.Processes = nil
+	in.Excludes = []string{"src/app"}
+	if s := analyze(t, in); s.Language != "unknown" || slices.Contains(s.Evidence, "ts_compile_output") {
+		t.Fatalf("excluded app: %+v", s)
+	}
+}
+
+// Ensure runtime hints, launch arguments and explicit overrides remain
+// distinct, including TypeScript loaders and independently started workers.
+func TestRuntimeLanguageEvidence(t *testing.T) {
+	for _, tc := range []struct{ dockerfile, lang, rt string }{
+		{"FROM node:24", "unknown", "node"},
+		{"FROM alpine\nCMD deno run --allow-net https://example.org/SENTINEL.ts", "typescript", "deno"},
+		{"FROM node\nCMD ts-node -r paths/register main.ts", "typescript", "node"},
+		{"FROM node\nCMD tsx --env-file=.env main.ts", "typescript", "node"},
+		{"FROM denoland/deno:2\nCMD [\"run\",\"--allow-net\",\"main.ts\"]", "typescript", "deno"},
+		{"FROM example.org/deno\nCMD [\"run\",\"main.ts\"]", "unknown", "deno"},
+		{"FROM denoland/deno\nENTRYPOINT []\nCMD [\"run\",\"main.ts\"]", "unknown", "deno"},
+		{"FROM node\nCMD node service.cts", "typescript", "node"},
+		{"FROM oven/bun\nCMD bun run service.mts", "typescript", "bun"},
+		{"FROM node\nCMD tsx worker.ts", "typescript", "node"},
+		{"FROM node\nCMD concurrently -k -n web,worker 'node app.js' 'tsx worker.ts'", "mixed", "node"},
+		{"FROM node\nCMD concurrently --unknown 'tsx worker.ts'", "unknown", "node"},
+		{"FROM scratch\nENTRYPOINT [\"dumb-init\",\"--\"]\nCMD [\"node\",\"app.js\"]", "javascript", "node"},
+	} {
+		if s := analyze(t, Input{Dockerfile: []byte(tc.dockerfile)}); s.Language != tc.lang || s.Runtime != tc.rt {
+			t.Errorf("%s: %+v", tc.dockerfile, s)
+		}
+	}
+}
+
+// Ensure only a project with a TypeScript route and matching package
+// start script can supply a weak hint behind an opaque JS wrapper.
+func TestWrappedNextStart(t *testing.T) {
+	ctx := fixture(map[string]string{
+		"package.json":  `{"dependencies":{"next":"1"},"scripts":{"start":"next start"}}`,
+		"tsconfig.json": "{}", "app/page.tsx": "SENTINEL",
+		"entry.js": "#!/usr/bin/env node\nprocess.exit(0)",
+	})
+	in := Input{Dockerfile: []byte(`FROM oven/bun
+WORKDIR /app
+COPY . .
+ENTRYPOINT ["./entry.js"]
+CMD ["bun","run","start"]`), Context: ctx}
+	if s := analyze(t, in); s.Language != "typescript" || s.Confidence != "low" || s.Runtime != "bun" {
+		t.Fatalf("missing weak hint: %+v", s)
+	}
+	ctx["package.json"].Data = []byte(`{"dependencies":{"next":"1"},"scripts":{"start":"node helper.js"}}`)
+	if s := analyze(t, in); s.Language != "unknown" {
+		t.Fatalf("unrelated package command: %+v", s)
+	}
+}
+
+// Ensure a wrapper's fallback process is reachable only if some branch
+// can fall through the dispatcher.
+func TestExhaustiveDispatch(t *testing.T) {
+	in := Input{Dockerfile: []byte("FROM alpine\nCOPY entry.sh /\nCMD [\"/entry.sh\"]")}
+	for _, tc := range []struct{ other, lang string }{{"else exit 1;", "typescript"}, {"", "python"}} {
+		in.Context = fixture(map[string]string{"entry.sh": "if test -f config; then exec tsx server.ts; " + tc.other + " fi\nexec python app.py"})
+		if s := analyze(t, in); s.Language != tc.lang {
+			t.Errorf("dispatch %q: %+v", tc.other, s)
+		}
+	}
+}
+
+// Ensure inline command lists preserve sibling evidence and allow one
+// nested package script while still bounding recursive command lists.
+func TestConcurrentLaunchers(t *testing.T) {
+	in := Input{Dockerfile: []byte("FROM node\nCOPY package.json .\nCMD npm start"), Context: fixture(map[string]string{
+		"package.json": `{"scripts":{"start":"concurrently 'npm run web' 'python app.py'","web":"tsx index.ts"}}`,
+	})}
+	if s := analyze(t, in); s.Language != "mixed" || slices.Contains(s.Reasons, "limit") {
+		t.Fatalf("nested launch: %+v", s)
+	}
+	in.Processes = [][]string{{"sh", "-c", "if check; then node app.js; else concurrently vite tailwind; fi"}}
+	if s := analyze(t, in); s.Language != "javascript" {
+		t.Fatalf("lost alternate command: %+v", s)
+	}
+	in.Processes = [][]string{{"concurrently", "concurrently vite"}}
+	if s := analyze(t, in); !slices.Contains(s.Reasons, "limit") {
+		t.Fatalf("nested command lists: %+v", s)
+	}
+}
+
+// Ensure a known CLR assembly plus an unrecognized one cannot establish
+// multiple source languages.
+func TestPartiallyRecognizedProcesses(t *testing.T) {
+	in := Input{Dockerfile: []byte("FROM scratch\nRUN dotnet publish Server.csproj -o /app"),
+		Processes: [][]string{{"dotnet", "/app/Server.dll"}, {"dotnet", "/other/Jobs.dll"}}}
+	if s := analyze(t, in); s.Language != "csharp" || s.Runtime != "dotnet" || s.Confidence == "high" {
+		t.Fatalf("unresolved sibling: %+v", s)
+	}
+}
+
+// Ensure a project-relative standalone server and a Bun start script
+// with Next.js flags both use the app's own source language.
+func TestNestedNextApp(t *testing.T) {
+	in := Input{Dockerfile: []byte(`FROM node AS build
+WORKDIR /src
+COPY . .
+FROM node
+WORKDIR /srv
+COPY --from=build /src/apps/web/.next/standalone ./
+CMD ["node","apps/web/server.js"]`), Context: fixture(map[string]string{
+		"apps/web/package.json":  `{"dependencies":{"next":"1"},"scripts":{"start":"next start -p 3000"}}`,
+		"apps/web/tsconfig.json": "{}", "apps/web/pages/index.tsx": "SENTINEL",
+	})}
+	if s := analyze(t, in); s.Language != "typescript" || s.Runtime != "node" {
+		t.Fatalf("nested standalone server: %+v", s)
+	}
+	in.Dockerfile = []byte("FROM oven/bun:1\nWORKDIR /srv\nCOPY apps/web .\nCMD bun run start")
+	if s := analyze(t, in); s.Language != "typescript" || s.Runtime != "bun" || s.Major != 1 {
+		t.Fatalf("Next on Bun: %+v", s)
 	}
 }

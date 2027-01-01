@@ -71,7 +71,7 @@ func Analyze(in Input) string {
 	a := &analysis{
 		steps: 2048, bytesLeft: 1 << 20,
 		summary: summary{
-			Schema: 1, Rules: 1, Source: "dockerfile", Analysis: "complete",
+			Schema: 1, Rules: 2, Source: "dockerfile", Analysis: "complete",
 			prediction: prediction{Language: "unknown", Runtime: "unknown", Confidence: "unknown"},
 		},
 	}
@@ -202,4 +202,31 @@ func (a *analysis) encode() string {
 		}
 		a.trimTool()
 	}
+}
+
+// All selected processes have equal weight, even if one has a stronger
+// manifest. A shared runtime can still be identified for a mixed project.
+func combine(x, y prediction) prediction {
+	if x.strength >= 2 && y.strength >= 2 {
+		if x.Runtime != y.Runtime {
+			x.Runtime, y.Runtime = "unknown", "unknown"
+			x.Major, y.Major = 0, 0
+		}
+		if x.Language != y.Language {
+			switch {
+			case x.Language == "unknown":
+				x = y
+			case y.Language != "unknown":
+				x.Language, x.strength = "mixed", 3
+			}
+			x.Confidence = "low"
+
+			return x
+		}
+	}
+	if x.Language == "" || y.strength > x.strength {
+		return y
+	}
+
+	return x
 }
