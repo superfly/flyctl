@@ -840,6 +840,42 @@ func TestSmokeCheckStopsReadingAfterWindow(t *testing.T) {
 	}
 }
 
+// TestSmokeCheckWindowClosesBeforeRecheck verifies that the recheck after a
+// late 404 isn't sent, and smoke checks fail, if the window has closed by then.
+func TestSmokeCheckWindowClosesBeforeRecheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		begin := time.Now()
+		target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
+		reads := 0
+		var window context.Context
+		client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, _ string) (*fly.Machine, error) {
+			reads++
+			window = ctx
+			if reads == 1 {
+				current := target
+
+				return &current, nil
+			}
+
+			return nil, notFoundErr()
+		}}
+		lm := newTestLeasableMachine(client, &target)
+		lm.retryDelay = func(time.Duration) time.Duration {
+			if reads == 2 {
+				<-window.Done()
+			}
+
+			return time.Second
+		}
+
+		err := lm.waitForSmokeChecks(t.Context())
+		assert.ErrorContains(t, err, "rechecking machine m1")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, smokeWindow, time.Since(begin))
+		assert.Equal(t, 2, reads)
+	})
+}
+
 // TestReleaseLease_CanceledContext verifies that a lease is still released
 // when the caller's context was already canceled, e.g. by Ctrl-C.
 func TestReleaseLease_CanceledContext(t *testing.T) {
