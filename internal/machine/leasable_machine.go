@@ -569,7 +569,12 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	var history smokeHistory
 	var notFoundErr error
 	for {
-		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+		var machine *fly.Machine
+		// The window can close during a delay. A read after that can only fail.
+		err := waitCtx.Err()
+		if err == nil {
+			machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+		}
 		switch {
 		case finalRead:
 			if err != nil {
