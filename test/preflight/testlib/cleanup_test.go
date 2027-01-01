@@ -228,3 +228,30 @@ esac
 	require.NoError(t, err)
 	require.Equal(t, "apps destroy --yes created\napps destroy --yes original-suffix\n", string(got))
 }
+
+// Ensure a stalled verification after a successful one reports its phase and stops before the package deadline.
+func TestPreflightOrgDeadline(t *testing.T) {
+	const helper = "FLY_PREFLIGHT_TEST_ORG_BIN"
+	if bin := os.Getenv(helper); bin != "" {
+		f := newLocalEnv(t, bin)
+		f.orgSlug = "fixture"
+		f.verifyTestOrgExists(time.Second)
+		f.Setenv("STALL", "yes")
+		f.verifyTestOrgExists(time.Second)
+		t.Fatal("verification continued after timeout")
+	}
+	bin := filepath.Join(t.TempDir(), "flyctl")
+	require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+test "$FLY_PREFLIGHT_ORG_CHECK" = 1 || exit 21
+if test "$STALL" = yes; then exec /bin/sleep 40; fi
+echo '{"fixture":"Fixture"}'
+`), 0700))
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.Command(exe, "-test.run=^TestPreflightOrgDeadline$", "-test.timeout=12s")
+	cmd.Env = append(os.Environ(), helper+"="+bin)
+	output, err := cmd.CombinedOutput()
+	require.Error(t, err)
+	require.Contains(t, string(output), "verifying preflight organization")
+	require.NotContains(t, string(output), "panic: test timed out")
+}

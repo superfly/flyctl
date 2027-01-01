@@ -123,9 +123,14 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 			return err
 		}
 
-		// Config supplies the export credential. Start observing Sprite mutations before
-		// checking the login or resolving the Sprites token.
-		if workflow := workflowCommand(cmd); workflow == spritesCreateWorkflow || workflow == spritesDestroyWorkflow {
+		// Config supplies the export credential. Start these workflows before session preparation.
+		if workflow := workflowCommand(cmd); workflow == spritesCreateWorkflow || workflow == spritesDestroyWorkflow || workflow == "cmd.orgs.list" {
+			if workflow == "cmd.orgs.list" {
+				// Let the workflow flush its last HTTP span before the harness stops flyctl.
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+				defer cancel()
+			}
 			if inheritedTrace {
 				ctx = tracing.WithDeployTrace(ctx)
 			}
@@ -1116,6 +1121,10 @@ func workflowCommand(cmd *cobra.Command) string {
 		return spritesCreateWorkflow
 	case "sprites destroy":
 		return spritesDestroyWorkflow
+	case "orgs list":
+		if os.Getenv("FLY_PREFLIGHT_ORG_CHECK") == "1" {
+			return "cmd.orgs.list"
+		}
 	case "apps create":
 		return "cmd.apps.create"
 	case "apps destroy":
