@@ -1125,11 +1125,10 @@ func TestSmokeObservationDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				calls := 0
+				var calls atomic.Int32
 				start := time.Now()
 				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
-					calls++
-					if calls == 1 || !tc.recover {
+					if calls.Add(1) == 1 || !tc.recover {
 						<-ctx.Done()
 						return nil, ctx.Err()
 					}
@@ -1150,7 +1149,7 @@ func TestSmokeObservationDeadline(t *testing.T) {
 				}
 				assert.LessOrEqual(t, time.Since(start), smokeWindow)
 				if tc.name != "different version" {
-					assert.Equal(t, 2, calls)
+					assert.Equal(t, int32(2), calls.Load())
 				}
 			})
 		})
@@ -1226,4 +1225,48 @@ func TestWaitRecoveryAfterServerTimeout(t *testing.T) {
 		assert.NoError(t, poll.once(ctx, client, "app", "m1"))
 		assert.Equal(t, 3, calls)
 	})
+}
+
+// Ensure a slow but valid first response can still win, and a quick
+// transient error does not use up recovery for a later stalled read.
+func TestSmokeSlowStatus(t *testing.T) {
+	for _, tc := range []string{"slow success", "transient then stall", "empty response"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					n := calls.Add(1)
+					switch tc {
+					case "slow success":
+						select {
+						case <-time.After(7 * time.Second):
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					case "transient then stall":
+						if n == 1 {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 503}
+						}
+						if !flapsutil.IsFreshRead(ctx) {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+					case "empty response":
+						return nil, nil
+					}
+
+					return startedMachine(id), nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				begin := time.Now()
+				err := lm.waitForSmokeChecks(t.Context())
+				if tc == "empty response" {
+					assert.ErrorContains(t, err, "incomplete machine")
+					return
+				}
+				assert.NoError(t, err)
+				assert.Less(t, time.Since(begin), smokeWindow)
+			})
+		})
+	}
 }

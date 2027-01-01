@@ -540,6 +540,41 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 	return err
 }
 
+// A slow response can still be valid. Give it the full window while
+// allowing one overlapping GET on a separate connection. Once the second
+// GET starts the caller cancels the losing read and retires this pool.
+func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline time.Time) (*fly.Machine, error, bool) {
+	type result struct {
+		m   *fly.Machine
+		err error
+	}
+	done := make(chan result, 2)
+	get := func(ctx context.Context) {
+		m, err := lm.flapsClient.Get(ctx, lm.appName, id)
+		done <- result{m, err}
+	}
+	go get(ctx)
+	timer := time.NewTimer(min(smokeWindow/2, time.Until(deadline)/2))
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.m, r.err, false
+	case <-timer.C:
+		if ctx.Err() != nil {
+			return nil, ctx.Err(), false
+		}
+	}
+	go get(flapsutil.WithFreshRead(ctx))
+	r := <-done
+	if r.err != nil || r.m == nil {
+		if other := <-done; other.err == nil || isNotFoundErr(other.err) {
+			r = other
+		}
+	}
+
+	return r.m, r.err, true
+}
+
 func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "wait_for_smoke_checks")
 	defer span.End()
@@ -570,28 +605,26 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 	var history smokeHistory
 	var notFoundErr error
 	var seen bool
-	first := true
+	readCtx, stopReads := context.WithCancel(waitCtx)
+	defer stopReads()
 	for {
 		var machine *fly.Machine
 		// The window can close during a delay. A read after that can only fail.
 		err := waitCtx.Err()
-		if err == nil && first {
-			// One stalled status read must not consume the entire observation
-			// window. Retry on a separate connection within the original window.
-			first = false
-			readCtx, stop := context.WithTimeout(waitCtx, smokeWindow/2)
-			machine, err = lm.flapsClient.Get(readCtx, lm.appName, target.ID)
-			stalled := err != nil && readCtx.Err() == context.DeadlineExceeded
-			stop()
-			if stalled && waitCtx.Err() == nil {
-				// Canceling a stream does not evict a stalled HTTP/2 connection.
-				// Keep both this window and any restart extension off that pool.
-				ctx = flapsutil.WithFreshRead(ctx)
-				waitCtx = flapsutil.WithFreshRead(waitCtx)
+		if err == nil {
+			if finalRead || flapsutil.IsFreshRead(waitCtx) || time.Until(deadline) < time.Second {
 				machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+			} else {
+				var recovered bool
+				machine, err, recovered = lm.smokeRead(readCtx, target.ID, deadline)
+				if recovered {
+					stopReads()
+					// Canceling an HTTP/2 stream leaves its connection in the pool.
+					// Isolate later reads as well, including any restart extension.
+					ctx = flapsutil.WithFreshRead(ctx)
+					waitCtx = flapsutil.WithFreshRead(waitCtx)
+				}
 			}
-		} else if err == nil {
-			machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
 		}
 		switch {
 		case finalRead:
@@ -655,7 +688,7 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 		}
 
 		notFoundErr = nil
-		seen = seen || (machine.ID == target.ID && (version == "" || updateVersion(machine) == version))
+		seen = seen || (machine != nil && machine.ID == target.ID && (version == "" || updateVersion(machine) == version))
 		observed = started(machine)
 		restart, err := history.checkExit(target, machine)
 		if err != nil {
@@ -673,6 +706,8 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 			waitCtx, stop = context.WithDeadlineCause(ctx, deadline.Add(smokeWindow), timeout)
 			defer stop()
 			deadline, _ = waitCtx.Deadline()
+			readCtx, stopReads = context.WithCancel(waitCtx)
+			defer stopReads()
 			extended, finalRead = true, false
 		}
 		if finalRead {
