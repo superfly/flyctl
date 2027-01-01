@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 // BuilderSession belongs to one deployment, including a transport or
@@ -82,18 +86,32 @@ func (p *Provisioner) singleBuilder(ctx context.Context, deletedID string) (*fla
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var current *flaps.App
+	var builders []*flaps.App
 	for i := range apps {
 		if deletedID != "" && apps[i].ID == deletedID && uint64(apps[i].Organization.InternalNumericID) == p.orgID {
 			continue
 		}
-		if current != nil {
-			return nil, fmt.Errorf("%w: multiple shared builders found, retry the deploy", ErrBuilderReplacement)
-		}
-		current = &apps[i]
+		builders = append(builders, &apps[i])
+	}
+	switch len(builders) {
+	case 0:
+		return nil, nil
+	case 1:
+		return builders[0], nil
 	}
 
-	return current, nil
+	// Only suggest removing apps if the listing identifies distinct builders in this org.
+	names, ids := make(map[string]bool), make(map[string]bool)
+	for _, app := range builders {
+		if app.Name == "" || app.ID == "" || app.Organization.InternalNumericID <= 0 ||
+			uint64(app.Organization.InternalNumericID) != p.orgID || names[app.Name] || ids[app.ID] {
+			return nil, fmt.Errorf("%w: cannot confirm shared builder identities in %s", ErrBuilderReplacement, p.orgSlug)
+		}
+		names[app.Name], ids[app.ID] = true, true
+	}
+	err = fmt.Errorf("%w: multiple shared builders found in %s: %s", ErrBuilderReplacement, p.orgSlug, strings.Join(slices.Sorted(maps.Keys(names)), ", "))
+
+	return nil, flyerr.WithSuggestion(err, "Wait for active builds to finish. Keep one builder and remove only unused extras with 'fly apps destroy <builder-name>', then retry. Removing a builder permanently deletes its cache.")
 }
 
 func (r *BuilderReplacement) deletePrevious(ctx context.Context, p *Provisioner, name string) error {

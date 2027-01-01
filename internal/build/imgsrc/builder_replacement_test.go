@@ -13,6 +13,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
 )
@@ -146,6 +147,46 @@ func TestBuilderReplacement(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestDuplicateBuilders(t *testing.T) {
+	owner := flaps.AppOrganizationInfo{Slug: "org", InternalNumericID: 7}
+	first := flaps.App{Name: "builder-one", ID: "one", Organization: owner}
+	second := flaps.App{Name: "builder-two", ID: "two", Organization: owner}
+	previous := flaps.App{Name: "deleted-builder", ID: "old", Organization: owner}
+	listing := []flaps.App{second, first}
+	// Only listing is allowed. Never choose a builder to delete by list order.
+	ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
+		ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+			return listing, nil
+		},
+	})
+	p := NewProvisionerUiexOrg(&uiex.Organization{Slug: owner.Slug, InternalNumericID: 7})
+	r := NewBuilderReplacement(&flaps.App{Organization: owner})
+	_, _, err := p.EnsureBuilder(ctx, "iad", r)
+	require.ErrorIs(t, err, ErrBuilderReplacement)
+	require.ErrorContains(t, err, "multiple shared builders found in org: builder-one, builder-two")
+	require.NotContains(t, err.Error(), "retry the deploy")
+	require.Contains(t, flyerr.GetErrorSuggestion(err), "fly apps destroy <builder-name>")
+
+	listing = []flaps.App{first, previous, second}
+	_, err = p.singleBuilder(ctx, previous.ID)
+	require.ErrorIs(t, err, ErrBuilderReplacement)
+	require.ErrorContains(t, err, "builder-one")
+	require.ErrorContains(t, err, "builder-two")
+	require.NotContains(t, err.Error(), previous.Name)
+
+	for _, ambiguous := range []flaps.App{
+		{Name: second.Name, ID: second.ID},
+		{Name: second.Name, ID: second.ID, Organization: flaps.AppOrganizationInfo{InternalNumericID: 8}},
+		{Name: first.Name, ID: second.ID, Organization: owner},
+		{Name: second.Name, ID: first.ID, Organization: owner},
+	} {
+		listing = []flaps.App{first, ambiguous}
+		_, err = p.singleBuilder(ctx, "")
+		require.ErrorIs(t, err, ErrBuilderReplacement)
+		require.Empty(t, flyerr.GetErrorSuggestion(err))
 	}
 }
 
