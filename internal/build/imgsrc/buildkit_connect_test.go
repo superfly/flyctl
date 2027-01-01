@@ -12,6 +12,10 @@ import (
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/moby/buildkit/client"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/mock"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
@@ -43,6 +47,8 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 		{"permission denied", 1, false, false},
 		{"dial deadline then healthy", 2, true, false},
 		{"dial refused", 1, false, true},
+		{"TCP timeout then healthy", 2, true, false},
+		{"two preface failures", 2, false, false},
 		{"blocked dial then healthy", 2, true, false},
 		{"caller canceled", 1, false, false},
 	} {
@@ -66,6 +72,9 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 			var dials atomic.Int32
 			dial := client.WithContextDialer(func(dialCtx context.Context, addr string) (net.Conn, error) {
 				n := dials.Add(1)
+				if tc.name == "TCP timeout then healthy" && n == 1 {
+					return nil, errors.New("dial tcp 127.0.0.1:1234: i/o timeout")
+				}
 				if tc.name == "dial refused" {
 					return nil, errors.New("connection refused")
 				}
@@ -80,7 +89,7 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 					cancel()
 					return nil, context.Canceled
 				}
-				if tc.name == "preface error then healthy" && n == 1 {
+				if tc.name == "two preface failures" || tc.name == "preface error then healthy" && n == 1 {
 					return nil, errors.New("error reading server preface: use of closed network connection")
 				}
 				if tc.name == "both silent" || tc.name == "silent then healthy" && n == 1 {
@@ -95,7 +104,9 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 
 				return &buildkitConn{Conn: conn, span: span}, nil
 			})
-			c, fallback, err := probeBuildkit(ctx, "tcp://builder.test:1234", 350*time.Millisecond, true, dial)
+			repairs := 0
+			c, fallback, err := probeBuildkit(ctx, "tcp://builder.test:1234", 350*time.Millisecond, true, func() error { repairs++; return nil }, dial)
+			require.Equal(t, int(tc.dials)-1, repairs)
 			if c != nil {
 				defer c.Close()
 			}
@@ -124,5 +135,35 @@ func TestBuildkitInfoReconnect(t *testing.T) {
 			}
 			require.Equal(t, tc.dials, dials.Load())
 		})
+	}
+}
+
+// Ensure recovery starts a stopped BuildKit Machine but leaves a running
+// Machine and an incompatible builder untouched.
+func TestWakeStoppedBuilder(t *testing.T) {
+	for _, tc := range []struct {
+		state  string
+		port   int
+		starts int
+	}{
+		{"stopped", 1234, 1}, {"started", 1234, 0}, {"stopped", 2375, 0},
+	} {
+		starts := 0
+		api := &mock.FlapsClient{
+			ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+				return []*fly.Machine{{ID: "m1", State: tc.state, Config: &fly.MachineConfig{Services: []fly.MachineService{{InternalPort: tc.port}}}}}, nil
+			},
+			StartFunc: func(_ context.Context, name, id, _ string) (*fly.MachineStartResponse, error) {
+				require.Equal(t, "existing", name)
+				require.Equal(t, "m1", id)
+				starts++
+				return nil, nil
+			},
+			WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+		}
+		ctx := flapsutil.NewContextWithClient(testingContext(t), api)
+		b := &BuildkitBuilder{provisioner: &Provisioner{buildkitImage: "builder"}}
+		require.NoError(t, b.wakeStoppedBuilder(ctx, &flaps.App{Name: "existing"}))
+		require.Equal(t, tc.starts, starts)
 	}
 }

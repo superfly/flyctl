@@ -19,6 +19,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/moby/buildkit/client"
 	"github.com/opencontainers/go-digest"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/helpers"
@@ -27,6 +28,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/terminal"
@@ -165,6 +167,23 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 
 const buildkitConnectTimeout = 90 * time.Second
 
+// A stopped shared builder may have accepted the connection through
+// Flycast. Retain the existing start path without replacing its cache.
+func (r *BuildkitBuilder) wakeStoppedBuilder(ctx context.Context, app *flaps.App) error {
+	ctx = requestauth.WithOrganizations(ctx, r.provisioner.orgID)
+	machine, err := r.provisioner.validateBuilder(ctx, app)
+	if !errors.Is(err, BuilderMachineNotStarted) {
+		// An inconclusive check still permits the read-only reconnect.
+		return nil
+	}
+	switch machine.State {
+	case fly.MachineStateStopped, fly.MachineStateSuspended:
+		return startOrRestartBuilderMachine(ctx, app.Name, machine)
+	}
+
+	return nil
+}
+
 func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, appName string, budget time.Duration) (*client.Client, error) {
 	ensureBuilder := false
 	var err error
@@ -210,7 +229,11 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 	updateProgress(ctx, "Connecting to buildkit daemon at %s...", r.addr)
 	// A direct probe with a WireGuard fallback still needs to try that route.
 	retry := app != nil || !r.connectOverWireguard
-	buildkitClient, fallback, err := probeBuildkit(ctx, r.addr, 25*time.Second, retry, opts...)
+	var beforeRetry func() error
+	if !ensureBuilder && app != nil && app.AppRole == appRoleRemoteBuilder && r.provisioner.buildkitImage != "" && r.addr == fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort) {
+		beforeRetry = func() error { return r.wakeStoppedBuilder(ctx, app) }
+	}
+	buildkitClient, fallback, err := probeBuildkit(ctx, r.addr, 25*time.Second, retry, beforeRetry, opts...)
 	if err != nil {
 		if !fallback || ctx.Err() != nil {
 			return nil, fmt.Errorf("failed to connect to buildkit: %w", err)
@@ -258,7 +281,7 @@ func (c *buildkitConn) Read(p []byte) (int, error) {
 
 // Only Info is replayable. A failed reconnect must not trigger provisioning
 // or discard the existing builder. The bool permits the legacy route fallback.
-func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retry bool, opts ...client.ClientOpt) (*client.Client, bool, error) {
+func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retry bool, beforeRetry func() error, opts ...client.ClientOpt) (*client.Client, bool, error) {
 	span := trace.SpanFromContext(ctx)
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -286,10 +309,16 @@ func probeBuildkit(ctx context.Context, addr string, timeout time.Duration, retr
 			return nil, false, err
 		}
 		// A gRPC dial can reach its own deadline before Info does.
-		dialTimeout := code == codes.Unavailable && strings.Contains(err.Error(), "Error while dialing: context deadline exceeded")
+		dialTimeout := code == codes.Unavailable && strings.Contains(err.Error(), "Error while dialing:") &&
+			(strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "i/o timeout"))
 		preface := code == codes.Unavailable && strings.Contains(err.Error(), "error reading server preface")
 		if !retry || attempt > 1 || (!preface && !stalled && !dialTimeout) {
 			return nil, attempt == 1, err
+		}
+		if beforeRetry != nil {
+			if err := beforeRetry(); err != nil {
+				return nil, false, fmt.Errorf("starting existing builder: %w", err)
+			}
 		}
 	}
 }
