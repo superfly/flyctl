@@ -236,6 +236,7 @@ func TestPreflightOrgDeadline(t *testing.T) {
 		f := newLocalEnv(t, bin)
 		f.orgSlug = "fixture"
 		f.verifyTestOrgExists(time.Second)
+		t.Log("first verification finished")
 		f.Setenv("STALL", "yes")
 		f.verifyTestOrgExists(time.Second)
 		t.Fatal("verification continued after timeout")
@@ -248,10 +249,11 @@ echo '{"fixture":"Fixture"}'
 `), 0700))
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	cmd := exec.Command(exe, "-test.run=^TestPreflightOrgDeadline$", "-test.timeout=12s")
+	cmd := exec.Command(exe, "-test.v", "-test.run=^TestPreflightOrgDeadline$", "-test.timeout=12s")
 	cmd.Env = append(os.Environ(), helper+"="+bin)
 	output, err := cmd.CombinedOutput()
 	require.Error(t, err)
+	require.Contains(t, string(output), "first verification finished")
 	require.Contains(t, string(output), "verifying preflight organization")
 	require.NotContains(t, string(output), "panic: test timed out")
 }

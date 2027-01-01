@@ -134,6 +134,7 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 			if inheritedTrace {
 				ctx = tracing.WithDeployTrace(ctx)
 			}
+
 			return tracing.RunWorkflow(ctx, workflow, "", func(ctx context.Context) error {
 				return runPreparedCommand(ctx, fn, preparers)
 			})
