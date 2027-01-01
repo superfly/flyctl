@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -14,8 +15,8 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
-	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -68,6 +69,9 @@ func TestDeployImageUnpack(t *testing.T) {
 					assert.Equal(t, "/v1/apps/app/machines/unpack", req.URL.Path)
 					if req.URL.Query().Has("version") {
 						history++
+						deadline, ok := req.Context().Deadline()
+						assert.True(t, ok)
+						assert.LessOrEqual(t, time.Until(deadline), 2*time.Second)
 						assert.Equal(t, "new", req.URL.Query().Get("version"))
 
 						return machineResponse(req, body), nil
@@ -89,7 +93,7 @@ func TestDeployImageUnpack(t *testing.T) {
 				wantReads = 0
 			}
 			waitErr := &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("machine reached terminal state failed")}
-			err = md.verifyDeployUpdate(ctx, old, target, waitErr)
+			err = md.verifyDeployUpdate(ctx, ctx, old, target, waitErr)
 			require.ErrorContains(t, err, "remains on previous version")
 			require.Equal(t, wantReads, history)
 			var terminal *unrecoverableError
@@ -99,30 +103,33 @@ func TestDeployImageUnpack(t *testing.T) {
 	}
 }
 
-// Hold the confirmed failure until the sibling's retryable error has
-// canceled the group. The inner errgroup will return the sibling's error.
-type unpackFailureLogger struct {
-	statuslogger.StatusLogger
-	statuslogger.StatusLine
-	onFailure func()
-}
+func TestDeployUnpackIgnoresSiblingWaitError(t *testing.T) {
+	ctx := t.Context()
+	previous := &fly.Machine{ID: "sibling", Version: "old", InstanceID: "old", State: "started", HostStatus: fly.HostStatusOk}
+	client := &mock.FlapsClient{
+		GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return previous, nil },
+		GetMachineVersionFunc: func(context.Context, string, string, string, any) error {
+			t.Error("read history using another Machine's failure")
 
-func (l *unpackFailureLogger) Line(i int) statuslogger.StatusLine {
-	if i == 0 {
-		return l
+			return errors.New("unexpected read")
+		},
 	}
-	return l.StatusLogger.Line(i)
-}
+	waitErr := &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("machine reached terminal state failed")}
+	_, failure := machine.VerifyUpdateApplied(ctx, client, "app", previous, &fly.Machine{ID: "sibling", Version: "failed"}, waitErr)
+	var failed *machine.FailedCandidateError
+	require.ErrorAs(t, failure, &failed)
 
-func (l *unpackFailureLogger) LogStatus(status statuslogger.Status, msg string) {
-	if status == statuslogger.StatusFailure && strings.Contains(msg, "8GiB uncompressed") {
-		l.onFailure()
-	}
-	l.StatusLine.LogStatus(status, msg)
+	worker, cancel := context.WithCancelCause(ctx)
+	cancel(fmt.Errorf("sibling update: %w", failure))
+	md := &machineDeployment{app: &flaps.App{Name: "app"}, flapsClient: client}
+	target := &fly.Machine{ID: "unpack", Version: "new", InstanceID: "new", Config: &fly.MachineConfig{Image: "example:v2"}, ImageRef: fly.MachineImageRef{Digest: unpackDigest}}
+	// net/http can wrap the group's cancellation cause in a wait error.
+	err := md.verifyDeployUpdate(worker, ctx, &fly.Machine{ID: "unpack", Version: "old"}, target, fmt.Errorf("wait: %w", context.Cause(worker)))
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestDeployUnpackStopsRecovery(t *testing.T) {
-	for _, mode := range []string{"separate groups", "same group", "warm and cold", "legacy update"} {
+	for _, mode := range []string{"separate groups", "same group", "warm and cold", "legacy update", "deploy canceled", "missing history", "wrapped failure"} {
 		t.Run(mode, func(t *testing.T) { testDeployUnpackStopsRecovery(t, mode) })
 	}
 }
@@ -130,11 +137,11 @@ func TestDeployUnpackStopsRecovery(t *testing.T) {
 func testDeployUnpackStopsRecovery(t *testing.T, mode string) {
 	ctx, cancel := context.WithTimeout(withQuietIOStreams(t.Context()), 5*time.Second)
 	defer cancel()
-	sameGroup := mode == "same group" || mode == "warm and cold"
+	sameGroup := mode != "separate groups" && mode != "legacy update"
 	ready := make(chan struct{})
 	var unpackCtx context.Context
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
-	var updates, releases, history atomic.Int32
+	var updates, releases, history, lists atomic.Int32
 	wire, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{
 		Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			assert.Equal(t, "new", req.URL.Query().Get("version"))
@@ -142,6 +149,33 @@ func testDeployUnpackStopsRecovery(t *testing.T, mode string) {
 				return machineResponse(req, ""), nil
 			}
 			history.Add(1)
+			if mode == "wrapped failure" {
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+
+				return machineResponse(req, "{}"), nil
+			}
+			if sameGroup {
+				// Fail the sibling while this version read is in flight.
+				// The worker must be canceled, but the read can still finish.
+				close(ready)
+				<-unpackCtx.Done()
+				assert.ErrorContains(t, context.Cause(unpackCtx), "temporary failure")
+				deadline, ok := req.Context().Deadline()
+				assert.True(t, ok)
+				assert.LessOrEqual(t, time.Until(deadline), time.Second)
+				assert.NoError(t, req.Context().Err())
+				switch mode {
+				case "deploy canceled":
+					cancel()
+					assert.ErrorIs(t, req.Context().Err(), context.Canceled)
+				case "missing history":
+					return machineResponse(req, "{}"), nil
+				}
+			}
 
 			return machineResponse(req, failedUnpack), nil
 		}),
@@ -156,18 +190,11 @@ func testDeployUnpackStopsRecovery(t *testing.T, mode string) {
 		})
 		plan.Machines = append(plan.Machines, &fly.Machine{ID: id, State: "started", Config: &fly.MachineConfig{Image: "example:v2"}})
 	}
-	logger := statuslogger.Create(ctx, 2, true)
-	defer logger.Destroy(false)
 	if sameGroup {
 		old.Machines[1].Config.Metadata["fly_process_group"] = "unpack"
 		if mode == "warm and cold" {
 			old.Machines[1].State, plan.Machines[1].State = "stopped", "stopped"
 		}
-		logger = &unpackFailureLogger{StatusLogger: logger, StatusLine: logger.Line(0), onFailure: func() {
-			close(ready)
-			<-unpackCtx.Done()
-			assert.ErrorContains(t, context.Cause(unpackCtx), "temporary failure")
-		}}
 	}
 	client := &mock.FlapsClient{
 		AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
@@ -181,6 +208,14 @@ func testDeployUnpackStopsRecovery(t *testing.T, mode string) {
 		UpdateFunc: func(callCtx context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
 			updates.Add(1)
 			if in.ID == "worker" {
+				if mode == "wrapped failure" {
+					// An unrelated terminal check can wrap the first worker's
+					// failure without having seen any image size diagnostic.
+					close(ready)
+					<-callCtx.Done()
+
+					return nil, &unrecoverableError{err: context.Cause(callCtx)}
+				}
 				if sameGroup {
 					select {
 					case <-ready:
@@ -204,17 +239,27 @@ func testDeployUnpackStopsRecovery(t *testing.T, mode string) {
 		GetFunc:               func(context.Context, string, string) (*fly.Machine, error) { return old.Machines[0], nil },
 		GetMachineVersionFunc: wire.GetMachineVersion,
 		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
-			return nil, errors.New("unexpected recovery")
+			lists.Add(1)
+
+			return nil, errors.New("entered recovery")
 		},
 	}
 	md := &machineDeployment{
 		app: &flaps.App{Name: "app"}, appConfig: &appconfig.Config{AppName: "app", Processes: map[string]string{"unpack": "web", "worker": "work"}},
 		io: iostreams.FromContext(ctx), flapsClient: client, maxUnavailable: 2, deployRetries: 1,
-		leaseTimeout: time.Minute, leaseDelayBetween: time.Hour, waitTimeout: 5 * time.Second,
+		leaseTimeout: time.Minute, leaseDelayBetween: time.Hour, waitTimeout: time.Second,
 		deployRetryBackoff: func(int) time.Duration { return 0 },
 	}
-	err = md.updateMachinesWRecovery(ctx, old, old, plan, logger, updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true})
-	require.ErrorContains(t, err, "8GiB uncompressed")
+	err = md.updateMachinesWRecovery(ctx, old, old, plan, nil, updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true})
+	switch mode {
+	case "deploy canceled":
+		require.ErrorIs(t, err, context.Canceled)
+	case "missing history", "wrapped failure":
+		require.ErrorContains(t, err, "entered recovery")
+	default:
+		require.ErrorContains(t, err, "8GiB uncompressed")
+	}
+	require.Equal(t, mode == "missing history" || mode == "wrapped failure", lists.Load() > 0)
 	require.EqualValues(t, 2, updates.Load())
 	require.EqualValues(t, 1, history.Load())
 	require.EqualValues(t, 2, releases.Load())
