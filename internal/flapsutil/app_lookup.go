@@ -113,7 +113,7 @@ func (b finalLookupBody) Read(p []byte) (int, error) {
 }
 
 func (t appLookupTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method == http.MethodGet && req.Context().Value(freshReadKey{}) == true {
+	if req.Method == http.MethodGet && IsFreshRead(req.Context()) {
 		if transport, ok := t.base.(*http.Transport); ok {
 			fresh := transport.Clone()
 			fresh.DisableKeepAlives = true

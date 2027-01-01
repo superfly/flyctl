@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
@@ -1065,4 +1066,75 @@ func TestSmokeObservationDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Ensure three healthy Machines cannot hide a fourth that crashes after
+// a stalled read recovers. The original pool remains unusable throughout.
+func TestSmokeCrashAfterRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		begin := time.Now()
+		results := make(chan error, 4)
+		for _, id := range []string{"a", "b", "c", "d"} {
+			go func() {
+				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					m := startedMachine(id)
+					m.State, m.HostStatus, m.Version = fly.MachineStateStarted, fly.HostStatusOk, "v1"
+					if id != "d" {
+						return m, nil
+					}
+					if !flapsutil.IsFreshRead(ctx) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					m.Events[0].Timestamp = time.Now().UnixMilli()
+					if time.Since(begin) >= 6*time.Second {
+						req := &fly.MachineRequest{RestartCount: 2, ExitEvent: &fly.MachineExitEvent{ExitCode: 1, Restarting: true}}
+						m.Events = append([]*fly.MachineEvent{{Type: "exit", Timestamp: time.Now().UnixMilli(), Request: req}}, m.Events...)
+					}
+
+					return m, nil
+				}}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: id, Version: "v1"})
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Second }
+				results <- lm.waitForSmokeChecks(t.Context())
+			}()
+		}
+		failures := 0
+		for range 4 {
+			if err := <-results; err != nil {
+				failures++
+				assert.ErrorContains(t, err, "appears to be crashing")
+			}
+		}
+		assert.Equal(t, 1, failures)
+	})
+}
+
+// Ensure a normal server timeout following a local stall does not send
+// the next long poll back to the original connection.
+func TestWaitRecoveryAfterServerTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		client := &mock.FlapsClient{WaitFunc: func(ctx context.Context, _, _ string, _ ...flaps.WaitOption) error {
+			calls++
+			switch calls {
+			case 1:
+				<-ctx.Done()
+				return ctx.Err()
+			case 2:
+				assert.True(t, flapsutil.IsFreshRead(ctx))
+				return context.DeadlineExceeded
+			default:
+				assert.True(t, flapsutil.IsFreshRead(ctx))
+				return nil
+			}
+		}}
+		var poll stateWait
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		assert.ErrorIs(t, poll.once(ctx, client, "app", "m1"), context.DeadlineExceeded)
+		assert.ErrorIs(t, poll.once(ctx, client, "app", "m1"), context.DeadlineExceeded)
+		assert.NoError(t, poll.once(ctx, client, "app", "m1"))
+		assert.Equal(t, 3, calls)
+	})
 }

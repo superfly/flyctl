@@ -583,7 +583,11 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 			stalled := err != nil && readCtx.Err() == context.DeadlineExceeded
 			stop()
 			if stalled && waitCtx.Err() == nil {
-				machine, err = lm.flapsClient.Get(flapsutil.WithFreshRead(waitCtx), lm.appName, target.ID)
+				// Canceling a stream does not evict a stalled HTTP/2 connection.
+				// Keep both this window and any restart extension off that pool.
+				ctx = flapsutil.WithFreshRead(ctx)
+				waitCtx = flapsutil.WithFreshRead(waitCtx)
+				machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
 			}
 		} else if err == nil {
 			machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
@@ -658,7 +662,7 @@ func (lm *leasableMachine) waitForSmokeChecks(ctx context.Context) error {
 
 			return err
 		}
-		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > smokeWindow && (version == "" || observed) {
+		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > smokeWindow && machine.ID == target.ID && (version == "" || observed) {
 			return nil
 		}
 		if restart != nil && !extended && (!observed || !recoveredSmokeRestart(machine, restart)) {

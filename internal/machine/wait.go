@@ -47,8 +47,10 @@ func (w *stateWait) once(ctx context.Context, client flapsutil.FlapsClient, appN
 
 	err := client.Wait(readCtx, appName, machineID, opts...)
 	// A normal API long-poll timeout does not expire our read context.
-	// Only isolate the next poll after a locally stalled request.
-	w.fresh = err != nil && readCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	// Once a read stalls locally, avoid that pool for the rest of the wait.
+	if err != nil && readCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		w.fresh = true
+	}
 
 	return err
 }

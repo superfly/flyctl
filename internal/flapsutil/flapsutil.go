@@ -52,6 +52,9 @@ func WithFreshRead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, freshReadKey{}, true)
 }
 
+// IsFreshRead reports whether this GET must bypass the original pool.
+func IsFreshRead(ctx context.Context) bool { return ctx.Value(freshReadKey{}) == true }
+
 type startEventKey struct{}
 
 // WithSingleStart prevents transport replay, even when the caller has no
