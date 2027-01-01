@@ -568,11 +568,28 @@ func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline ti
 	fresh, cancel := context.WithCancel(flapsutil.WithFreshRead(ctx))
 	defer cancel()
 	go get(fresh)
-	// Retry a transient error on the isolated connection while the other
-	// request is pending. Keep at most two in flight and remember a 404
-	// even when the other read only returns at the deadline.
+	// Retry on the route that answered, keeping at most one request on
+	// each route. A 404 must survive the other read hitting its deadline.
 	var retry <-chan time.Time
+	var retryCtx context.Context
 	var failure result
+	// A server response is stronger evidence than a dial error, even if
+	// both are retryable. A missing Machine needs special treatment below.
+	priority := func(err error) int {
+		var api *flaps.FlapsError
+		switch {
+		case isNotFoundErr(err):
+			return 4
+		case errors.As(err, &api) && api.ResponseStatusCode > 0:
+			return 3
+		case flapsutil.IsTransientFlapsError(err):
+			return 2
+		case err != nil:
+			return 1
+		default:
+			return 0
+		}
+	}
 	for {
 		select {
 		case r := <-done:
@@ -587,15 +604,15 @@ func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline ti
 				(errors.As(r.err, &apiErr) && apiErr.ResponseStatusCode >= 400 && !isNotFoundErr(r.err) && !flapsutil.IsTransientFlapsError(r.err)) {
 				return r.m, r.err, r.fresh
 			}
-			// Keep the strongest available evidence in either arrival order.
-			// A lookup miss takes precedence, then a retryable API failure,
-			// then a connection failure.
-			if failure.err == nil || isNotFoundErr(r.err) ||
-				(!isNotFoundErr(failure.err) && !flapsutil.IsTransientFlapsError(failure.err) && flapsutil.IsTransientFlapsError(r.err)) {
+			if rank, previous := priority(r.err), priority(failure.err); rank > previous || (rank == previous && !r.fresh) {
 				failure = r
 			}
 			if retry != nil { // Both attempts failed.
 				return nil, failure.err, failure.fresh
+			}
+			retryCtx = ctx
+			if r.fresh {
+				retryCtx = fresh
 			}
 			retry = time.After(lm.nextRetryDelay(b))
 		case <-retry:
@@ -603,7 +620,7 @@ func (lm *leasableMachine) smokeRead(ctx context.Context, id string, deadline ti
 				return nil, failure.err, failure.fresh
 			}
 			retry = nil
-			go get(fresh)
+			go get(retryCtx)
 		case <-ctx.Done():
 			if failure.err != nil {
 				return nil, failure.err, failure.fresh

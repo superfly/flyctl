@@ -1354,13 +1354,23 @@ func TestSmokeKeepsWorkingPool(t *testing.T) {
 		{"slow success", false, 7 * time.Second},
 		{"server error first", true, 5100 * time.Millisecond},
 		{"dial error first", true, 5500 * time.Millisecond},
+		{"transient dial first", true, 5500 * time.Millisecond},
+		{"silent recovery connection", true, 5100 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var pooled atomic.Int32
 				client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, id string) (*fly.Machine, error) {
 					if flapsutil.IsFreshRead(ctx) {
+						if tc.name == "silent recovery connection" {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
 						time.Sleep(200 * time.Millisecond)
+						if tc.name == "transient dial first" {
+							return nil, &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+						}
+
 						return nil, &net.OpError{Op: "dial", Err: errors.New("no route to host")}
 					}
 					if pooled.Add(1) == 1 {
