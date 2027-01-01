@@ -159,7 +159,11 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 
 	// TODO(allison): possibly add some automatic suffixing to app names if they already exist
 
-	org, orgExplanation, err := determineOrg(ctx, parentConfig)
+	read, finish := preflightPlanRead(ctx, "organization")
+	org, orgExplanation, err := determineOrg(read, parentConfig)
+	if timeout := finish(); timeout != nil {
+		return nil, nil, timeout
+	}
 	billingChecked := false
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
@@ -169,6 +173,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		// Before determineRegion: placements fail for an org that can't run
 		// Machines, with an error that doesn't say why.
 		canPrompt := recoverableErrors.canEnterUi && !flag.GetYes(ctx)
+		preflightLaunchPhase(ctx, "billing")
 		if err := checkBillingStatus(ctx, org, canPrompt); err != nil {
 			partial := &LaunchManifest{Plan: &plan.LaunchPlan{OrgSlug: org.Slug, FlyctlVersion: buildinfo.Info().Version}}
 
@@ -197,6 +202,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
 
 	var srcInfo *scanner.SourceInfo
+	preflightLaunchPhase(ctx, "source")
 	srcInfo, appConfig.Build, err = determineSourceInfo(ctx, appConfig, copiedConfig, workingDir)
 	if err != nil {
 		return nil, nil, err
@@ -206,7 +212,11 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	// would come too late. Standalone plans also need the normal wait.
 	fastCheck := plan.GetPlanStep(ctx) == "" && !noCreateApp(ctx) && !flag.GetBool(ctx, "manifest") &&
 		(srcInfo == nil || (srcInfo.PreLaunchCallback == nil && len(srcInfo.PreLaunchCommands) == 0))
-	appName, appNameExplanation, err := determineAppName(ctx, parentConfig, appConfig, configPath, fastCheck)
+	read, finish = preflightPlanRead(ctx, "app name")
+	appName, appNameExplanation, err := determineAppName(read, parentConfig, appConfig, configPath, fastCheck)
+	if timeout := finish(); timeout != nil {
+		return nil, nil, timeout
+	}
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
 			return nil, nil, err
@@ -233,7 +243,11 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	// If the plan already needs the UI, resolve the problems together.
 	// The organization or compute used for placement may be a placeholder.
 	canOfferAlternative := len(recoverableErrors.errors) == 0
-	regionCode, regionExplanation, err := determineRegion(ctx, appConfig, org, guest, canOfferAlternative)
+	read, finish = preflightPlanRead(ctx, "placement")
+	regionCode, regionExplanation, err := determineRegion(read, appConfig, org, guest, canOfferAlternative)
+	if timeout := finish(); timeout != nil {
+		return nil, nil, timeout
+	}
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
 			// Return a partial manifest so that metrics events
@@ -434,7 +448,11 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 	io := iostreams.FromContext(ctx)
 
 	uiexClient := uiexutil.ClientFromContext(ctx)
-	org, err := uiexClient.GetOrganization(ctx, m.Plan.OrgSlug)
+	read, finish := preflightPlanRead(ctx, "organization details")
+	org, err := uiexClient.GetOrganization(read, m.Plan.OrgSlug)
+	if timeout := finish(); timeout != nil {
+		return nil, timeout
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -443,6 +461,7 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 	// billing check, so check here, before warming up a remote builder.
 	if plan.GetPlanStep(ctx) == "" && (optionalCache == nil || !optionalCache.billingChecked) {
 		canPrompt := recoverableErrors.canEnterUi && !flag.GetYes(ctx)
+		preflightLaunchPhase(ctx, "billing")
 		if err := checkBillingStatus(ctx, org, canPrompt); err != nil {
 			return nil, err
 		}
