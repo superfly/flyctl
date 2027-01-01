@@ -2056,13 +2056,9 @@ func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) erro
 		fmt.Fprintf(iostreams.ErrOut, "Checking DNS configuration for %s\n", md.colorize.Bold(appURL.Hostname()))
 
 		fqdn := dns.Fqdn(appURL.Hostname())
-		c := dns.Client{
-			Dialer:       &net.Dialer{Timeout: time.Minute},
-			Timeout:      time.Minute,
-			DialTimeout:  time.Minute,
-			ReadTimeout:  time.Minute,
-			WriteTimeout: time.Minute,
-		}
+		// UDP can lose a query or its reply. Give up on each one well before the
+		// retry loop below does, so it gets to ask again.
+		c := dns.Client{Timeout: 5 * time.Second}
 
 		b := backoff.NewExponentialBackOff()
 		b.InitialInterval = 1 * time.Second

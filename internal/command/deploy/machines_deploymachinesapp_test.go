@@ -657,10 +657,12 @@ func TestPostDeployDNSProxy(t *testing.T) {
 	for _, tc := range []struct {
 		name, proxy, bypass string
 		drop, mismatch      bool
+		loseFirst           bool
 		refuse              uint16
 	}{
 		{name: "direct"}, {name: "proxied", proxy: "http://proxy.invalid"},
 		{name: "mismatch retries", proxy: "http://proxy.invalid", mismatch: true},
+		{name: "lost reply retries", loseFirst: true},
 		{name: "direct unreachable resolver", drop: true},
 		{name: "unreachable resolver", proxy: "http://proxy.invalid", bypass: ".fly.dev", drop: true},
 		{name: "refused A query", refuse: dns.TypeA}, {name: "refused AAAA query", refuse: dns.TypeAAAA},
@@ -679,7 +681,7 @@ func TestPostDeployDNSProxy(t *testing.T) {
 				reply := new(dns.Msg).SetReply(q)
 				if q.Question[0].Qtype == dns.TypeA {
 					n := a.Add(1)
-					if tc.drop {
+					if tc.drop || tc.loseFirst && n == 1 {
 						return
 					}
 					if !tc.mismatch || n > 1 {
@@ -731,7 +733,7 @@ func TestPostDeployDNSProxy(t *testing.T) {
 				require.Contains(t, stderr.String(), "Skipping DNS verification because the public resolver refused the query.")
 			} else {
 				require.EqualValues(t, 1, aaaa.Load())
-				if tc.mismatch {
+				if tc.mismatch || tc.loseFirst {
 					require.EqualValues(t, 2, a.Load())
 				}
 				require.Contains(t, stderr.String(), "DNS configuration verified")
