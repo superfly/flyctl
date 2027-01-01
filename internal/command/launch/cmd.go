@@ -353,6 +353,37 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 	return ctx, parentConfig, err
 }
 
+// Write each marker immediately. A forced exit can prevent the command span
+// from being exported, but preflight still collects stderr.
+func preflightLaunchPhase(ctx context.Context, phase string) {
+	if os.Getenv("FLY_PREFLIGHT_LAUNCH_PHASES") != "1" {
+		return
+	}
+	fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "preflight launch:", phase)
+	_, step := tracing.GetTracer().Start(ctx, "launch.preflight."+strings.ReplaceAll(phase, " ", "_"))
+	step.End()
+}
+
+// Some planning steps tolerate lookup failures. Check the deadline even if
+// the step returned success so a stalled lookup can't lead to a create.
+func preflightPlanRead(ctx context.Context, phase string) (context.Context, func() error) {
+	if os.Getenv("FLY_PREFLIGHT_LAUNCH_PHASES") != "1" {
+		return ctx, func() error { return nil }
+	}
+	preflightLaunchPhase(ctx, phase)
+	read, cancel := context.WithTimeoutCause(ctx, 20*time.Second, fmt.Errorf("preflight launch %s: %w", phase, context.DeadlineExceeded))
+
+	return read, func() error {
+		err := context.Cause(read)
+		cancel()
+		if err == nil {
+			preflightLaunchPhase(ctx, phase+" returned")
+		}
+
+		return err
+	}
+}
+
 func run(ctx context.Context) (err error) {
 	io := iostreams.FromContext(ctx)
 
@@ -371,6 +402,7 @@ func run(ctx context.Context) (err error) {
 
 	ctx, span := tracing.CMDSpan(ctx, "cmd.launch")
 	defer span.End()
+	preflightLaunchPhase(ctx, "startup")
 
 	startTime := time.Now()
 	var status metrics.LaunchStatusPayload
@@ -544,6 +576,7 @@ func run(ctx context.Context) (err error) {
 	status.ScannerFamily = launchManifest.Plan.ScannerFamily
 	status.FlyctlVersion = launchManifest.Plan.FlyctlVersion.String()
 
+	preflightLaunchPhase(ctx, "plan ready")
 	state, err = stateFromManifest(ctx, *launchManifest, cache, &recoverableErrors)
 	if err != nil {
 		return err

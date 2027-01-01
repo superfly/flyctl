@@ -513,6 +513,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 		f := testlib.NewTestEnvFromEnv(t)
 		appName := f.CreateRandomAppName()
 
+		f.Setenv("FLY_PREFLIGHT_LAUNCH_PHASES", "1")
 		f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 			f.OrgSlug(), appName, f.PrimaryRegion())
 
