@@ -604,10 +604,12 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 	// A 502 or 503 can hide a successful create. Replaying the POST
 	// could turn our own success into a name conflict.
 	createCtx := fly.WithoutHTTPRetries(appCtx)
+	preflightLaunchPhase(ctx, "create requested")
 	app, err := flapsutil.CreateApp(createCtx, flaps.CreateAppRequest{
 		Name: state.Plan.AppName,
 		Org:  org.Slug,
 	}, state.appNameSource())
+	preflightLaunchPhase(ctx, "create returned")
 	if flaps.IsNameTakenError(err) && appNameIsDerived(state.PlanSource) {
 		// A fast name check can miss an app we can deploy to. Give it the
 		// normal replication wait before creating a second app.

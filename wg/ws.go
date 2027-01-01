@@ -381,14 +381,14 @@ func connectLegacyGateway(ctx context.Context, endpoint string, connect func(con
 	// Require the exact lookup failure from a direct dial, before any
 	// connection. A proxy failure or a redirect must not replay the upgrade.
 	op, ok := errors.AsType[*net.OpError](err)
-	if !ok || op.Op != "dial" {
+	if !ok || op.Op != "dial" || op.Net != "tcp" || op.Addr != nil {
 		return err
 	}
 	mu.Lock()
 	cause, gotConn := lookupErr, connected
 	mu.Unlock()
 	dns, ok := errors.AsType[*net.DNSError](cause)
-	if gotConn || !ok || dns.IsNotFound || !dns.Temporary() || !errors.Is(err, dns) {
+	if gotConn || !ok || dns.Name != endpoint || dns.IsNotFound || dns.IsTimeout || !dns.IsTemporary || !errors.Is(err, dns) {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -409,7 +409,11 @@ func connectLegacyGateway(ctx context.Context, endpoint string, connect func(con
 		return err
 	}
 
-	return connect(ctx)
+	// The agent holds the tunnel lock and the command may have no deadline.
+	retry, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+
+	return connect(retry)
 }
 
 // directDialTimeout bounds a reconnect to the gateway's direct IP, so a

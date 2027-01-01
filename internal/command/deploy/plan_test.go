@@ -265,6 +265,11 @@ func TestUpdateMachines(t *testing.T) {
 			},
 		},
 	}
+	// Parallel deployments share healthChecksPassed by Machine ID. Give
+	// each fixture its own IDs and clear its results between test runs.
+	for _, m := range oldMachines {
+		t.Cleanup(func() { healthChecksPassed.Delete(m.ID) })
+	}
 	newMachines := lo.Map(oldMachines, func(m *fly.Machine, _ int) *fly.Machine {
 		return &fly.Machine{
 			ID:         m.ID,
@@ -460,7 +465,7 @@ func TestUpdateMachinesRecoveryDoesNotRefreshVolumes(t *testing.T) {
 
 	ctx := withQuietIOStreams(context.Background())
 	oldMachine := &fly.Machine{
-		ID:         "machine1",
+		ID:         "volume-recovery-original",
 		State:      "started",
 		HostStatus: fly.HostStatusOk,
 		Config: &fly.MachineConfig{
@@ -468,8 +473,9 @@ func TestUpdateMachinesRecoveryDoesNotRefreshVolumes(t *testing.T) {
 			Mounts: []fly.MachineMount{{Name: "data", Volume: "vol_data", Path: "/data"}},
 		},
 	}
+	t.Cleanup(func() { healthChecksPassed.Delete(oldMachine.ID) })
 	newMachine := &fly.Machine{
-		ID:         "machine1",
+		ID:         "volume-recovery-original",
 		State:      "started",
 		HostStatus: fly.HostStatusOk,
 		Config: &fly.MachineConfig{
@@ -611,13 +617,14 @@ func TestUpdateMachinesRecoveryAppStateError(t *testing.T) {
 
 	ctx := withQuietIOStreams(context.Background())
 	oldMachine := &fly.Machine{
-		ID:         "machine1",
+		ID:         "app-state-recovery-original",
 		State:      "started",
 		HostStatus: fly.HostStatusOk,
 		Config:     &fly.MachineConfig{Image: "image1"},
 	}
+	t.Cleanup(func() { healthChecksPassed.Delete(oldMachine.ID) })
 	newMachine := &fly.Machine{
-		ID:         "machine1",
+		ID:         "app-state-recovery-original",
 		State:      "started",
 		HostStatus: fly.HostStatusOk,
 		Config:     &fly.MachineConfig{Image: "image2"},
@@ -683,7 +690,7 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 	// exist in the old state, producing a pairing with oldMachine=nil.
 	oldMachines := []*fly.Machine{
 		{
-			ID:         "machine1",
+			ID:         "scale-up-original",
 			State:      "started",
 			HostStatus: fly.HostStatusOk,
 			Config: &fly.MachineConfig{
@@ -694,7 +701,7 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 
 	newMachines := []*fly.Machine{
 		{
-			ID:         "machine1",
+			ID:         "scale-up-original",
 			State:      "started",
 			HostStatus: fly.HostStatusOk,
 			Config: &fly.MachineConfig{
@@ -702,7 +709,7 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 			},
 		},
 		{
-			ID:         "new-machine",
+			ID:         "scale-up-new",
 			State:      "started",
 			Region:     "iad",
 			HostStatus: fly.HostStatusOk,
@@ -710,6 +717,10 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 				Image: "image2",
 			},
 		},
+	}
+
+	for _, m := range newMachines {
+		t.Cleanup(func() { healthChecksPassed.Delete(m.ID) })
 	}
 
 	acquiredLeases := sync.Map{}

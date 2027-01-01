@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -235,7 +236,7 @@ func NewTestEnvFromConfig(t testing.TB, cfg TestEnvConfig) *FlyctlTestEnv {
 	t.Cleanup(func() {
 		testEnv.FlyAllowExitFailure("agent stop")
 	})
-	testEnv.verifyTestOrgExists()
+	testEnv.verifyTestOrgExists(20 * time.Second)
 	return testEnv
 }
 
@@ -426,9 +427,14 @@ func (f *FlyctlTestEnv) DebugPrintHistory() {
 	}
 }
 
-func (f *FlyctlTestEnv) verifyTestOrgExists() {
-	result := f.Fly("orgs list --json")
-	result.AssertSuccessfulExit()
+func (f *FlyctlTestEnv) verifyTestOrgExists(timeout time.Duration) {
+	ctx, cancel := context.WithTimeoutCause(context.Background(), timeout,
+		fmt.Errorf("verifying preflight organization: %w", context.DeadlineExceeded))
+	defer cancel()
+	check := *f
+	check.env = maps.Clone(f.env)
+	check.Setenv("FLY_PREFLIGHT_ORG_CHECK", "1")
+	result := check.FlyContextAndConfig(ctx, FlyCmdConfig{}, "orgs list --json")
 	var orgMap map[string]string
 	result.StdOutJSON(&orgMap)
 
