@@ -12,6 +12,7 @@ import (
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/moby/buildkit/client"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"go.opentelemetry.io/otel"
 	otelcodes "go.opentelemetry.io/otel/codes"
@@ -125,8 +126,20 @@ func (w *probedDepotWorker) ListWorkers(ctx context.Context, req *control.ListWo
 	return w.namedDepotWorker.ListWorkers(ctx, req)
 }
 
+// failuresOnlyRecorder also notes which spans are only exported if they fail.
+type failuresOnlyRecorder struct {
+	*tracetest.SpanRecorder
+	failuresOnly map[string]bool
+}
+
+func (r failuresOnlyRecorder) OnStart(ctx context.Context, span sdktrace.ReadWriteSpan) {
+	r.failuresOnly[span.SpanContext().SpanID().String()] = tracing.FailuresOnly(ctx)
+	r.SpanRecorder.OnStart(ctx, span)
+}
+
 // Ensure TLS EOFs from a worker that is still starting don't mark the retried
 // probes as failed, and that a worker that never starts still fails its connection span.
+// Only the probes may be left out of the export when they don't fail.
 func TestDepotReadinessProbeTrace(t *testing.T) {
 	const handshake = `connection error: desc = "transport: authentication handshake failed: %s"`
 	eof := status.Error(codes.Unavailable, fmt.Sprintf(handshake, "EOF"))
@@ -148,7 +161,7 @@ func TestDepotReadinessProbeTrace(t *testing.T) {
 		{"other handshake failure", reset, 1, 2, otelcodes.Error, "reset", otelcodes.Unset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recorder := tracetest.NewSpanRecorder()
+			recorder := failuresOnlyRecorder{tracetest.NewSpanRecorder(), map[string]bool{}}
 			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
 			previous := otel.GetTracerProvider()
 			otel.SetTracerProvider(provider)
@@ -199,8 +212,10 @@ func TestDepotReadinessProbeTrace(t *testing.T) {
 			parent := spans[tc.probes]
 			require.Equal(t, "depot.connect_worker", parent.Name())
 			require.Equal(t, tc.parentCode, parent.Status().Code)
+			require.False(t, recorder.failuresOnly[parent.SpanContext().SpanID().String()])
 			for i, span := range spans[:tc.probes] {
 				require.Equal(t, "moby.buildkit.v1.Control/ListWorkers", span.Name())
+				require.True(t, recorder.failuresOnly[span.SpanContext().SpanID().String()])
 				attrs := map[string]string{}
 				for _, a := range span.Attributes() {
 					attrs[string(a.Key)] = a.Value.Emit()

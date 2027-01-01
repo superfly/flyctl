@@ -80,7 +80,9 @@ func (w *depotWorker) connectDepotSDKWithRetry(ctx context.Context, getClient fu
 		if err == nil {
 			probes++
 			started = time.Now()
-			hostname, err = workerHostname(withReadinessProbe(ctx), c)
+			// The span above counts and times the probes, so trace only the
+			// ones that fail for a reason other than the worker still starting.
+			hostname, err = workerHostname(tracing.WithFailuresOnly(withReadinessProbe(ctx)), c)
 			probeTime += time.Since(started)
 			if st, ok := grpcerrors.AsGRPCStatus(err); ok && st.Code() == codes.Unavailable && st.Message() == buildkitStartupEOF {
 				w.startupEOFs++
