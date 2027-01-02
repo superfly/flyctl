@@ -61,6 +61,9 @@ These options require Sprites 2: --max-cpus, --max-ram-gb, --max-disk-gb,
 options, --init, --service, --no-start, --required-label and
 --external-group-id. You can use --label on either version.
 
+--require-sprites-2 stops before anything is created when the organization
+creates new sprites on Sprites 1, or when its settings can't be read.
+
 After creating the sprite, this command opens a console in it unless
 --skip-console or --json is passed or flyctl isn't running interactively: no
 terminal, FLY_NO_PROMPT=1, or a coding agent ran it. When it skips the console
@@ -88,6 +91,10 @@ for one of those reasons, it says so and prints the command that opens one.
 		flag.StringArray{
 			Name:        "label",
 			Description: "Label to add to the sprite (can be repeated)",
+		},
+		flag.Bool{
+			Name:        "require-sprites-2",
+			Description: "Create the sprite only if the organization creates new sprites on Sprites 2",
 		},
 	)
 	flag.Add(cmd, resourceFlags(true)...)
@@ -136,7 +143,12 @@ func runCreate(ctx context.Context, s *session) error {
 
 	labels := flag.GetStringArray(ctx, "label")
 	body := createRequest(name, labels, config, secrets, extra)
-	if body != nil {
+	switch {
+	case flag.GetBool(ctx, "require-sprites-2"):
+		if err := s.requireCreateBackend(ctx); err != nil {
+			return err
+		}
+	case body != nil:
 		if err := s.checkCreateBackend(ctx); err != nil {
 			return err
 		}

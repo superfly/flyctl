@@ -21,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/deploy"
+	"github.com/superfly/flyctl/internal/command/launch/apptemplate"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -86,7 +87,13 @@ a volume with --volume to keep the data across restarts.
 
 --no-deploy writes fly.toml without deploying, but the app and any planned
 databases are still created; --no-db, --no-redis and --no-object-storage
-skip those.`
+skip those.
+
+--template launches a ready-made app instead: a template's ID from
+https://github.com/superfly/templates, or a folder in the same format. It
+creates the database, Redis or bucket that the template needs, sets its
+secrets and deploys it. fly asks for the template's inputs, or takes them
+from --input. Without a terminal or with --yes, it doesn't ask.`
 		short = `Create and configure a new app from source or a Docker image`
 	)
 
@@ -227,6 +234,18 @@ skip those.`
 		flag.StringArray{
 			Name:        "secret",
 			Description: "Set of secrets in the form of NAME=VALUE pairs. Can be specified multiple times.",
+		},
+		flag.String{
+			Name:        "template",
+			Description: "Launch an app template: a template's ID from https://github.com/superfly/templates, or a folder in that format",
+		},
+		flag.StringArray{
+			Name:        "input",
+			Description: "With --template, an input's value as NAME=value. Can be given more than once",
+		},
+		flag.String{
+			Name:        "target",
+			Description: "With --template, where it runs: machine or sprite. Defaults to the template's recommended target",
 		},
 		flag.String{
 			Name:        "db",
@@ -385,6 +404,20 @@ func preflightPlanRead(ctx context.Context, phase string) (context.Context, func
 }
 
 func run(ctx context.Context) (err error) {
+	if flag.IsSpecified(ctx, "template") {
+		ref := flag.GetString(ctx, "template")
+		if ref == "" {
+			return errors.New("--template needs a template's ID or a folder")
+		}
+
+		return apptemplate.Launch(ctx, ref, checkBillingStatus)
+	}
+	for _, name := range []string{"input", "target"} {
+		if flag.IsSpecified(ctx, name) {
+			return fmt.Errorf("--%s needs --template", name)
+		}
+	}
+
 	io := iostreams.FromContext(ctx)
 
 	tp, err := tracing.InitTraceProviderWithoutApp(ctx)

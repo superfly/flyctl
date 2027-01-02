@@ -252,6 +252,69 @@ func TestConfigUpdateResourcesRefusesSprites1(t *testing.T) {
 	require.ErrorContains(t, runConfigUpdate(e.ctx, testSession(api)), "which runs on Sprites 1")
 }
 
+func TestCreateRequireSprites2(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings map[string]any
+		block    bool
+	}{
+		{"Sprites 1", map[string]any{"new_sprite_backend": "fly_machine"}, true},
+		{"sent back to Sprites 1", map[string]any{"new_sprite_backend": "fly_machine", "macaroon_tokens": true}, true},
+		{"Sprites 2", map[string]any{"new_sprite_backend": "compute_provider"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.WriteHeader(http.StatusCreated)
+				}
+				writeJSONResponse(w, map[string]any{"name": "dev"})
+			})
+			api.orgSettings = tc.settings
+			e := newEnv(t, newCreate(), "dev", "--skip-console", "--require-sprites-2")
+			err := runCreate(e.ctx, testSession(api))
+			assert.Equal(t, 1, api.settingsReads)
+			if tc.block {
+				assert.Empty(t, api.requests)
+				require.EqualError(t, err, "creating a sprite with these settings requires Sprites 2, but organization acme creates Sprites 1 sprites")
+				assert.Equal(t, "An admin can turn on Sprites 2 at https://fly.io/dashboard/acme/settings.", flyerr.GetErrorSuggestion(err))
+				return
+			}
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"name":"dev"}`, api.bodies[0])
+		})
+	}
+}
+
+func TestCreateRequireSprites2StopsWhenItCantTell(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings map[string]any
+		status   int
+		want     string
+		next     string
+	}{
+		{"scoped token", nil, http.StatusForbidden, "couldn't read the Sprites settings of organization acme", "This token can't read the organization's settings. Use a token that can, such as your own login."},
+		{"unauthorized", nil, http.StatusUnauthorized, "couldn't read the Sprites settings of organization acme", "This token can't read the organization's settings. Use a token that can, such as your own login."},
+		{"unavailable", nil, http.StatusServiceUnavailable, "couldn't read the Sprites settings of organization acme", "Try again."},
+		{"missing backend", map[string]any{"macaroon_tokens": false}, 0, "don't say it creates Sprites 2 sprites", "Try again."},
+		{"unknown backend", map[string]any{"new_sprite_backend": "other"}, 0, "don't say it creates Sprites 2 sprites", "Try again."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				writeJSONResponse(w, map[string]any{"name": "dev"})
+			})
+			api.orgSettings, api.settingsStatus = tc.settings, tc.status
+			e := newEnv(t, newCreate(), "dev", "--skip-console", "--require-sprites-2")
+			err := runCreate(e.ctx, testSession(api))
+			assert.Equal(t, 1, api.settingsReads)
+			assert.Empty(t, api.requests)
+			require.ErrorContains(t, err, tc.want)
+			assert.Equal(t, tc.next, flyerr.GetErrorSuggestion(err))
+		})
+	}
+}
+
 func TestCreateBackend(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

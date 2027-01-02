@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag/completion"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/command/launch/apptemplate"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/prompt"
 )
@@ -33,19 +35,27 @@ func newDestroy() *cobra.Command {
 app has a Tigris bucket for statics, the bucket is deleted too.
 
 You're asked to confirm each app, and declining stops the command. Pass
---yes to skip the prompts; without a terminal, --yes is required.`
+--yes to skip the prompts; without a terminal, --yes is required.
+
+With --template-app, each app must be one that fly launch --template made
+on this computer, and the database, Redis, bucket or Sprite made for it is
+destroyed too.`
 
 		short = "Permanently destroy one or more apps"
 		usage = "destroy <app name(s)>"
 	)
 
-	destroy := command.New(usage, short, long, RunDestroy,
+	destroy := command.New(usage, short, long, runDestroy,
 		command.RequireSession)
 
 	destroy.Args = cobra.ArbitraryArgs
 
 	flag.Add(destroy,
 		flag.Yes(),
+		flag.Bool{
+			Name:        "template-app",
+			Description: "The apps were made by fly launch --template on this computer: destroy every service each launch made too",
+		},
 	)
 
 	destroy.ValidArgsFunction = completion.Adapt(completion.CompleteApps)
@@ -53,6 +63,30 @@ You're asked to confirm each app, and declining stops the command. Pass
 	destroy.Aliases = []string{"delete", "remove", "rm"}
 
 	return destroy
+}
+
+func runDestroy(ctx context.Context) error {
+	if !flag.GetBool(ctx, "template-app") {
+		return RunDestroy(ctx)
+	}
+	if flag.IsSpecified(ctx, flagnames.AccessToken) {
+		return errors.New("--access-token can't be used with --template-app: the commands the destroy runs use FLY_ACCESS_TOKEN or the saved login, so set FLY_ACCESS_TOKEN instead")
+	}
+	apps := flag.Args(ctx)
+	if len(apps) == 0 {
+		return fmt.Errorf("no app names provided")
+	}
+	for _, app := range apps {
+		err := apptemplate.Destroy(ctx, app)
+		if errors.Is(err, apptemplate.ErrDeclined) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // TODO: make internal once the destroy package is removed
