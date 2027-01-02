@@ -706,6 +706,76 @@ func TestCheckDNSTracesOnlyTheFinalFailure(t *testing.T) {
 	}
 }
 
+func TestCheckDNSManyIPv6Addresses(t *testing.T) {
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
+		t.Setenv(key, "")
+	}
+
+	for _, tc := range []struct {
+		name               string
+		addresses, answers int
+		verified           bool
+	}{
+		{name: "every address at the limit", addresses: 10, answers: 10, verified: true},
+		{name: "answer capped at the limit", addresses: 12, answers: 10, verified: true},
+		{name: "every address past the limit", addresses: 12, answers: 12, verified: true},
+		{name: "fewer than the limit", addresses: 12, answers: 9},
+		{name: "missing below the limit", addresses: 3, answers: 2},
+		{name: "more than the app has", addresses: 2, answers: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var queries atomic.Int32
+			ready := make(chan struct{})
+			server := dns.Server{PacketConn: sock, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				reply := new(dns.Msg).SetReply(q)
+				if q.Question[0].Qtype == dns.TypeAAAA {
+					for i := range tc.answers {
+						reply.Answer = append(reply.Answer, &dns.AAAA{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET}, AAAA: net.ParseIP(fmt.Sprintf("2001:db8::%x", i+1))})
+					}
+					// Like a resolver, so that 12 answers fit in a UDP reply.
+					reply.Compress = true
+					if queries.Add(1) > 1 {
+						// Give up here instead of retrying for a minute. The
+						// client still reads the reply to this query.
+						cancel()
+					}
+				}
+				assert.NoError(t, w.WriteMsg(reply))
+			})}
+			go func() { assert.NoError(t, server.ActivateAndServe()) }()
+			<-ready
+			defer server.Shutdown()
+
+			ios, _, _, stderr := iostreams.Test()
+			md := machineDeployment{app: &flaps.App{}, appConfig: &appconfig.Config{AppName: "dns-test", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}, colorize: ios.ColorScheme()}
+			ctx = flapsutil.NewContextWithClient(iostreams.NewContext(ctx, ios), &mock.FlapsClient{GetIPAssignmentsFunc: func(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
+				var ips []flaps.IPAssignment
+				for i := range tc.addresses {
+					ips = append(ips, flaps.IPAssignment{IP: fmt.Sprintf("2001:db8::%x", i+1), Region: "global"})
+				}
+
+				return &flaps.ListIPAssignmentsResponse{IPs: ips}, nil
+			}})
+
+			err = md.checkDNS(ctx, sock.LocalAddr().String())
+			if tc.verified {
+				require.NoError(t, err)
+				require.EqualValues(t, 1, queries.Load())
+				require.Contains(t, stderr.String(), "DNS configuration verified")
+
+				return
+			}
+			require.ErrorIs(t, err, context.Canceled)
+			require.EqualValues(t, 2, queries.Load())
+			require.Contains(t, stderr.String(), "DNS verification failed")
+		})
+	}
+}
+
 func TestSingleMachineHint(t *testing.T) {
 	mark := func(s string) string { return "<" + s + ">" }
 

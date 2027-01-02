@@ -2030,6 +2030,10 @@ func (md *machineDeployment) doSmokeChecks(ctx context.Context, lm machine.Leasa
 	return smokeErr
 }
 
+// maxAAAAAnswers is the most AAAA records DNS has been seen to return for an
+// app's fly.dev hostname, however many IPv6 addresses the app has.
+const maxAAAAAnswers = 10
+
 func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) error {
 	// UDP can lose a query or its reply. Give up on each one well before the
 	// retry loop below does, so it gets to ask again.
@@ -2161,7 +2165,7 @@ func (md *machineDeployment) checkDNSWithExchange(ctx context.Context, resolver 
 				skipReason = "refused the query"
 
 				return nil, nil
-			} else if len(answerv6.Answer) != numIPv6 {
+			} else if n := len(answerv6.Answer); n < min(numIPv6, maxAAAAAnswers) || n > numIPv6 {
 				span.SetAttributes(attribute.String("v6_answer", answerv6.String()))
 				lastFailureDescription = "v6 response count mismatch"
 				lastFailure = errors.New(lastFailureDescription)
