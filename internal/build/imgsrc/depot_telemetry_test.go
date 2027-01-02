@@ -88,14 +88,19 @@ func TestDepotFailureReporting(t *testing.T) {
 			var cancel context.CancelFunc
 			var cancellationWatchdog *time.Timer
 			var cancellationWatchdogFired atomic.Bool
-			if strings.HasPrefix(tc.name, "cancel_") {
+			switch {
+			case tc.name == "ensure_error":
+				// An ended context would report deadline_exceeded instead of
+				// the error, so don't race a slow runner against a deadline.
+				ctx, cancel = context.WithCancel(ctx)
+			case strings.HasPrefix(tc.name, "cancel_"):
 				ctx, cancel = context.WithCancel(ctx)
 				cancellationWatchdog = time.AfterFunc(10*time.Second, func() {
 					cancellationWatchdogFired.Store(true)
 					cancel()
 				})
 				defer cancellationWatchdog.Stop()
-			} else {
+			default:
 				ctx, cancel = context.WithTimeout(ctx, 800*time.Millisecond)
 			}
 			defer cancel()

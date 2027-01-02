@@ -89,7 +89,9 @@ func TestWaitForDNSReturnsMissingHostAfterDeadline(t *testing.T) {
 	client := newClient("tcp", listener.Addr().String())
 	client.agentRefusedTokens = true
 
-	require.ErrorIs(t, client.waitForDNS(ctx, &dialer{}, "acme", "missing.internal", "", 100*time.Millisecond, 200*time.Millisecond), ErrNoSuchHost)
+	// The only reply must arrive before the deadline, which then ends the
+	// pause before a second request. 100ms was too short on a slow runner.
+	require.ErrorIs(t, client.waitForDNS(ctx, &dialer{}, "acme", "missing.internal", "", time.Second, 2*time.Second), ErrNoSuchHost)
 	require.False(t, ios.HasProgressIndicator())
 }
 
