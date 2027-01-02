@@ -4,10 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/distribution/reference"
+	"github.com/oklog/ulid/v2"
+	"github.com/opencontainers/go-digest"
+	"github.com/spf13/viper"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/command/deploycontext"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -339,4 +345,43 @@ func withRegionAdvice(ctx context.Context, err error) error {
 	}
 
 	return err
+}
+
+// The first volume is provisioned after the push but before the release.
+// Only offer the digest from a build made by this deploy.
+func (md *machineDeployment) seedVolumeImageAdvice(ctx context.Context) string {
+	if ctx.Err() != nil || env.IsCI() || md.imgPin == "" || md.explicitPin {
+		return ""
+	}
+	if len(md.appVolumes) != 0 || len(md.availableVolumeCounts) != 0 {
+		return ""
+	}
+	if _, ok := flagctx.Lookup(ctx); !ok || flag.GetString(ctx, "from-manifest") != "" ||
+		flag.GetString(ctx, "image") != "" || flag.GetString(ctx, "image-label") != "" {
+		return ""
+	}
+	if build := md.appConfig.Build; build != nil && (build.Image != "" || build.Compose != nil) {
+		return ""
+	}
+
+	// NewMachineDeployment already checked that the pin matches md.img.
+	ref, err := reference.ParseNamed(md.imgPin)
+	pin, ok := ref.(reference.Canonical)
+	if err != nil || !ok || pin.Digest().Algorithm() != digest.SHA256 {
+		return ""
+	}
+	// Match NewDeploymentTag's registry. Bracketed hosts would be shell globs.
+	host := reference.Domain(pin)
+	if host != viper.GetString(flyctl.ConfigRegistryHost) || strings.HasPrefix(host, "[") {
+		return ""
+	}
+	if reference.Path(pin) != md.app.Name || strings.ContainsAny(md.app.Name, "/._") {
+		return ""
+	}
+	id := strings.TrimPrefix(md.img, pin.Name()+":deployment-")
+	if _, err := ulid.ParseStrict(id); err != nil {
+		return ""
+	}
+
+	return fmt.Sprintf("\nTo reuse this exact build, add `--image %s@%s` to your retry.", pin.Name(), pin.Digest())
 }
