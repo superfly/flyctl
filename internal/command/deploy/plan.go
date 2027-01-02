@@ -1236,7 +1236,6 @@ func (md *machineDeployment) updateOrCreateMachine(ctx context.Context, oldMachi
 	defer span.End()
 
 	if oldMachine != nil {
-		span.AddEvent("Old machine exists")
 		if newMachine == nil {
 			span.AddEvent("Destroying old machine")
 			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Destroying machine %s", oldMachine.ID))
@@ -1248,7 +1247,6 @@ func (md *machineDeployment) updateOrCreateMachine(ctx context.Context, oldMachi
 
 			return nil, nil, err
 		} else {
-			span.AddEvent("Updating old machine")
 			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Updating machine config for %s", oldMachine.ID))
 			machine, err := md.updateMachineConfig(ctx, oldMachine, newMachine.Config, sl, newMachine.State == "replacing", skipLaunch)
 			if err != nil {
