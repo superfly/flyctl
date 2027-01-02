@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -257,6 +259,13 @@ func TestDeprecatedRegionBlueGreen(t *testing.T) {
 }
 
 func TestDeprecatedRegionCreates(t *testing.T) {
+	for _, key := range []string{"CI", "GITHUB_ACTIONS", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+	const repo = "registry.fly.io/sample"
+	const tag = repo + ":deployment-01J7F9KXMYJ2137BYD0NG8STBY"
+	digest := "sha256:" + strings.Repeat("a", 64)
 	const message = "Region xyz is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as iad"
 	for _, tc := range []struct {
 		name       string
@@ -267,6 +276,10 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 		{"new group", appconfig.Config{}, false, []string{"regions", "ips", "release", "running", "app:xyz", "failed"}},
 		{"release command", appconfig.Config{Deploy: &appconfig.Deploy{ReleaseCommand: "true"}}, true, []string{"regions", "ips", "release", "running", "fly_app_release_command:xyz", "failed"}},
 		{"seed volume", appconfig.Config{Mounts: []appconfig.Mount{{Source: "data", Destination: "/data"}}}, true, []string{"regions", "ips", "volume:xyz"}},
+		{"second volume", appconfig.Config{
+			Processes: map[string]string{"app": "serve", "worker": "work"},
+			Mounts:    []appconfig.Mount{{Source: "data", Destination: "/data", Processes: []string{"app", "worker"}}},
+		}, true, []string{"regions", "ips", "volume:xyz", "volume:xyz"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ios, _, out, stderr := iostreams.Test()
@@ -275,6 +288,7 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 			ctx = config.NewContext(ctx, &config.Config{})
 			refusal := &flaps.FlapsError{ResponseStatusCode: http.StatusBadRequest, OriginalError: errors.New(message)}
 			var calls []string
+			createdVolume := false
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) { return nil, nil, nil },
 				ListActiveFunc:          func(context.Context, string) ([]*fly.Machine, error) { return nil, nil },
@@ -289,6 +303,11 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 				},
 				CreateVolumeFunc: func(_ context.Context, _ string, in fly.CreateVolumeRequest) (*fly.Volume, error) {
 					calls = append(calls, "volume:"+in.Region)
+					if tc.name == "second volume" && !createdVolume {
+						createdVolume = true
+						return &fly.Volume{}, nil
+					}
+
 					return nil, refusal
 				},
 				LaunchFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
@@ -309,9 +328,10 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 			})
 			tc.cfg.AppName = "sample"
 			tc.cfg.PrimaryRegion = "ord"
-			tc.cfg.HTTPService = &appconfig.HTTPService{InternalPort: 8080}
+			tc.cfg.HTTPService = &appconfig.HTTPService{InternalPort: 8080, Processes: []string{"app"}}
 			md, err := NewMachineDeployment(appconfig.WithConfig(ctx, &tc.cfg), MachineDeploymentArgs{
-				App: &flaps.App{Name: "sample"}, DeploymentImage: "example", PrimaryRegionFlag: "xyz", UpdateOnly: tc.updateOnly,
+				App: &flaps.App{Name: "sample"}, DeploymentImage: tag, ImagePin: tag + "@" + digest,
+				PrimaryRegionFlag: "xyz", UpdateOnly: tc.updateOnly,
 			})
 			if err == nil {
 				err = md.DeployMachinesApp(ctx)
@@ -325,6 +345,54 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 			require.Contains(t, hint, "fly platform regions")
 			require.Contains(t, hint, "primary_region")
 			require.Contains(t, hint, "fly deploy --primary-region")
+			if tc.name == "seed volume" {
+				require.Contains(t, hint, "`--image "+repo+"@"+digest+"`")
+				require.NotContains(t, hint, tag)
+			} else {
+				require.NotContains(t, hint, "--image")
+			}
+		})
+	}
+
+	// Even a tag that looks like a fresh build can come from a manifest
+	// or a local Docker image selected by --image or fly.toml.
+	for _, name := range []string{
+		"no pin", "other app", "invalid tag", "custom label", "image flag",
+		"configured image", "Compose", "manifest", "CI", "cancelled",
+	} {
+		t.Run(name, func(t *testing.T) {
+			flags := New().Flags()
+			ctx, cancel := context.WithCancel(flagctx.NewContext(t.Context(), flags))
+			defer cancel()
+			md := machineDeployment{
+				app: &flaps.App{Name: "sample"}, appConfig: &appconfig.Config{AppName: "sample"},
+				img: tag, imgPin: tag + "@" + digest,
+			}
+			require.NotEmpty(t, md.seedVolumeImageAdvice(ctx))
+			switch name {
+			case "no pin":
+				md.imgPin = ""
+			case "other app":
+				md.app.Name = "other"
+			case "invalid tag":
+				md.img = repo + ":deployment-custom"
+				md.imgPin = md.img + "@" + digest
+			case "custom label":
+				require.NoError(t, flags.Set("image-label", strings.TrimPrefix(tag, repo+":")))
+			case "image flag":
+				require.NoError(t, flags.Set("image", "local:latest"))
+			case "configured image":
+				md.appConfig.Build = &appconfig.Build{Image: "local:latest"}
+			case "Compose":
+				md.appConfig.Build = &appconfig.Build{Compose: &appconfig.BuildCompose{}}
+			case "manifest":
+				require.NoError(t, flags.Set("from-manifest", "deploy.json"))
+			case "CI":
+				t.Setenv("CI", "true")
+			case "cancelled":
+				cancel()
+			}
+			require.Empty(t, md.seedVolumeImageAdvice(ctx))
 		})
 	}
 }
