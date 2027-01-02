@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Khan/genqlient/graphql"
@@ -557,6 +560,75 @@ func TestRestartUsesScopedLatestReleaseImage(t *testing.T) {
 	}
 	require.NoError(t, md.setImg(t.Context()))
 	require.Equal(t, "latest-image", md.img)
+}
+
+func TestCheckDNSDeniedWrites(t *testing.T) {
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
+		t.Setenv(key, "")
+	}
+	denied := &net.OpError{Op: "write", Net: "udp", Err: os.NewSyscallError("write", syscall.EPERM)}
+	wrapped := fmt.Errorf("exchange: %w", denied)
+	read := &net.OpError{Op: "read", Net: "udp", Err: syscall.EPERM}
+	tcp := &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPERM}
+	access := &net.OpError{Op: "write", Net: "udp", Err: syscall.EACCES}
+	for _, tc := range []struct {
+		name string
+		// A nil error in this sequence means an empty answer. After the
+		// sequence, the resolver returns the expected records.
+		failures []error
+		stop     bool
+	}{
+		{"first three writes denied", []error{denied, denied, wrapped}, true},
+		{"third write succeeds", []error{denied, denied}, false},
+		{"lost reply between denials", []error{denied, context.DeadlineExceeded, denied, denied, denied}, false},
+		{"prior answer", []error{nil, denied, denied, denied}, false},
+		{"read failure", []error{read, read, read}, false},
+		{"TCP write", []error{tcp, tcp, tcp}, false},
+		{"different errno", []error{access, access, access}, false},
+		{"similar text", []error{denied, denied, errors.New(denied.Error())}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ios, _, _, stderr := iostreams.Test()
+				md := machineDeployment{app: &flaps.App{}, appConfig: &appconfig.Config{AppName: "dns-test", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}, colorize: ios.ColorScheme()}
+				ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), &mock.FlapsClient{GetIPAssignmentsFunc: func(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
+					return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "192.0.2.1", Shared: true}}}, nil
+				}})
+				var a, aaaa int
+				err := md.checkDNSWithExchange(ctx, "resolver", func(_ context.Context, q *dns.Msg, _ string) (*dns.Msg, time.Duration, error) {
+					reply := new(dns.Msg).SetReply(q)
+					if q.Question[0].Qtype == dns.TypeAAAA {
+						aaaa++
+						return reply, 0, nil
+					}
+					a++
+					if a <= len(tc.failures) {
+						if err := tc.failures[a-1]; err != nil {
+							return nil, 0, err
+						}
+
+						return reply, 0, nil
+					}
+					reply.Answer = []dns.RR{&dns.A{A: net.IPv4(192, 0, 2, 1)}}
+
+					return reply, 0, nil
+				})
+				if tc.stop {
+					require.ErrorIs(t, err, wrapped)
+					require.Equal(t, 3, a)
+					require.Zero(t, aaaa)
+					require.Contains(t, stderr.String(), "DNS verification failed: "+wrapped.Error())
+					require.Contains(t, stderr.String(), "Your app is deployed.")
+					require.NotContains(t, stderr.String(), "propagate")
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, len(tc.failures)+1, a)
+					require.Equal(t, 1, aaaa)
+					require.Contains(t, stderr.String(), "DNS configuration verified")
+				}
+			})
+		})
+	}
 }
 
 func TestCheckDNSTracesOnlyTheFinalFailure(t *testing.T) {
