@@ -458,6 +458,27 @@ func TestUpdateMachines(t *testing.T) {
 	assert.Error(t, err)
 	var unrecoverableErr *unrecoverableError
 	assert.ErrorAs(t, err, &unrecoverableErr)
+
+	// A refused config is refused again, so send it only once.
+	var refusals atomic.Int32
+	flapsClient.UpdateFunc = func(ctx context.Context, appName string, builder fly.LaunchMachineInput, nonce string) (out *fly.Machine, err error) {
+		if builder.ID == "machine2" {
+			refusals.Add(1)
+
+			return nil, &flaps.FlapsError{OriginalError: errors.New("invalid duration"), ResponseStatusCode: http.StatusUnprocessableEntity}
+		}
+
+		return &fly.Machine{
+			ID:         builder.ID,
+			Config:     builder.Config,
+			State:      "started",
+			HostStatus: fly.HostStatusOk,
+		}, nil
+	}
+	acquiredLeases = sync.Map{}
+	err = md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, newAppState, nil, settings)
+	assert.ErrorContains(t, err, "invalid duration")
+	assert.EqualValues(t, 1, refusals.Load())
 }
 
 func TestUpdateMachinesRecoveryDoesNotRefreshVolumes(t *testing.T) {

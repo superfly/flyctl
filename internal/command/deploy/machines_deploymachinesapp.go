@@ -206,6 +206,31 @@ func isHostDeploysDisabled(err error) bool {
 	return strings.Contains(err.Error(), "deploys to this host are temporarily disabled")
 }
 
+// stopRetryingRefusedUpdate marks err unrecoverable when the Machines API
+// refused the update's config or image, or the organization's plan doesn't
+// allow it. Sending the same update again gets the same answer.
+func stopRetryingRefusedUpdate(err error) error {
+	var apiErr *flaps.FlapsError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+
+	refused := apiErr.ResponseStatusCode == http.StatusUnprocessableEntity
+	if apiErr.ResponseStatusCode == http.StatusBadRequest {
+		// A 400 can also be a registry rate limit or a failed lookup, which
+		// may pass. Only match the refusals that can't.
+		msg := apiErr.Error()
+		refused = strings.HasPrefix(msg, "invalid config.") ||
+			strings.HasPrefix(msg, "unsupported image: image config is ") ||
+			msg == "http: request body too large"
+	}
+	if !refused {
+		return err
+	}
+
+	return &unrecoverableError{err: err}
+}
+
 func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdateEntry, sl statuslogger.StatusLine) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "update_machine", trace.WithAttributes(
 		attribute.String("id", e.launchInput.ID),
@@ -245,7 +270,7 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 				return &unrecoverableError{err: err}
 			}
 
-			return err
+			return stopRetryingRefusedUpdate(err)
 		case strings.Contains(err.Error(), "could not reserve resource for machine"),
 			isHostDeploysDisabled(err):
 			err := replaceMachine()
@@ -257,7 +282,7 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 		default:
 			tracing.RecordErrorEvent(ctx, span, err)
 
-			return err
+			return stopRetryingRefusedUpdate(err)
 		}
 	}
 
