@@ -110,11 +110,7 @@ func _patchEnv(raw any) (map[string]string, error) {
 		env = cast
 	case map[string]any:
 		for k, v := range cast {
-			if stringVal, ok := v.(string); ok {
-				env[k] = stringVal
-			} else {
-				env[k] = fmt.Sprintf("%v", v)
-			}
+			env[k] = castToString(v)
 		}
 	default:
 		return nil, fmt.Errorf("Do not know how to process 'env' section of type: %T", cast)
@@ -651,11 +647,15 @@ func castToInt(num any) (int, error) {
 }
 
 func castToString(rawValue any) string {
-	if v, ok := rawValue.(string); ok {
+	switch v := rawValue.(type) {
+	case string:
 		return v
+	case float64:
+		// JSON numbers decode as float64, which %v writes as 1.048576e+07 when large.
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		return fmt.Sprintf("%v", v)
 	}
-
-	return fmt.Sprintf("%v", rawValue)
 }
 
 func ensureArrayOfMap(raw any) ([]map[string]any, error) {
