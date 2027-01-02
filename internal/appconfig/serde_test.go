@@ -974,3 +974,17 @@ func TestCacheDiskSizeUnits(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfigKeepsLargeNumbersInStrings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fly.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{
+  "env": {"MAX_UPLOAD_BYTES": 10485760, "LIMIT": 1000000, "RATIO": 0.5},
+  "services": [{"internal_port": 8080, "http_checks": [{"headers": {"X-Max-Bytes": 10485760}}]}]
+}`), 0o600))
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.NoError(t, cfg.v2UnmarshalError)
+	assert.Equal(t, map[string]string{"MAX_UPLOAD_BYTES": "10485760", "LIMIT": "1000000", "RATIO": "0.5"}, cfg.Env)
+	assert.Equal(t, map[string]string{"X-Max-Bytes": "10485760"}, cfg.Services[0].HTTPChecks[0].HTTPHeaders)
+}
