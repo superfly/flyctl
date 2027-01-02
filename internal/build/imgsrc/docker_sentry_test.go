@@ -3,6 +3,7 @@ package imgsrc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,6 +21,8 @@ import (
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/tracing"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -95,6 +98,43 @@ func TestRemoteBuilderSetupReportedOnce(t *testing.T) {
 				require.Equal(t, tracing.WorkflowErrorWireGuardTunnelSetup, tracing.WorkflowErrorCodeFor(err))
 				require.False(t, agent.IsReportedTunnelError(errors.Join(err, lookup)))
 			}
+		})
+	}
+}
+
+func TestCreateBuildReportsAllButMissingApp(t *testing.T) {
+	var features []string
+	client, err := getsentry.NewClient(getsentry.ClientOptions{BeforeSend: func(event *getsentry.Event, _ *getsentry.EventHint) *getsentry.Event {
+		features = append(features, event.Tags["feature"])
+
+		return nil
+	}})
+	require.NoError(t, err)
+	hub := getsentry.CurrentHub()
+	previous := hub.Client()
+	hub.BindClient(client)
+	t.Cleanup(func() { hub.BindClient(previous) })
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"missing app", fmt.Errorf("create build failed (status 404): %w", uiex.ErrBuildAppNotFound), nil},
+		{"same text without the sentinel", errors.New("create build failed (status 404): " + uiex.ErrBuildAppNotFound.Error()), []string{"build-api-create-build"}},
+		{"server error", errors.New("create build failed (status 500): internal error"), []string{"build-api-create-build"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			features = nil
+			ctx := uiexutil.NewContextWithClient(t.Context(), &mock.UiexClient{CreateBuildFunc: func(context.Context, uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+				return nil, tc.err
+			}})
+			r := &Resolver{appName: "test", dockerFactory: &dockerClientFactory{appName: "test"}}
+
+			bld, err := r.createBuildGql(ctx, nil, nil)
+			require.ErrorIs(t, err, tc.err)
+			require.True(t, bld.CreateApiFailed)
+			require.Equal(t, tc.want, features)
 		})
 	}
 }
