@@ -927,3 +927,57 @@ func TestUpdateMachineDeploysDisabledWithVolume(t *testing.T) {
 	require.ErrorAs(t, err, &unrecoverable, "retrying the deploy can't help while deploys are disabled")
 	require.ErrorContains(t, err, "deploys to this host are temporarily disabled")
 }
+
+func TestUpdateMachineRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		status        int
+		refused       bool
+	}{
+		{"invalid service", "Services [0] Checks [0] HTTP method is not included in the list", http.StatusUnprocessableEntity, true},
+		{"plan limit", "Performance Machines aren't included in the Free plan.", http.StatusUnprocessableEntity, true},
+		{"invalid guest", "invalid config.guest.memory_mb, cannot exceed 2048 MiB", http.StatusBadRequest, true},
+		{"image config too large", "unsupported image: image config is 3000000 bytes; the limit is 2097152 bytes", http.StatusBadRequest, true},
+		{"request too large", "http: request body too large", http.StatusBadRequest, true},
+		{"registry rate limit", "failed to get manifest example.com/app:latest: request failed: rate limit exceeded", http.StatusBadRequest, false},
+		{"replace in progress", "aborted: machine is replacing: concurrent update in progress", http.StatusConflict, false},
+	} {
+		for _, mounts := range [][]fly.MachineMount{nil, {{Volume: "vol_1", Path: "/data"}}} {
+			t.Run(fmt.Sprintf("%s/%d mounts", tc.name, len(mounts)), func(t *testing.T) {
+				ios, _, _, _ := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), ios)
+				refusal := &flaps.FlapsError{OriginalError: errors.New(tc.message), ResponseStatusCode: tc.status}
+				calls := 0
+				md := &machineDeployment{
+					app:      &flaps.App{Name: "test-app"},
+					io:       ios,
+					colorize: ios.ColorScheme(),
+					flapsClient: &mock.FlapsClient{
+						UpdateFunc: func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
+							calls++
+
+							return nil, fmt.Errorf("failed to update VM m1: %w", refusal)
+						},
+					},
+				}
+				entry := &machineUpdateEntry{
+					leasableMachine: machine.NewLeasableMachine(md.flapsClient, ios, "test-app", &fly.Machine{
+						ID:         "m1",
+						LeaseNonce: "m1-nonce",
+						Config:     &fly.MachineConfig{Mounts: mounts},
+					}, false),
+					launchInput: &fly.LaunchMachineInput{ID: "m1", Config: &fly.MachineConfig{}},
+				}
+
+				logger := statuslogger.Create(ctx, 1, false)
+				defer logger.Destroy(false)
+				err := md.updateMachine(ctx, entry, logger.Line(0))
+
+				require.ErrorIs(t, err, refusal)
+				var unrecoverable *unrecoverableError
+				require.Equal(t, tc.refused, errors.As(err, &unrecoverable))
+				require.Equal(t, 1, calls)
+			})
+		}
+	}
+}
