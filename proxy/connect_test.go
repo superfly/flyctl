@@ -104,30 +104,40 @@ func mustBind(t *testing.T, port string) error {
 }
 
 func TestPortOrFree(t *testing.T) {
-	freePort := func() string {
+	// Another process can take a port between closing it and checking it, so
+	// try a few: one that stays free must be kept.
+	kept := false
+	for range 10 {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
-		_, port, _ := net.SplitHostPort(l.Addr().String())
-		l.Close()
+		_, port, err := net.SplitHostPort(l.Addr().String())
+		require.NoError(t, err)
+		require.NoError(t, l.Close())
 
-		return port
+		if kept = PortOrFree(port) == port; kept {
+			break
+		}
 	}
+	require.True(t, kept, "a free port is kept")
 
-	port := freePort()
-	require.Equal(t, port, PortOrFree(port), "a free port is kept")
+	for _, tc := range []struct{ name, addr string }{
+		// fly mpg proxy's default.
+		{"taken on 127.0.0.1", "127.0.0.1:0"},
+		// A proxy on every interface, such as fly mpg connect's own.
+		{"taken on every interface", ":0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Let the OS pick a port it can bind. macOS can hand out a port on
+			// 127.0.0.1 that another process holds on every interface.
+			held, err := net.Listen("tcp", tc.addr)
+			require.NoError(t, err)
+			defer held.Close()
+			_, port, err := net.SplitHostPort(held.Addr().String())
+			require.NoError(t, err)
 
-	// fly mpg proxy's default: 127.0.0.1 only.
-	held, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
-	require.NoError(t, err)
-	require.Equal(t, "0", PortOrFree(port), "taken on 127.0.0.1")
-	held.Close()
-
-	// A proxy on every interface, such as fly mpg connect's own.
-	port = freePort()
-	wildcard, err := net.Listen("tcp", ":"+port)
-	require.NoError(t, err)
-	t.Cleanup(func() { wildcard.Close() })
-	require.Equal(t, "0", PortOrFree(port), "taken on every interface")
+			require.Equal(t, "0", PortOrFree(port))
+		})
+	}
 }
 
 // Ensure a typed listener error preserves address-in-use detection and retry behavior.
