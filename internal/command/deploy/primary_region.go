@@ -10,8 +10,10 @@ import (
 	"github.com/distribution/reference"
 	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
+	"github.com/spf13/viper"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/command/deploycontext"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -368,7 +370,12 @@ func (md *machineDeployment) seedVolumeImageAdvice(ctx context.Context) string {
 	if err != nil || !ok || pin.Digest().Algorithm() != digest.SHA256 {
 		return ""
 	}
-	if pin.Name() != "registry.fly.io/"+md.app.Name || strings.ContainsAny(md.app.Name, "/._") {
+	// Match NewDeploymentTag's registry. Bracketed hosts would be shell globs.
+	host := reference.Domain(pin)
+	if host != viper.GetString(flyctl.ConfigRegistryHost) || strings.HasPrefix(host, "[") {
+		return ""
+	}
+	if reference.Path(pin) != md.app.Name || strings.ContainsAny(md.app.Name, "/._") {
 		return ""
 	}
 	id := strings.TrimPrefix(md.img, pin.Name()+":deployment-")

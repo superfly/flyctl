@@ -11,10 +11,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/command/deploycontext"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
@@ -263,8 +266,12 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
 	}
-	const repo = "registry.fly.io/sample"
-	const tag = repo + ":deployment-01J7F9KXMYJ2137BYD0NG8STBY"
+	const registry = "registry.example.test:5443"
+	previous := viper.Get(flyctl.ConfigRegistryHost)
+	t.Cleanup(func() { viper.Set(flyctl.ConfigRegistryHost, previous) })
+	viper.Set(flyctl.ConfigRegistryHost, registry)
+	const repo = registry + "/sample"
+	tag := imgsrc.NewDeploymentTag("sample", "")
 	digest := "sha256:" + strings.Repeat("a", 64)
 	const message = "Region xyz is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as iad"
 	for _, tc := range []struct {
@@ -357,7 +364,7 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 	// Even a tag that looks like a fresh build can come from a manifest
 	// or a local Docker image selected by --image or fly.toml.
 	for _, name := range []string{
-		"no pin", "other app", "invalid tag", "custom label", "image flag",
+		"no pin", "other app", "other registry", "bracketed host", "invalid tag", "custom label", "image flag",
 		"configured image", "Compose", "manifest", "CI", "cancelled",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -374,6 +381,14 @@ func TestDeprecatedRegionCreates(t *testing.T) {
 				md.imgPin = ""
 			case "other app":
 				md.app.Name = "other"
+			case "other registry":
+				md.img = strings.Replace(tag, registry, "registry.fly.io", 1)
+				md.imgPin = md.img + "@" + digest
+			case "bracketed host":
+				viper.Set(flyctl.ConfigRegistryHost, "[::1]:5000")
+				t.Cleanup(func() { viper.Set(flyctl.ConfigRegistryHost, registry) })
+				md.img = imgsrc.NewDeploymentTag("sample", "")
+				md.imgPin = md.img + "@" + digest
 			case "invalid tag":
 				md.img = repo + ":deployment-custom"
 				md.imgPin = md.img + "@" + digest
