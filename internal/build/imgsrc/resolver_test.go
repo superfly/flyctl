@@ -25,6 +25,8 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -333,6 +335,48 @@ func TestHeartbeat(t *testing.T) {
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "", http.NoBody)
 	require.NoError(t, err)
 	assert.Error(t, heartbeat(t.Context(), &http.Client{}, req))
+}
+
+func TestHeartbeatResponseSpan(t *testing.T) {
+	recorder := recordBuilderSpans(t)
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   sdktrace.Status
+	}{
+		{"accepted", http.StatusAccepted, sdktrace.Status{}},
+		{"unauthorized", http.StatusUnauthorized, sdktrace.Status{Code: otelcodes.Error, Description: "heartbeat refused"}},
+		{"no endpoint", http.StatusNotFound, sdktrace.Status{Code: otelcodes.Error, Description: "no heartbeat endpoint"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder.Reset()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte("builder says no"))
+			}))
+			defer server.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, http.NoBody)
+			require.NoError(t, err)
+
+			err = heartbeat(t.Context(), server.Client(), req)
+
+			spans := recorder.Ended()
+			require.Len(t, spans, 1)
+			require.Equal(t, tc.want, spans[0].Status())
+			if tc.want.Code != otelcodes.Error {
+				require.NoError(t, err)
+				require.Empty(t, spans[0].Events())
+
+				return
+			}
+			var refused *httpError
+			require.ErrorAs(t, err, &refused)
+			require.Equal(t, httpError{StatusCode: tc.status, Body: "builder says no"}, *refused)
+			require.Len(t, spans[0].Events(), 1)
+			require.Equal(t, "exception", spans[0].Events()[0].Name)
+		})
+	}
 }
 
 func TestStartHeartbeat(t *testing.T) {

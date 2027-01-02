@@ -784,10 +784,6 @@ func heartbeat(ctx context.Context, client *http.Client, req *http.Request) erro
 		return nil
 	}
 
-	if resp.StatusCode == http.StatusNotFound {
-		tracing.RecordError(ctx, span, err, "no heartbeat endpoint")
-	}
-
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to read response body")
@@ -795,7 +791,14 @@ func heartbeat(ctx context.Context, client *http.Client, req *http.Request) erro
 		return &httpError{StatusCode: resp.StatusCode, Body: err.Error()}
 	}
 
-	return &httpError{StatusCode: resp.StatusCode, Body: string(b)}
+	description := "heartbeat refused"
+	if resp.StatusCode == http.StatusNotFound {
+		description = "no heartbeat endpoint"
+	}
+	err = &httpError{StatusCode: resp.StatusCode, Body: string(b)}
+	tracing.RecordError(ctx, span, err, description)
+
+	return err
 }
 
 // For remote builders send a periodic heartbeat during build to ensure machine stays alive
