@@ -974,3 +974,24 @@ func TestCacheDiskSizeUnits(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfigWithByteOrderMark(t *testing.T) {
+	for name, body := range map[string]string{
+		"fly.toml": "app = \"a\"\n",
+		"fly.json": `{"app":"a"}`,
+		"fly.yaml": "app: a\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.WriteFile(path, []byte("\ufeff"+body), 0o600))
+
+			cfg, err := LoadConfig(path)
+			require.NoError(t, err)
+			assert.Equal(t, "a", cfg.AppName)
+
+			raw, err := LoadConfigAsMap(path)
+			require.NoError(t, err)
+			assert.Equal(t, "a", raw["app"])
+		})
+	}
+}

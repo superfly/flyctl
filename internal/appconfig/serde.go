@@ -34,9 +34,17 @@ var startObjectOrArray = regexp.MustCompile(`^\s*"?\w+"?:( [[{])?$`)
 // startBlockText matches a YAML line whose multi-line value starts on the next line.
 var startBlockText = regexp.MustCompile(`(: |- )\|[-+]?$`)
 
+// readConfigFile reads a config file without the byte order mark that some
+// Windows editors add, which the TOML and JSON decoders reject.
+func readConfigFile(path string) ([]byte, error) {
+	buf, err := os.ReadFile(path)
+
+	return bytes.TrimPrefix(buf, []byte("\ufeff")), err
+}
+
 // LoadConfig loads the app config at the given path.
 func LoadConfig(path string) (cfg *Config, err error) {
-	buf, err := os.ReadFile(path)
+	buf, err := readConfigFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +67,7 @@ func LoadConfig(path string) (cfg *Config, err error) {
 
 // LoadConfigAsMap loads the config as a map, which is useful for strict validation.
 func LoadConfigAsMap(path string) (rawConfig map[string]any, err error) {
-	buf, err := os.ReadFile(path)
+	buf, err := readConfigFile(path)
 	if err != nil {
 		return nil, err
 	}
