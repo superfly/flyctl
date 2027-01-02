@@ -43,6 +43,19 @@ func TestCreateBuild_ErrorMessages(t *testing.T) {
 		assert.Equal(t, "create build failed (status 500): internal depot error", err.Error())
 		assert.NotContains(t, err.Error(), "ensure depot builder failed")
 		assert.NotContains(t, err.Error(), "please try again")
+		assert.NotErrorIs(t, err, ErrBuildAppNotFound)
+	})
+
+	t.Run("404 is a missing app and omits HTML", func(t *testing.T) {
+		ctx, client := newBuildersTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<!DOCTYPE html>\n<html></html>"))
+		})
+
+		resp, err := client.CreateBuild(ctx, CreateBuildRequest{AppName: "my-app"})
+		require.Nil(t, resp)
+		require.EqualError(t, err, "create build failed (status 404): app not found, or this token can't access it")
+		require.ErrorIs(t, err, ErrBuildAppNotFound)
 	})
 
 	t.Run("decode error on 200", func(t *testing.T) {

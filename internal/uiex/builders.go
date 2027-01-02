@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,6 +73,12 @@ type BuildResponse struct {
 	WallclockTimeMs int    `json:"wallclock_time_ms"`
 }
 
+// ErrBuildAppNotFound matches, with errors.Is, a CreateBuild error for an app
+// the API doesn't know or won't show this token (HTTP 404). The API also
+// answers 404, before it looks for the app, when it can't tell which one user
+// the token belongs to.
+var ErrBuildAppNotFound = errors.New("app not found, or this token can't access it")
+
 func (c *Client) CreateBuild(ctx context.Context, in CreateBuildRequest) (*BuildResponse, error) {
 	cfg := config.FromContext(ctx)
 	url := fmt.Sprintf("%s/api/v1/builds", c.baseUrl)
@@ -108,6 +115,10 @@ func (c *Client) CreateBuild(ctx context.Context, in CreateBuildRequest) (*Build
 		}
 
 		return &response, nil
+
+	case http.StatusNotFound:
+		// The API can answer with an HTML error page. Leave it out of the warning.
+		return nil, fmt.Errorf("create build failed (status %d): %w", res.StatusCode, ErrBuildAppNotFound)
 
 	default:
 		return nil, fmt.Errorf("create build failed (status %d): %s", res.StatusCode, string(body))

@@ -28,7 +28,6 @@ import (
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/terminal"
-	"github.com/vektah/gqlparser/v2/gqlerror"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -483,8 +482,7 @@ func (r *Resolver) createBuildGql(ctx context.Context, strategiesAvailable []str
 	}
 	resp, err := uiexClient.CreateBuild(ctx, input)
 	if err != nil {
-		var gqlErr *gqlerror.Error
-		isAppNotFoundErr := errors.As(err, &gqlErr) && gqlErr.Path.String() == "createBuild" && gqlErr.Message == "Could not find App"
+		isAppNotFoundErr := errors.Is(err, uiex.ErrBuildAppNotFound)
 		if !isAppNotFoundErr {
 			sentry.CaptureException(err,
 				sentry.WithTraceID(ctx),
